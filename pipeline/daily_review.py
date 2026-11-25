@@ -357,6 +357,10 @@ def _usage_log() -> Path:
     return usage_log_path()
 
 
+def _today_new_york() -> date:
+    return datetime.now(ZoneInfo("America/New_York")).date()
+
+
 def archive_day(config: PipelineConfig, day: date, *, broker=None, fetch=None,
                 prices: dict[str, list[tuple[date, float]]] | None = None,
                 quote_filled: list[str] | None = None) -> dict[str, int]:
@@ -412,6 +416,16 @@ def _archive_into(config, day, root, iso, counts, *, broker, fetch, prices, quot
     _write(root / "llm_usage" / iso / "analysis.jsonl",
            _jsonl_text(None if analysis is None else [r for r in analysis if r.get("date") == iso]),
            counts, "llm_usage")
+    # The shadow influencer calls, as kept that day: copied only on the day
+    # itself (a later archive of an older day would file later outcomes).
+    if day == _today_new_york():
+        try:
+            stores = sorted((config.state_dir / "influencers").glob("*.jsonl"))
+        except OSError:  # an unreadable store is missing input; a failed write still undoes the day
+            stores = []
+            counts["influencers:missing"] += 1
+        for store in stores:
+            _copy(store, root / "influencers" / iso / store.name, counts, "influencers")
     tickers = set().union(*_day_tickers(config, day).values()) | set(BENCHMARKS.values())
     fetched: dict = {}
     handed = prices is not None  # the review's own read: its quote fills are these prices'
@@ -793,6 +807,10 @@ brief_used 不为空表示分析用的是那一天的旧简报（当天简报缺
 每段文字不超过 {max_chars} 字，问题最多 {max_issues} 条、建议最多 {max_proposals} 条、观察最多 {max_watch} 条。
 你只提建议，任何改动都由人决定。
 
+influencer_shadow 是博主视频标题观点的影子评估（只记录、不参与任何交易规则）：按发布时间之后的第一个收盘价起算，
+1d/3d/5d 的 hit_rate 和 mean_signed_pct 是「跟着他做」的结果，反着做就是符号相反；样本少于 10 只能列入 watch，
+不要据此提出交易规则改动。
+
 当前已生效的交易规则如下。不要把已经生效的规则当作新建议提出；
 如果数据显示某条规则该调整，请明确指出是哪一条以及依据：
 {rules}
@@ -963,6 +981,15 @@ def review_day(config: PipelineConfig, day: date, *, broker=None, send=None, run
         except Exception as exc:
             logger.warning("daily review: facts failed (%s)", type(exc).__name__)
             facts = {"date": day.isoformat(), "error": type(exc).__name__}
+        if "error" not in facts:
+            try:  # shadow-only influencer calls (specs/influencer-signals.md): never a rule
+                from pipeline import influencer_calls
+
+                influencer_calls.refresh(config)
+                influencer_calls.evaluate(config)
+                facts["influencer_shadow"] = influencer_calls.shadow_summary(config)
+            except Exception as exc:
+                logger.warning("daily review: influencer calls skipped (%s)", type(exc).__name__)
         review = None
         if "error" not in facts:
             try:

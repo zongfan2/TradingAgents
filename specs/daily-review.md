@@ -33,6 +33,7 @@ US trading date `day`, into `<root>/<category>/<day>/…` (root: env
 | `llm_usage` | `cli.jsonl` (the CLI usage log the writer uses, rows whose New York date is `day`), `analysis.jsonl` |
 | `broker` | `account.json`, `positions.json`, `fills.json` — read-only Alpaca snapshot (only when archived on the day itself) |
 | `reviews` | `review.md`, `review.json` (R2) |
+| `influencers` | `<source>.jsonl` — the shadow influencer-call store ([influencer-signals.md](influencer-signals.md) R4; only when archived on the day itself) |
 
 Every write is atomic and idempotent: re-archiving a day rewrites the same
 content. A missing or unreadable input is skipped and counted
@@ -126,7 +127,12 @@ prompt):
   change the return between them). The
   prompt has the model judge patterns on 3d/5d — 1d is one session's tape
   (2026-11-09: a sector rally made Underweight look inverted on 1d while its
-  3d/5d agreed) — and never propose a change from 1d against 3d/5d.
+  3d/5d agreed) — and never propose a change from 1d against 3d/5d;
+- `influencer_shadow` ([influencer-signals.md](influencer-signals.md) R3):
+  the shadow scores of influencer calls, refreshed just before (feed read,
+  title extraction, one more price read) and left out when that step fails;
+  the prompt marks it shadow data, never a rule, a watch item under 10
+  samples.
 
 The prompt also lists the trading rules in force (`RULES_IN_EFFECT`: each with
 the code the pipeline emits, which a test checks still exists; plus the
@@ -170,7 +176,9 @@ funnel snapshot exists, it runs the review **inline** (its log is the watchdog's
 price reads share a 240 s budget, read benchmarks first, then the day's
 names, then the scoreboard window newest first (tickers left are skipped,
 counted in `price_reads`) and the model call has its own 300 s timeout, inside the watchdog
-task's 15-minute limit. It runs whether or not a trades webhook exists. Marks
+task's 15-minute limit. Between them the influencer step adds at most about
+4 minutes: a 20 s feed read per source, extraction within a 90 s budget (no
+call starts after it; one call can run 60 s past it) and a 60 s price read. It runs whether or not a trades webhook exists. Marks
 `state_dir/daily_review/<date>.started|done`: a started run older than 2 h is
 retried, a done day never re-runs, and a day left undone (the host off all
 evening, the drive missing past midnight) is still picked up for 3 days

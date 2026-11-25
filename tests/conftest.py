@@ -75,6 +75,21 @@ def _offline_digest_summaries(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _offline_influencer_calls(monkeypatch):
+    """Tests are offline: no YouTube feed read, no extraction model call
+    (a test that needs them injects its own fetch/runner)."""
+    from pipeline import influencer_calls
+
+    monkeypatch.setattr(influencer_calls, "REAL_RUN_EXTRACT", influencer_calls._run_extract, raising=False)
+
+    def offline(*a, **k):
+        raise RuntimeError("influencer calls are offline in tests")
+
+    monkeypatch.setattr(influencer_calls, "_fetch", offline)
+    monkeypatch.setattr(influencer_calls, "_run_extract", offline)
+
+
+@pytest.fixture(autouse=True)
 def _dummy_api_keys(monkeypatch):
     for env_var in _API_KEY_ENV_VARS:
         # `or` not a .get default: an env var present but empty (e.g. a key left
