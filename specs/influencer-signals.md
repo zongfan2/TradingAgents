@@ -47,8 +47,11 @@ SOXX, 黄金 → GLD, 原油 → USO, 比特币 → BTC-USD, 美元 → UUP, 港
 A股 → 510300.SS) and asks for a stance only where the title states one (a
 question title without a lean is `unclear`). Output is schema-bound; a
 symbol outside the ticker pattern, an unknown video id or a stance outside
-the enum is dropped; a call that used a web tool is rejected (nothing is
-stored, retried next run).
+the enum is dropped; a symbol's suffix may only be an exchange (.HK/.SS/.SZ),
+crypto (-USD) or share class (BRK-B) — a domain-like symbol (X.COM) is
+dropped, as the review's output check would reject it. One stance per symbol
+and video: a symbol read two ways in one title is `unclear`. A call that used
+a web tool is rejected (nothing is stored, retried next run).
 
 ### R3 — Shadow evaluation
 
@@ -58,9 +61,15 @@ For each `bullish` / `bearish` target, the entry is the first daily close
 UTC midnight), so a title posted after the move it describes never earns
 that move (2026-11-23: a bullish NVDA title went up after NVDA's +31 %
 close). Over 1, 3 and 5 sessions from that close: the signed return (stance
-sign × return) and, for single names, the signed excess over SPY on the same
-dates. A complete horizon is stored on the row and never recomputed; an
-incomplete one is computed again on the next run.
+sign × return) and, for US single names, the signed excess over SPY on the
+same dates. A horizon is complete only when its exit bar is final at the time
+of the read (the review's read-after time — US 16:30 New York, cn 16:00
+Shanghai, hk 17:00 Hong Kong; crypto 00:30 UTC the next day): Yahoo's bar for
+a session still trading is the live price, and a catch-up review or a crypto
+bar can see one. A missing close stays in place (sessions are never
+miscounted) and leaves the horizon incomplete. A complete horizon is stored on
+the row and never recomputed; an incomplete one is computed again on the next
+run.
 
 `shadow_summary` gives, per source and horizon: `n`, the hit rate (signed
 return > 0), the mean signed return and the mean signed excess for single
@@ -115,7 +124,8 @@ direction over 3d and 5d).
 2. Extraction is schema-bound, tool-free and validated (symbol pattern,
    stance enum, known video ids).
 3. A call's entry is the first close after its publish time in the
-   instrument's own market; horizons 1/3/5; complete outcomes are stored.
+   instrument's own market; horizons 1/3/5; an outcome is stored only once
+   its exit bar is final, and then never recomputed.
 4. The review's facts carry the per-source summary; the prompt marks it
    shadow-only; no trading path reads it.
 5. Tests are offline (feed, model and prices stubbed).

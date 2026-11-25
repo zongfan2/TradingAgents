@@ -19,6 +19,9 @@ FEED = """<?xml version="1.0" encoding="UTF-8"?>
 </feed>"""
 
 
+LATER = datetime(2026, 11, 26, tzinfo=timezone.utc)  # every bar in these tests is final
+
+
 def config(tmp_path):
     return PipelineConfig(state_dir=tmp_path)
 
@@ -77,15 +80,15 @@ def test_the_entry_is_the_first_close_after_publication():
               "SPY": list(zip(d, [730.0, 716.0, 690.0, 722.0], strict=True))}
     after_close = datetime(2026, 11, 20, 22, 53, tzinfo=timezone.utc)  # 17:53 New York: the 11-20 close is out
     # entry is 11-23's close (the +31 % day is not earned); its 1-session exit has not closed yet
-    assert ic.outcome("NVDA", "bullish", after_close, prices, 1) is None
+    assert ic.outcome("NVDA", "bullish", after_close, prices, 1, now=LATER) is None
     assert ic.outcome("NVDA", "bullish", after_close, {**prices, "NVDA": prices["NVDA"] + [(date(2026, 11, 24), 160.0)]},
-                      1)["entry"] == "2026-11-23"
+                      1, now=LATER)["entry"] == "2026-11-23"
     before_close = datetime(2026, 11, 19, 15, 0, tzinfo=timezone.utc)  # 10:00 New York on 11-19
-    r = ic.outcome("NVDA", "bullish", before_close, prices, 1)
+    r = ic.outcome("NVDA", "bullish", before_close, prices, 1, now=LATER)
     assert (r["entry"], r["exit"]) == ("2026-11-19", "2026-11-20")
     assert r["signed_pct"] == pytest.approx((125.5 / 146 - 1) * 100, abs=0.01)
     assert r["signed_excess_pct"] == pytest.approx(((125.5 / 146 - 1) - (690 / 716 - 1)) * 100, abs=0.01)
-    bear = ic.outcome("SPY", "bearish", before_close, prices, 2)
+    bear = ic.outcome("SPY", "bearish", before_close, prices, 2, now=LATER)
     assert bear["signed_pct"] == pytest.approx(-(722 / 716 - 1) * 100, abs=0.01) and "signed_excess_pct" not in bear
 
 
@@ -111,7 +114,8 @@ def test_outcomes_are_stored_once_and_summarised_both_ways(tmp_path, monkeypatch
         reads.append(ticker)
         return list(zip(days, map(float, bars[ticker]), strict=True))
 
-    ic.evaluate(cfg, fetch=fetch)
+    later = datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc)
+    ic.evaluate(cfg, fetch=fetch, now=later)
     rows = {r["video_id"]: r for r in ic.load_rows(cfg, "victor")}
     assert set(rows["vid1"]["outcomes"]["QQQ"]) == {"1", "3", "5"}
     assert rows["vid1"]["outcomes"]["QQQ"]["1"]["entry"] == "2026-11-16"  # posted 15:00 New York, before the close
@@ -119,10 +123,74 @@ def test_outcomes_are_stored_once_and_summarised_both_ways(tmp_path, monkeypatch
     assert set(rows["vid2"]["outcomes"]["SPY"]) == {"1", "3"}  # entry 11-19: 5d not closed yet
     assert "KO" not in rows["vid1"]["outcomes"]  # unclear: not scored
     reads.clear()
-    ic.evaluate(cfg, fetch=fetch)
+    ic.evaluate(cfg, fetch=fetch, now=later)
     assert set(reads) <= {"SPY"}  # only the incomplete horizon is read again
     summary = ic.shadow_summary(cfg)["victor"]
     one = summary["by_horizon"]["1d"]
     assert one["n"] == 2 and one["hit_rate"] == 1.0  # QQQ 100→101 bullish, SPY 697→690 bearish
     assert one["mean_signed_pct"] == pytest.approx(((101 / 100 - 1) - (690 / 697 - 1)) * 100 / 2, abs=0.01)
     assert summary["videos"] == 2 and all("title" not in c for c in summary["latest"])
+
+
+NY_1100 = datetime(2026, 11, 24, 16, 0, tzinfo=timezone.utc)  # 11:00 New York on 11-24
+
+
+@pytest.mark.unit
+def test_a_live_bar_is_never_scored_or_stored(tmp_path):
+    d = [date(2026, 11, 20), date(2026, 11, 23), date(2026, 11, 24)]
+    prices = {"NVDA": list(zip(d, [125.5, 165.0, 170.0], strict=True)),
+              "SPY": list(zip(d, [690.0, 722.0, 725.0], strict=True)),
+              "BTC-USD": list(zip(d, [90_000.0, 95_000.0, 97_000.0], strict=True))}
+    published = datetime(2026, 11, 21, 14, 0, tzinfo=timezone.utc)
+    assert ic.outcome("NVDA", "bullish", published, prices, 1, now=NY_1100) is None  # 11-24 is still trading
+    assert ic.outcome("NVDA", "bullish", published, prices, 1,
+                      now=datetime(2026, 11, 24, 21, 15, tzinfo=timezone.utc)) is None  # closed, not yet final
+    done = ic.outcome("NVDA", "bullish", published, prices, 1, now=datetime(2026, 11, 24, 21, 31, tzinfo=timezone.utc))
+    assert (done["entry"], done["exit"]) == ("2026-11-23", "2026-11-24")
+    # crypto: the 11-24 bar closes at 11-25 00:00 UTC, so a review at 22:00 UTC on 11-24 sees it live
+    btc_post = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    assert ic.outcome("BTC-USD", "bullish", btc_post, prices, 1,
+                      now=datetime(2026, 11, 24, 22, 0, tzinfo=timezone.utc))["exit"] == "2026-11-23"
+    assert ic.outcome("BTC-USD", "bullish", btc_post, prices, 2,
+                      now=datetime(2026, 11, 24, 22, 0, tzinfo=timezone.utc)) is None
+    cfg = config(tmp_path)
+    ic._save(cfg, "victor", [{"video_id": "v", "title": "t", "published_at": published.isoformat(),
+                              "targets": [{"symbol": "NVDA", "stance": "bullish"}]}])
+    ic.evaluate(cfg, fetch=lambda t: prices[t], now=NY_1100)
+    assert "outcomes" not in ic.load_rows(cfg, "victor")[0]
+    ic.evaluate(cfg, fetch=lambda t: prices[t], now=datetime(2026, 11, 25, 0, 0, tzinfo=timezone.utc))
+    assert ic.load_rows(cfg, "victor")[0]["outcomes"]["NVDA"]["1"]["exit"] == "2026-11-24"
+
+
+@pytest.mark.unit
+def test_a_missing_close_never_shifts_the_sessions():
+    d = [date(2026, 11, 18), date(2026, 11, 19), date(2026, 11, 20), date(2026, 11, 23)]
+    prices = {"SPY": list(zip(d, [700.0, None, 690.0, 722.0], strict=True))}
+    published = datetime(2026, 11, 17, 22, 0, tzinfo=timezone.utc)
+    later = datetime(2026, 11, 25, tzinfo=timezone.utc)
+    assert ic.outcome("SPY", "bullish", published, prices, 1, now=later) is None  # 11-19 is the exit, unusable
+    assert ic.outcome("SPY", "bullish", published, prices, 2, now=later)["exit"] == "2026-11-20"
+
+
+@pytest.mark.unit
+def test_only_us_single_names_carry_an_excess_over_spy():
+    d = [date(2026, 11, 19), date(2026, 11, 20)]
+    prices = {"0700.HK": list(zip(d, [500.0, 510.0], strict=True)), "NVDA": list(zip(d, [146.0, 125.5], strict=True)),
+              "SPY": list(zip(d, [716.0, 690.0], strict=True))}
+    published, later = datetime(2026, 11, 18, 22, 0, tzinfo=timezone.utc), datetime(2026, 11, 25, tzinfo=timezone.utc)
+    assert "signed_excess_pct" not in ic.outcome("0700.HK", "bullish", published, prices, 1, now=later)
+    assert "signed_excess_pct" in ic.outcome("NVDA", "bullish", published, prices, 1, now=later)
+
+
+@pytest.mark.unit
+def test_one_stance_per_symbol_and_no_domain_like_symbols():
+    rows = [{"video_id": "v", "title": "t"}]
+    out = ic.extract(rows, runner_for([{"video_id": "v", "targets": [
+        {"symbol": "QQQ", "stance": "bullish"}, {"symbol": "qqq", "stance": "bearish"},
+        {"symbol": "NVDA", "stance": "bullish"}, {"symbol": "NVDA", "stance": "bullish"},
+        {"symbol": "X.COM", "stance": "bullish"}, {"symbol": "EVIL.IO", "stance": "bearish"},
+        {"symbol": "0700.HK", "stance": "bullish"}, {"symbol": "510300.SS", "stance": "bearish"},
+        {"symbol": "BRK-B", "stance": "neutral"}, {"symbol": "BTC-USD", "stance": "unclear"}]}]))
+    assert out["v"] == [{"symbol": "QQQ", "stance": "unclear"}, {"symbol": "NVDA", "stance": "bullish"},
+                        {"symbol": "0700.HK", "stance": "bullish"}, {"symbol": "510300.SS", "stance": "bearish"},
+                        {"symbol": "BRK-B", "stance": "neutral"}, {"symbol": "BTC-USD", "stance": "unclear"}]

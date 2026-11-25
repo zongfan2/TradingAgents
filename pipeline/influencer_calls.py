@@ -41,7 +41,12 @@ HORIZONS = (1, 3, 5)
 STANCES = ("bullish", "bearish", "neutral", "unclear")
 #: Market words → fixed symbols (index and asset proxies, not single names).
 INDEX_SYMBOLS = ("SPY", "QQQ", "SOXX", "GLD", "USO", "BTC-USD", "UUP", "2800.HK", "510300.SS")
-_SYMBOL = re.compile(r"[A-Z0-9]{1,6}(?:[.-][A-Z0-9]{1,4})?")
+#: A ticker, optionally with an exchange (.HK/.SS/.SZ), crypto (-USD) or
+#: share-class (BRK-B) suffix — never a domain-like name (X.COM), which the
+#: review's output check would reject.
+_SYMBOL = re.compile(r"[A-Z0-9]{1,6}(?:\.(?:HK|SS|SZ)|-USD|[.-][A-Z])?")
+#: How long after midnight UTC a crypto daily bar is taken as final.
+CRYPTO_SETTLE = timedelta(minutes=30)
 _ATOM = {"a": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
 EXTRACT_TIMEOUT_S = 60.0
 PRICE_BUDGET_S = 60.0
@@ -174,14 +179,15 @@ def extract(rows: list[dict], runner=None) -> dict[str, list[dict]]:
     for call in (output.get("calls") or []) if isinstance(output, dict) else []:
         if not isinstance(call, dict) or call.get("video_id") not in ids:
             continue
-        targets = []
+        stances: dict[str, str] = {}  # one stance per symbol: outcomes are keyed by symbol
         for target in call.get("targets") or []:
             if not isinstance(target, dict):
                 continue
             symbol, stance = str(target.get("symbol") or "").strip().upper(), target.get("stance")
             if _SYMBOL.fullmatch(symbol) and stance in STANCES:
-                targets.append({"symbol": symbol, "stance": stance})
-        out[call["video_id"]] = targets
+                # a symbol read two ways in one title has no stance
+                stances[symbol] = stance if stances.get(symbol, stance) == stance else "unclear"
+        out[call["video_id"]] = [{"symbol": sym, "stance": st} for sym, st in stances.items()]
     return out
 
 
@@ -232,40 +238,50 @@ def _run_extract(prompt: str) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def _close_time(symbol: str, day: date) -> datetime:
-    """When ``day``'s daily close is printed for ``symbol``."""
+def _close_time(symbol: str, day: date, *, settled: bool = False) -> datetime:
+    """When ``day``'s daily close is printed for ``symbol`` — or, with
+    ``settled``, from when that bar is final (the review's read-after time:
+    before it, Yahoo's bar for the day is the live session)."""
     if symbol.endswith("-USD"):  # crypto: Yahoo's daily bar closes at the next UTC midnight
-        return datetime.combine(day + timedelta(days=1), time(0, 0), tzinfo=timezone.utc)
+        close = datetime.combine(day + timedelta(days=1), time(0, 0), tzinfo=timezone.utc)
+        return close + CRYPTO_SETTLE if settled else close
     from pipeline.daily_review import _SESSION_CLOSE, _market
 
-    zone_name, close_at, _read_after = _SESSION_CLOSE[_market(symbol)]
-    return datetime.combine(day, close_at, tzinfo=ZoneInfo(zone_name))
+    zone_name, close_at, read_after = _SESSION_CLOSE[_market(symbol)]
+    return datetime.combine(day, read_after if settled else close_at, tzinfo=ZoneInfo(zone_name))
 
 
-def outcome(symbol: str, stance: str, published: datetime, prices: dict, horizon: int) -> dict | None:
-    """Signed return (and, for a single name, signed excess over SPY) over
+def outcome(symbol: str, stance: str, published: datetime, prices: dict, horizon: int,
+            now: datetime | None = None) -> dict | None:
+    """Signed return (and, for a US single name, signed excess over SPY) over
     ``horizon`` sessions from the first close after ``published``; None until
-    that session has closed or when a close is missing."""
+    the exit bar is final at ``now`` or when the entry or exit close is
+    missing (an unusable close stays in place, so sessions are never miscounted)."""
+    now = now or datetime.now(timezone.utc)
     sign = 1 if stance == "bullish" else -1
-    series = [(d, c) for d, c in prices.get(symbol, []) if c is not None]
+    series = prices.get(symbol, [])
     after = [i for i, (d, _c) in enumerate(series) if _close_time(symbol, d) > published]
     if not after or after[0] + horizon >= len(series):
         return None
     i = after[0]
     (d0, c0), (d1, c1) = series[i], series[i + horizon]
+    if c0 is None or c1 is None or _close_time(symbol, d1, settled=True) > now:
+        return None  # a live bar is never stored as a close
     result: dict[str, Any] = {"entry": d0.isoformat(), "exit": d1.isoformat(),
                               "signed_pct": round(sign * (c1 / c0 - 1) * 100, 2)}
-    if symbol not in INDEX_SYMBOLS:
+    if symbol not in INDEX_SYMBOLS and not symbol.endswith("-USD") and _close_time(symbol, d1) == _close_time(
+            "SPY", d1):  # a US single name: SPY's bars are the same sessions
         spy = {d: c for d, c in prices.get("SPY", []) if c is not None}
         if d0 in spy and d1 in spy:
             result["signed_excess_pct"] = round(sign * ((c1 / c0 - 1) - (spy[d1] / spy[d0] - 1)) * 100, 2)
     return result
 
 
-def evaluate(config: PipelineConfig, *, fetch=None, sources=SOURCES) -> None:
+def evaluate(config: PipelineConfig, *, fetch=None, sources=SOURCES, now: datetime | None = None) -> None:
     """Store every newly complete outcome on its row (computed once)."""
     from pipeline.daily_review import closes
 
+    now = now or datetime.now(timezone.utc)
     for source in sources:
         rows = load_rows(config, source.name)
         todo = [(r, t, h) for r in rows for t in (r.get("targets") or [])
@@ -278,7 +294,7 @@ def evaluate(config: PipelineConfig, *, fetch=None, sources=SOURCES) -> None:
         changed = False
         for row, target, horizon in todo:
             published = datetime.fromisoformat(row["published_at"])
-            result = outcome(target["symbol"], target["stance"], published, prices, horizon)
+            result = outcome(target["symbol"], target["stance"], published, prices, horizon, now)
             if result is not None:
                 row.setdefault("outcomes", {}).setdefault(target["symbol"], {})[str(horizon)] = result
                 changed = True
