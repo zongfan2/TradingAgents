@@ -61,10 +61,11 @@ A股 → 510300.SS) and asks for a stance only where the title states one (a
 question title without a lean is `unclear`). Output is schema-bound; a
 symbol outside the ticker pattern, an unknown video id or a stance outside
 the enum is dropped. A symbol is a numeric exchange code (0700.HK,
-510300.SS) or a letter-led ticker with an optional crypto (-USD) or
-share-class (BRK-B) suffix: a domain-like symbol (X.COM, BABA.HK) is dropped,
-as the review's output check rejects any host but a numeric exchange code,
-and so is a bare number (500 from 标普500). At most 8 targets are kept per
+510300.SS) or a letter-led ticker with an optional crypto (-USD) or US
+share-class (BRK-B; A–C) suffix: a domain-like symbol (X.COM, BABA.HK) is
+dropped, as the review's output check rejects any host but a numeric
+exchange code, and so are a bare number (500 from 标普500) and a foreign
+listing (VOD.L, which would be scored on the US clock and its calendar). At most 8 targets are kept per
 title (the summary reaches the review prompt). One stance per symbol
 and video: a symbol read two ways in one title is `unclear`. A call that used
 a web tool, or gave no structured output, fails (R1: retried alone, charged
@@ -88,8 +89,10 @@ bar can see one. The read (two months, SPY first, plus each target market's
 benchmark — 2800.HK, 510300.SS) must reach back to a close at or before
 publication, or the entry would be a guess, and the span from that close to
 the exit must list every session of the market (crypto: every day; another
-market: every date any series of that market lists in the read), or an
-unlisted session would shift the entry and shorten the horizon. A missing close
+market: every date any series of that market lists in the read, which must
+hold the market's benchmark — without it the target would be checked
+against itself, so the horizon waits for the next run), or an unlisted
+session would shift the entry and shorten the horizon. A missing close
 stays in place (sessions are never miscounted) and leaves the horizon
 incomplete, as does a US name's missing SPY close (a stored outcome
 never lacks its excess). A complete horizon is stored on the row and never
@@ -134,8 +137,8 @@ direction over 3d and 5d).
   charged: with no new titles it is retried one call a run until a run with
   a new title answers (2–3 a week), so giving it up can take weeks. It never
   holds back new titles, which go first.
-- A session missing from every series of its market in the read cannot be
-  seen; the market's benchmark is always read to make that unlikely.
+- A session missing from every series of its market in the read, the
+  benchmark's included, cannot be seen.
 - First live sample (Victor, 15 videos back to 10-07): 6 scored calls —
   1d hit 67 % / mean −0.20 %, 3d 17 % / −1.86 %, 5d 67 % / −0.63 %. Far too
   small for any conclusion.

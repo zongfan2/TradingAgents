@@ -44,10 +44,11 @@ STANCES = ("bullish", "bearish", "neutral", "unclear")
 #: Market words → fixed symbols (index and asset proxies, not single names).
 INDEX_SYMBOLS = ("SPY", "QQQ", "SOXX", "GLD", "USO", "BTC-USD", "UUP", "2800.HK", "510300.SS")
 #: A numeric exchange code (0700.HK, 510300.SS) or a letter-led ticker with
-#: an optional crypto (-USD) or share-class (BRK-B) suffix — never a
-#: domain-like name (X.COM, BABA.HK) or a bare number (500 from 标普500):
-#: the review's output check rejects any host but a numeric exchange code.
-_SYMBOL = re.compile(r"\d{1,6}\.(?:HK|SS|SZ)|[A-Z][A-Z0-9]{0,5}(?:-USD|[.-][A-Z])?")
+#: an optional crypto (-USD) or US share-class (BRK-B, A-C) suffix — never a
+#: domain-like name (X.COM, BABA.HK), a bare number (500 from 标普500) or a
+#: foreign listing (VOD.L, which would be scored on the US clock): the
+#: review's output check rejects any host but a numeric exchange code.
+_SYMBOL = re.compile(r"\d{1,6}\.(?:HK|SS|SZ)|[A-Z][A-Z0-9]{0,5}(?:-USD|[.-][A-C])?")
 #: Failed attempts of a title tried alone, in runs where another call
 #: answered, before it is given up (no targets): one title the model cannot
 #: handle must not hold back the rest, and an outage never gives one up.
@@ -316,13 +317,18 @@ def _market_of(symbol: str) -> str:
 def _sessions_complete(symbol: str, span: list, prices: dict) -> bool:
     """Whether ``span`` (the bar before the entry through the exit) lists
     every session of its market: crypto trades daily; another market's
-    sessions are those any series of that market lists in the read (its
-    benchmark is always read). A session row Yahoo has not listed would
-    otherwise shift the entry and shorten the horizon."""
+    sessions are those any series of that market lists in the read, which
+    must hold the market's benchmark (without it the target would be checked
+    against itself). A session row Yahoo has not listed would otherwise
+    shift the entry and shorten the horizon."""
+    from pipeline.daily_review import BENCHMARKS
+
     days = [d for d, _c in span]
     market = _market_of(symbol)
     if market == "crypto":
         return all((b - a).days == 1 for a, b in pairwise(days))
+    if BENCHMARKS[market] not in prices:
+        return False  # computed again next run, once the benchmark is read
     listed = {d for sym, bars in prices.items() if _market_of(sym) == market for d, _c in bars}
     return sorted(d for d in listed if days[0] <= d <= days[-1]) == days
 

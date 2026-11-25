@@ -189,6 +189,7 @@ def test_a_missing_close_never_shifts_the_sessions():
 def test_only_us_names_carry_an_excess_over_spy():
     d = [date(2026, 11, 18), date(2026, 11, 19), date(2026, 11, 20)]
     prices = {"0700.HK": list(zip(d, [495.0, 500.0, 510.0], strict=True)),
+              "2800.HK": list(zip(d, [23.0, 23.2, 23.4], strict=True)),
               "NVDA": list(zip(d, [150.0, 146.0, 125.5], strict=True)),
               "SPY": list(zip(d, [730.0, 716.0, 690.0], strict=True))}
     published, later = datetime(2026, 11, 18, 22, 0, tzinfo=timezone.utc), datetime(2026, 11, 25, tzinfo=timezone.utc)
@@ -216,7 +217,7 @@ def test_one_stance_per_symbol_and_no_domain_like_symbols():
 
 
 ACCEPTED = ("NVDA", "BRK.B", "BRK-B", "BTC-USD", "0700.HK", "510300.SS", "000001.SZ", "X", "A1B2C3", "2800.HK")
-REJECTED = ("BABA.HK", "X.SS", "X.COM", "EVIL.IO", "X.CO", "500", "EVIL.NET", "A.BC")
+REJECTED = ("BABA.HK", "X.SS", "X.COM", "EVIL.IO", "X.CO", "500", "EVIL.NET", "A.BC", "VOD.L", "SHOP.V")
 
 
 @pytest.mark.unit
@@ -413,6 +414,12 @@ def test_an_unlisted_session_never_shifts_the_entry_or_the_horizon():
               "2800.HK": [(hk[0], 23.0), (hk[2], 23.4), (hk[3], 23.6)]}  # 11-18 not listed
     assert ic.outcome("2800.HK", "bullish", published, prices, 1, now=LATER) is None
     assert ic.outcome("0700.HK", "bullish", published, prices, 1, now=LATER)["entry"] == "2026-11-18"
+    # without the market's benchmark in the read, a target is never checked against itself alone
+    alone = {"0700.HK": [(hk[0], 500.0), (hk[2], 510.0), (hk[3], 515.0)]}
+    assert ic.outcome("0700.HK", "bullish", published, alone, 1, now=LATER) is None
+    us = [date(2026, 11, 16), date(2026, 11, 17), date(2026, 11, 19)]  # 11-18 not listed, no SPY read
+    assert ic.outcome("QQQ", "bullish", datetime(2026, 11, 16, 22, 0, tzinfo=timezone.utc),
+                      {"QQQ": list(zip(us, [500.0, 505.0, 510.0], strict=True))}, 1, now=LATER) is None
     btc = [date(2026, 11, 17), date(2026, 11, 18), date(2026, 11, 20), date(2026, 11, 21)]  # 11-19 missing
     gap = {"BTC-USD": list(zip(btc, [90e3, 91e3, 92e3, 93e3], strict=True))}
     assert ic.outcome("BTC-USD", "bullish", datetime(2026, 11, 18, 12, 0, tzinfo=timezone.utc), gap, 1,
@@ -427,6 +434,17 @@ def test_each_markets_benchmark_is_read_for_its_calendar(tmp_path):
     reads = []
     ic.evaluate(cfg, fetch=lambda t: reads.append(t) or [], now=LATER)
     assert set(reads) == {"0700.HK", "2800.HK", "SPY"}
+    hk = [date(2026, 11, 17), date(2026, 11, 18), date(2026, 11, 19)]
+
+    def no_benchmark(ticker):
+        if ticker == "2800.HK":
+            raise RuntimeError("2800.HK down")
+        return list(zip(hk, [500.0, 505.0, 510.0], strict=True))
+
+    ic.evaluate(cfg, fetch=no_benchmark, now=LATER)
+    assert "outcomes" not in ic.load_rows(cfg, "victor")[0]
+    ic.evaluate(cfg, fetch=lambda t: list(zip(hk, [500.0, 505.0, 510.0], strict=True)), now=LATER)
+    assert ic.load_rows(cfg, "victor")[0]["outcomes"]["0700.HK"]["1"]["entry"] == "2026-11-18"
 
 
 def extract_env(monkeypatch, envelope=None, returncode=0, timeout=False):
