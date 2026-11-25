@@ -37,8 +37,11 @@ feed's `feed_updated` (for audit), `targets` (R2) and, once known,
 `outcomes` (R3). A failed feed read is logged and retried on the next run;
 rows are never dropped. A title whose extraction failed is retried alone
 (new titles still go in one call, so one title the model cannot handle never
-holds back the rest) and given up — no targets, `extract_failed` — after 5
-attempts.
+holds back the rest), at most two such retries a run, and given up — no
+targets, `extract_failed` — after 5 attempts. The step has a 90 s budget
+inside the review (the whole review must fit the watchdog's 15-minute task
+limit): no call starts after it, waiting titles stay pending, and the store
+is saved after each call so an interrupted run keeps its progress.
 
 ### R2 — Extract (one schema-bound call per source with new titles)
 
@@ -67,24 +70,26 @@ For each `bullish` / `bearish` target, the entry is the first daily close
 UTC midnight), so a title posted after the move it describes never earns
 that move (2026-11-23: a bullish NVDA title went up after NVDA's +31 %
 close). Over 1, 3 and 5 sessions from that close: the signed return (stance
-sign × return) and, for US single names, the signed excess over SPY on the
-same dates. A horizon is complete only when its exit bar is final at the time
+sign × return) and, for US names (any US symbol but the fixed index proxies:
+single names and other ETFs such as SMH alike), the signed excess over SPY on
+the same dates. A horizon is complete only when its exit bar is final at the time
 of the read (the review's read-after time — US 16:30 New York, cn 16:00
 Shanghai, hk 17:00 Hong Kong; crypto 00:30 UTC the next day): Yahoo's bar for
 a session still trading is the live price, and a catch-up review or a crypto
 bar can see one. The read (two months, SPY first) must reach back to a close
 at or before publication, or the entry would be a guess. A missing close
 stays in place (sessions are never miscounted) and leaves the horizon
-incomplete, as does a US single name's missing SPY close (a stored outcome
+incomplete, as does a US name's missing SPY close (a stored outcome
 never lacks its excess). A complete horizon is stored on the row and never
 recomputed; an incomplete one is computed again on the next run, for calls up
 to 40 days old.
 
 `shadow_summary` gives, per source and horizon: `n`, the hit rate (signed
-return > 0), the mean signed return and the mean signed excess for single
-names — following the call; fading it is the same numbers with the sign
-flipped (the prior art finds most finfluencers anti-skilled) — plus the last
-five calls with their outcomes. The daily review's facts carry it as
+return > 0), the mean signed return and the US names' mean signed excess
+(`us_names_n`, `us_names_mean_signed_excess_pct`) — following the call;
+fading it is the same numbers with the sign flipped (the prior art finds
+most finfluencers anti-skilled) — plus the last five calls with their
+outcomes. The daily review's facts carry it as
 `influencer_shadow`; the prompt says it is shadow data, not a rule, and
 that under 10 samples it is a watch item only.
 

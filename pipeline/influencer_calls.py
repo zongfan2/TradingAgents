@@ -11,6 +11,7 @@ import json
 import logging
 import re
 import subprocess
+import time as _time
 import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -49,6 +50,11 @@ _SYMBOL = re.compile(r"\d{1,6}\.(?:HK|SS|SZ)|[A-Z][A-Z0-9]{0,5}(?:-USD|[.-][A-Z]
 #: Extraction attempts before a title is given up (no targets): one title the
 #: model cannot handle must not hold back the rest.
 EXTRACT_MAX_ATTEMPTS = 5
+#: The extraction step's share of the review's time (the whole review must
+#: fit the watchdog's 15-minute task limit): no call starts after it is spent,
+#: and at most EXTRACT_RETRIES_PER_RUN failed titles are retried per run.
+EXTRACT_BUDGET_S = 90.0
+EXTRACT_RETRIES_PER_RUN = 2
 #: Calls older than this are no longer evaluated: the price read covers two
 #: months, and an entry must have a bar before publication in that read.
 SCORE_WINDOW_DAYS = 40
@@ -142,13 +148,17 @@ def parse_feed(text: str) -> list[dict]:
     return out
 
 
-def refresh(config: PipelineConfig, *, fetch=None, runner=None, sources=SOURCES) -> dict[str, int]:
+def refresh(config: PipelineConfig, *, fetch=None, runner=None, sources=SOURCES,
+            clock=_time.monotonic) -> dict[str, int]:
     """Add new videos and extract the titles not yet extracted; returns new
-    rows per source. Never raises: a failed title is retried on the next run
+    rows per source. Never raises: a failed title is retried on a later run
     — alone after its first failure, so it cannot hold back the others —
-    and given up (no targets) after EXTRACT_MAX_ATTEMPTS."""
+    and given up (no targets) after EXTRACT_MAX_ATTEMPTS. New titles go
+    first; no call starts once EXTRACT_BUDGET_S is spent, and the store is
+    saved after each call, so an interrupted run keeps its progress."""
     added: dict[str, int] = {}
     seen_at = datetime.now(timezone.utc).isoformat()
+    deadline = clock() + EXTRACT_BUDGET_S
     for source in sources:
         rows = load_rows(config, source.name)
         known = {r["video_id"] for r in rows}
@@ -165,7 +175,14 @@ def refresh(config: PipelineConfig, *, fetch=None, runner=None, sources=SOURCES)
         added[source.name] = len(new)
         pending = [r for r in rows if r.get("targets") is None]
         fresh = [r for r in pending if not r.get("extract_attempts")]
-        for group in ([fresh] if fresh else []) + [[r] for r in pending if r.get("extract_attempts")]:
+        retries = [[r] for r in pending if r.get("extract_attempts")][:EXTRACT_RETRIES_PER_RUN]
+        rows.sort(key=lambda r: r.get("published_at", ""))
+        if new:
+            _save(config, source.name, rows)
+        for group in ([fresh] if fresh else []) + retries:
+            if clock() > deadline:
+                logger.warning("influencer calls: extraction budget spent — %s titles wait", source.name)
+                break
             try:
                 extracted = extract(group, runner)
             except Exception as exc:
@@ -181,8 +198,6 @@ def refresh(config: PipelineConfig, *, fetch=None, runner=None, sources=SOURCES)
                 if row["extract_attempts"] >= EXTRACT_MAX_ATTEMPTS:
                     logger.warning("influencer calls: %s title %s given up", source.name, row["video_id"])
                     row["targets"], row["extract_failed"] = [], True
-        if new or pending:
-            rows.sort(key=lambda r: r.get("published_at", ""))
             _save(config, source.name, rows)
     return added
 
@@ -275,12 +290,13 @@ def _close_time(symbol: str, day: date, *, settled: bool = False) -> datetime:
 
 def outcome(symbol: str, stance: str, published: datetime, prices: dict, horizon: int,
             now: datetime | None = None) -> dict | None:
-    """Signed return (and, for a US single name, signed excess over SPY) over
+    """Signed return (and, for a US name — any US symbol but the fixed index
+    proxies, an ETF such as SMH included — signed excess over SPY) over
     ``horizon`` sessions from the first close after ``published``; None until
     the exit bar is final at ``now``, when the read does not reach back to a
     close before publication (the entry would be a guess), when the entry
     or exit close is missing (an unusable close stays in place, so sessions
-    are never miscounted) or, for a US single name, while SPY's closes for
+    are never miscounted) or, for a US name, while SPY's closes for
     the same sessions are missing."""
     now = now or datetime.now(timezone.utc)
     sign = 1 if stance == "bullish" else -1
@@ -297,7 +313,7 @@ def outcome(symbol: str, stance: str, published: datetime, prices: dict, horizon
     result: dict[str, Any] = {"entry": d0.isoformat(), "exit": d1.isoformat(),
                               "signed_pct": round(sign * (c1 / c0 - 1) * 100, 2)}
     if symbol not in INDEX_SYMBOLS and not symbol.endswith("-USD") and _close_time(symbol, d1) == _close_time(
-            "SPY", d1):  # a US single name: SPY's bars are the same sessions
+            "SPY", d1):  # a US name: SPY's bars are the same sessions
         spy = {d: c for d, c in prices.get("SPY", []) if c is not None}
         if d0 not in spy or d1 not in spy:
             return None  # computed again next run: a stored outcome never lacks its excess
@@ -334,8 +350,8 @@ def evaluate(config: PipelineConfig, *, fetch=None, sources=SOURCES, now: dateti
 
 def shadow_summary(config: PipelineConfig, sources=SOURCES) -> dict:
     """Per source and horizon: n, hit rate and mean signed return of
-    following the calls (fading is the same with the sign flipped), plus the
-    latest calls."""
+    following the calls (fading is the same with the sign flipped), the US
+    names' mean signed excess over SPY, plus the latest calls."""
     out = {}
     for source in sources:
         rows = load_rows(config, source.name)
@@ -354,8 +370,8 @@ def shadow_summary(config: PipelineConfig, sources=SOURCES) -> dict:
                 "n": len(signed),
                 "hit_rate": round(sum(v > 0 for v in signed) / len(signed), 2) if signed else None,
                 "mean_signed_pct": round(sum(signed) / len(signed), 2) if signed else None,
-                "single_names_n": len(excess),
-                "single_names_mean_signed_excess_pct": round(sum(excess) / len(excess), 2) if excess else None,
+                "us_names_n": len(excess),
+                "us_names_mean_signed_excess_pct": round(sum(excess) / len(excess), 2) if excess else None,
             }
         # No titles: they are untrusted text and this summary reaches a model.
         latest = [{"published_at": r["published_at"][:16], "targets": r.get("targets"),

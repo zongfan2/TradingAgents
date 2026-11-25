@@ -176,7 +176,7 @@ def test_a_missing_close_never_shifts_the_sessions():
 
 
 @pytest.mark.unit
-def test_only_us_single_names_carry_an_excess_over_spy():
+def test_only_us_names_carry_an_excess_over_spy():
     d = [date(2026, 11, 18), date(2026, 11, 19), date(2026, 11, 20)]
     prices = {"0700.HK": list(zip(d, [495.0, 500.0, 510.0], strict=True)),
               "NVDA": list(zip(d, [150.0, 146.0, 125.5], strict=True)),
@@ -184,6 +184,9 @@ def test_only_us_single_names_carry_an_excess_over_spy():
     published, later = datetime(2026, 11, 18, 22, 0, tzinfo=timezone.utc), datetime(2026, 11, 25, tzinfo=timezone.utc)
     assert "signed_excess_pct" not in ic.outcome("0700.HK", "bullish", published, prices, 1, now=later)
     assert "signed_excess_pct" in ic.outcome("NVDA", "bullish", published, prices, 1, now=later)
+    soxl = {**prices, "SOXL": prices["NVDA"]}  # an ETF outside the index proxies counts as a US name
+    assert "signed_excess_pct" in ic.outcome("SOXL", "bullish", published, soxl, 1, now=later)
+    assert "signed_excess_pct" not in ic.outcome("SPY", "bullish", published, prices, 1, now=later)
 
 
 @pytest.mark.unit
@@ -292,3 +295,51 @@ def test_one_failing_title_never_holds_back_the_others(tmp_path):
         ic.refresh(cfg, fetch=lambda url: FEED, runner=runner)
     vid2 = {r["video_id"]: r for r in ic.load_rows(cfg, "victor")}["vid2"]
     assert vid2["targets"] == [] and vid2["extract_failed"] is True
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+def seed_pending(cfg, n, attempts):
+    ic._save(cfg, "victor", [{"video_id": f"v{i:02d}", "title": "t", "published_at": f"2026-11-{i + 1:02d}T14:00:00+00:00",
+                              "targets": None, "extract_attempts": attempts} for i in range(n)])
+
+
+@pytest.mark.unit
+def test_extraction_retries_are_capped_and_budgeted(tmp_path):
+    cfg, clock, calls = config(tmp_path), Clock(), []
+
+    def slow_failure(prompt):
+        calls.append(prompt)
+        clock.t += ic.EXTRACT_TIMEOUT_S
+        raise TimeoutError("timed out")
+
+    seed_pending(cfg, 15, attempts=1)
+    ic.refresh(cfg, fetch=lambda url: "<feed xmlns='http://www.w3.org/2005/Atom'/>", runner=slow_failure, clock=clock)
+    assert len(calls) == ic.EXTRACT_RETRIES_PER_RUN  # 15 failed titles: two single retries a run, not fifteen
+    assert sorted(r.get("extract_attempts") for r in ic.load_rows(cfg, "victor"))[-2:] == [2, 2]
+    calls.clear()
+    clock.t = 0.0
+    ic.refresh(cfg, fetch=lambda url: FEED, runner=slow_failure, clock=clock)  # two new titles plus retries
+    assert len(calls) == 2 and "vid1" in calls[0]  # new titles first; no call starts once 90 s are spent
+
+
+@pytest.mark.unit
+def test_an_interrupted_extraction_keeps_its_progress(tmp_path):
+    cfg, calls = config(tmp_path), []
+    seed_pending(cfg, 3, attempts=1)
+
+    def killed_on_second(prompt):
+        calls.append(prompt)
+        if len(calls) == 2:
+            raise SystemExit("watchdog")
+        raise RuntimeError("model")
+
+    with pytest.raises(SystemExit):
+        ic.refresh(cfg, fetch=lambda url: "<feed xmlns='http://www.w3.org/2005/Atom'/>", runner=killed_on_second)
+    assert [r["extract_attempts"] for r in ic.load_rows(cfg, "victor")] == [2, 1, 1]
