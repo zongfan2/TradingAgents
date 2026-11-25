@@ -495,3 +495,16 @@ def test_a_failed_or_timed_out_call_is_recorded_as_failed(monkeypatch):
 def test_a_clean_answer_passes(monkeypatch):
     usage, _failed = extract_env(monkeypatch, {"structured_output": {"calls": []}, "_tool_calls": {}})
     assert ic.REAL_RUN_EXTRACT("prompt") == {"calls": []} and usage == ["influencer_calls"]
+
+
+@pytest.mark.unit
+def test_no_trading_path_reads_the_influencer_store():
+    """Shadow only (spec R4): outside the module itself, the daily review is
+    the only reader — no trigger, gate, order, digest or prompt path."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    readers = {str(path.relative_to(root)) for pattern in ("pipeline/**/*.py", "tradingagents/**/*.py", "cli/**/*.py")
+               for path in root.glob(pattern)
+               if re.search(r"influencer|\binfluencers\b", path.read_text(encoding="utf-8"))}
+    assert readers == {"pipeline/influencer_calls.py", "pipeline/daily_review.py"}
