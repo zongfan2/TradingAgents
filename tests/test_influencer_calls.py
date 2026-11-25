@@ -1,5 +1,6 @@
 """Influencer calls, shadow-evaluated (specs/influencer-signals.md)."""
 
+import re
 import subprocess
 from datetime import date, datetime, timezone
 
@@ -21,6 +22,13 @@ FEED = """<?xml version="1.0" encoding="UTF-8"?>
 
 
 LATER = datetime(2026, 11, 26, tzinfo=timezone.utc)  # every bar in these tests is final
+
+
+def feed_with(*extra):
+    """FEED plus one new upload per id (published 11-20 onwards)."""
+    entries = "".join(f"<entry><yt:videoId>{v}</yt:videoId><title>t {v}</title>"
+                      f"<published>2026-11-{20 + i:02d}T14:00:00+00:00</published></entry>" for i, v in enumerate(extra))
+    return FEED.replace("</feed>", entries + "</feed>")
 
 
 def config(tmp_path):
@@ -285,19 +293,25 @@ def test_one_failing_title_never_holds_back_the_others(tmp_path):
 
     def runner(prompt):
         if "vid2" in prompt:
-            raise ic.TitleRejected("this title steers the model to the web")
-        return {"calls": [{"video_id": "vid1", "targets": [{"symbol": "QQQ", "stance": "bullish"}]}]}
+            raise RuntimeError("this title breaks the call")  # any failure: a refusal, an error result
+        return {"calls": [{"video_id": v, "targets": [{"symbol": "QQQ", "stance": "bullish"}]}
+                          for v in re.findall(r'"video_id": "(\w+)"', prompt)]}
 
     ic.refresh(cfg, fetch=lambda url: FEED, runner=runner)
-    assert [r["targets"] for r in ic.load_rows(cfg, "victor")] == [None, None]  # the batch failed
+    rows = {r["video_id"]: r for r in ic.load_rows(cfg, "victor")}
+    assert [r["targets"] for r in rows.values()] == [None, None]  # the batch failed: split, nobody charged
+    assert all(r["extract_alone"] and "extract_attempts" not in r for r in rows.values())
     ic.refresh(cfg, fetch=lambda url: FEED, runner=runner)
     rows = {r["video_id"]: r for r in ic.load_rows(cfg, "victor")}
     assert rows["vid1"]["targets"] == [{"symbol": "QQQ", "stance": "bullish"}] and rows["vid2"]["targets"] is None
-    assert rows["vid2"]["extract_attempts"] == 1  # the failed batch charged nobody; alone, it is charged
-    for _ in range(ic.EXTRACT_MAX_ATTEMPTS - 1):
-        ic.refresh(cfg, fetch=lambda url: FEED, runner=runner)
-    vid2 = {r["video_id"]: r for r in ic.load_rows(cfg, "victor")}["vid2"]
-    assert vid2["targets"] == [] and vid2["extract_failed"] is True
+    assert rows["vid2"]["extract_attempts"] == 1  # vid1 answered in that run: vid2 is the cause
+    ic.refresh(cfg, fetch=lambda url: FEED, runner=runner)  # nothing else answered: no charge
+    assert {r["video_id"]: r for r in ic.load_rows(cfg, "victor")}["vid2"]["extract_attempts"] == 1
+    for k in range(ic.EXTRACT_MAX_ATTEMPTS - 1):  # runs with a new title that answers
+        ic.refresh(cfg, fetch=lambda url, k=k: feed_with(f"new{k}"), runner=runner)
+    rows = {r["video_id"]: r for r in ic.load_rows(cfg, "victor")}
+    assert rows["vid2"]["targets"] == [] and rows["vid2"]["extract_failed"] is True
+    assert all(rows[f"new{k}"]["targets"] for k in range(ic.EXTRACT_MAX_ATTEMPTS - 1))
 
 
 class Clock:
@@ -323,25 +337,26 @@ EMPTY_FEED = "<feed xmlns='http://www.w3.org/2005/Atom'/>"
 def test_extraction_retries_are_capped_and_budgeted(tmp_path):
     cfg, clock, calls = config(tmp_path), Clock(), []
 
-    def rejected(prompt):
+    def omits(prompt):  # answers, without the title
         calls.append(prompt)
-        raise ic.TitleRejected("no structured output")
+        return {"calls": []}
 
     seed_pending(cfg, 15, attempts=1)
-    ic.refresh(cfg, fetch=lambda url: EMPTY_FEED, runner=rejected, clock=clock)
+    ic.refresh(cfg, fetch=lambda url: EMPTY_FEED, runner=omits, clock=clock)
     assert len(calls) == ic.EXTRACT_RETRIES_PER_RUN  # 15 titles to retry alone: a few a run, not fifteen
+    assert sorted(r["extract_attempts"] for r in ic.load_rows(cfg, "victor")).count(2) == ic.EXTRACT_RETRIES_PER_RUN
     first = set(calls)
     calls.clear()
-    ic.refresh(cfg, fetch=lambda url: EMPTY_FEED, runner=rejected, clock=clock)
+    ic.refresh(cfg, fetch=lambda url: EMPTY_FEED, runner=omits, clock=clock)
     assert not first & set(calls)  # least recently tried first: the others get their turn
 
-    def slow_timeout(prompt):
+    def slow(prompt):
         calls.append(prompt)
         clock.t += ic.EXTRACT_TIMEOUT_S
-        raise subprocess.TimeoutExpired("claude", ic.EXTRACT_TIMEOUT_S)
+        return {"calls": []}
 
     calls.clear()
-    ic.refresh(cfg, fetch=lambda url: FEED, runner=slow_timeout, clock=clock)  # two new titles plus retries
+    ic.refresh(cfg, fetch=lambda url: FEED, runner=slow, clock=clock)  # two new titles plus retries
     assert len(calls) == 2 and "vid1" in calls[0]  # new titles first; no call starts once 90 s are spent
 
 
@@ -350,15 +365,18 @@ def test_an_interrupted_extraction_keeps_its_progress(tmp_path):
     cfg, calls = config(tmp_path), []
     seed_pending(cfg, 3, attempts=1)
 
-    def killed_on_second(prompt):
+    def killed_on_third(prompt):
         calls.append(prompt)
-        if len(calls) == 2:
+        if len(calls) == 1:
+            return {"calls": [{"video_id": "v00", "targets": []}]}
+        if len(calls) == 3:
             raise SystemExit("watchdog")
-        raise ic.TitleRejected("model")
+        raise RuntimeError("model")
 
     with pytest.raises(SystemExit):
-        ic.refresh(cfg, fetch=lambda url: EMPTY_FEED, runner=killed_on_second)
-    assert [r["extract_attempts"] for r in ic.load_rows(cfg, "victor")] == [2, 1, 1]
+        ic.refresh(cfg, fetch=lambda url: EMPTY_FEED, runner=killed_on_third)
+    rows = ic.load_rows(cfg, "victor")
+    assert rows[0]["targets"] == [] and [r.get("extract_attempts") for r in rows] == [None, 2, 1]
 
 
 @pytest.mark.unit
@@ -366,15 +384,15 @@ def test_a_provider_outage_charges_no_title(tmp_path):
     cfg, calls = config(tmp_path), []
     seed_pending(cfg, 3)
 
-    def outage(prompt):
+    def outage(prompt):  # a missing CLI, or a route that drops the schema: every call fails
         calls.append(prompt)
         raise FileNotFoundError("claude")
 
     for _ in range(ic.EXTRACT_MAX_ATTEMPTS + 1):
         ic.refresh(cfg, fetch=lambda url: EMPTY_FEED, runner=outage)
     rows = ic.load_rows(cfg, "victor")
-    assert len(calls) == ic.EXTRACT_MAX_ATTEMPTS + 1  # one batch call a run, never split, never charged
-    assert not any(r.get("extract_failed") or r.get("extract_attempts") or r.get("extract_alone") for r in rows)
+    assert len(calls) == 1 + ic.EXTRACT_FAILS_BEFORE_STOP * ic.EXTRACT_MAX_ATTEMPTS  # a run stops early
+    assert not any(r.get("extract_failed") or r.get("extract_attempts") for r in rows)
     ic.refresh(cfg, fetch=lambda url: EMPTY_FEED, runner=runner_for(
         [{"video_id": r["video_id"], "targets": []} for r in rows]))
     assert [r["targets"] for r in ic.load_rows(cfg, "victor")] == [[], [], []]
@@ -438,7 +456,7 @@ def extract_env(monkeypatch, envelope=None, returncode=0, timeout=False):
 ])
 def test_an_unusable_answer_is_rejected_and_its_usage_recorded(monkeypatch, envelope):
     usage, failed = extract_env(monkeypatch, envelope)
-    with pytest.raises(ic.TitleRejected):
+    with pytest.raises(RuntimeError, match="web tools|no structured output"):
         ic.REAL_RUN_EXTRACT("prompt")
     assert usage == ["influencer_calls"] and failed == []
 
@@ -446,9 +464,9 @@ def test_an_unusable_answer_is_rejected_and_its_usage_recorded(monkeypatch, enve
 @pytest.mark.unit
 def test_a_failed_or_timed_out_call_is_recorded_as_failed(monkeypatch):
     usage, failed = extract_env(monkeypatch, returncode=1)
-    with pytest.raises(RuntimeError) as exc:
+    with pytest.raises(RuntimeError, match="exit 1"):
         ic.REAL_RUN_EXTRACT("prompt")
-    assert not isinstance(exc.value, ic.TitleRejected) and failed == ["influencer_calls"] and usage == []
+    assert failed == ["influencer_calls"] and usage == []
     usage, failed = extract_env(monkeypatch, timeout=True)
     with pytest.raises(subprocess.TimeoutExpired):
         ic.REAL_RUN_EXTRACT("prompt")

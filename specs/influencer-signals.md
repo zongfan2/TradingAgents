@@ -35,21 +35,23 @@ uploads) and keeps one row per video in
 first read, `published_at` (the feed's UTC instant), `first_seen_at`, the
 feed's `feed_updated` (for audit), `targets` (R2) and, once known,
 `outcomes` (R3). A failed feed read is logged and retried on the next run;
-rows are never dropped. New titles go in one call; a title that call could
-not settle (the model used a web tool or gave no structured output, the call
-timed out, or the answer omitted it) is retried alone — at most five a run,
-least recently tried first — so one title the model cannot handle never
-holds back the rest, and given up (no targets, `extract_failed`) after 5
-failures alone. A failed call (CLI missing, auth, exit code) is the
-provider's: no title is charged, nothing is split, and the rest wait for the
-next run. The step has a 90 s budget
-inside the review (the whole review must fit the watchdog's 15-minute task
-limit): no call starts after it, waiting titles stay pending, and the store
-is saved after each call so an interrupted run keeps its progress.
+rows are never dropped. New titles go in one call; a title that call did
+not settle (any failure — a web tool, no structured output, an error result,
+a timeout, an exit code — or an answer that omitted it) is retried alone, at
+most five a run, least recently tried first, so one title the model cannot
+handle never holds back the rest. A failure alone is charged to the title
+only in a run where another call answered (the route works, so the title is
+the cause); after 5 charges it is given up (no targets, `extract_failed`). A
+run in which no call answers stops after two failures and charges nothing:
+an outage, or a route that drops the schema, never gives a title up. The
+step has a 90 s budget inside the review (the whole review must fit the
+watchdog's 15-minute task limit): no call starts after it, waiting titles
+stay pending, and the store is saved after each call so an interrupted run
+keeps its progress.
 
-### R2 — Extract (one schema-bound call per source with new titles)
+### R2 — Extract (schema-bound calls: new titles together, retries alone)
 
-The titles are untrusted data. One hermetic `claude -p` call on the digest's
+The titles are untrusted data. A hermetic `claude -p` call on the digest's
 summary model (Haiku 5.5, role `collect`, usage component
 `influencer_calls`) turns each new title into `targets`: `{symbol, stance}`
 with stance `bullish` / `bearish` / `neutral` / `unclear`. The prompt maps
@@ -65,7 +67,8 @@ as the review's output check rejects any host but a numeric exchange code,
 and so is a bare number (500 from 标普500). At most 8 targets are kept per
 title (the summary reaches the review prompt). One stance per symbol
 and video: a symbol read two ways in one title is `unclear`. A call that used
-a web tool is rejected (nothing is stored, retried next run).
+a web tool, or gave no structured output, fails (R1: retried alone, charged
+only when another call of the run answered).
 
 ### R3 — Shadow evaluation
 
@@ -127,9 +130,10 @@ direction over 3d and 5d).
 - A title edited before our first read is scored as edited: the feed has no
   title history. The title is kept as first read, and `first_seen_at` /
   `feed_updated` are stored so such rows can be found later.
-- A call timing out is charged to the titles it carried, as a title can
-  make the model run long; a provider hang of five review days or more
-  could therefore give up a title tried alone.
+- A title that fails alone while no other call of the run answers is never
+  charged: with no new titles it is retried one call a run until a run with
+  a new title answers (2–3 a week), so giving it up can take weeks. It never
+  holds back new titles, which go first.
 - A session missing from every series of its market in the read cannot be
   seen; the market's benchmark is always read to make that unlikely.
 - First live sample (Victor, 15 videos back to 10-07): 6 scored calls —

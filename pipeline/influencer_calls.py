@@ -27,12 +27,6 @@ from pipeline.config import PipelineConfig
 logger = logging.getLogger("pipeline.influencer_calls")
 
 
-class TitleRejected(RuntimeError):
-    """The model ran but its answer for these titles is unusable (it used a
-    web tool or gave no structured output): charged to the titles, unlike a
-    failed call (CLI, auth, exit code), which is the provider's."""
-
-
 @dataclass(frozen=True)
 class Source:
     name: str
@@ -54,9 +48,12 @@ INDEX_SYMBOLS = ("SPY", "QQQ", "SOXX", "GLD", "USO", "BTC-USD", "UUP", "2800.HK"
 #: domain-like name (X.COM, BABA.HK) or a bare number (500 from 标普500):
 #: the review's output check rejects any host but a numeric exchange code.
 _SYMBOL = re.compile(r"\d{1,6}\.(?:HK|SS|SZ)|[A-Z][A-Z0-9]{0,5}(?:-USD|[.-][A-Z])?")
-#: Failed attempts of a title tried alone before it is given up (no targets):
-#: one title the model cannot handle must not hold back the rest.
+#: Failed attempts of a title tried alone, in runs where another call
+#: answered, before it is given up (no targets): one title the model cannot
+#: handle must not hold back the rest, and an outage never gives one up.
 EXTRACT_MAX_ATTEMPTS = 5
+#: Failed calls after which a run with no answered call stops (an outage).
+EXTRACT_FAILS_BEFORE_STOP = 2
 #: The extraction step's share of the review's time (the whole review must
 #: fit the watchdog's 15-minute task limit): no call starts after it is spent,
 #: and at most EXTRACT_RETRIES_PER_RUN titles are retried alone per run.
@@ -161,12 +158,15 @@ def refresh(config: PipelineConfig, *, fetch=None, runner=None, sources=SOURCES,
             clock=_time.monotonic) -> dict[str, int]:
     """Add new videos and extract the titles not yet extracted; returns new
     rows per source. Never raises. New titles go in one call; a title that
-    call could not settle (a rejected answer, a timeout, an omitted id) is
-    retried alone, least recently tried first, and given up (no targets)
-    after EXTRACT_MAX_ATTEMPTS failures alone. A failed call (CLI, auth,
-    exit code) is the provider's: nothing is charged and the rest wait for
-    the next run. No call starts once EXTRACT_BUDGET_S is spent; the store is
-    saved after each call, so an interrupted run keeps its progress."""
+    call did not settle (any failure, or an omitted id) is retried alone,
+    least recently tried first. A failure alone is charged to the title only
+    in a run where another call answered (the route works, so the title is
+    the cause) and the title is given up (no targets) after
+    EXTRACT_MAX_ATTEMPTS charges; a run in which no call answers stops after
+    EXTRACT_FAILS_BEFORE_STOP failures and charges nothing (an outage, or a
+    route that drops the schema). No call starts once EXTRACT_BUDGET_S is
+    spent; the store is saved after each call, so an interrupted run keeps
+    its progress."""
     added: dict[str, int] = {}
     seen_at = datetime.now(timezone.utc).isoformat()
     deadline = clock() + EXTRACT_BUDGET_S
@@ -190,35 +190,46 @@ def refresh(config: PipelineConfig, *, fetch=None, runner=None, sources=SOURCES,
         rows.sort(key=lambda r: r.get("published_at", ""))
         if new:
             _save(config, source.name, rows)
+        answered, failures, uncharged = False, 0, []
         for group in ([fresh] if fresh else []) + [[r] for r in alone[:EXTRACT_RETRIES_PER_RUN]]:
             if clock() > deadline:
                 logger.warning("influencer calls: extraction budget spent — %s titles wait", source.name)
                 break
+            if not answered and failures >= EXTRACT_FAILS_BEFORE_STOP:
+                logger.warning("influencer calls: extraction for %s keeps failing — retried next run", source.name)
+                break
             tried_at = datetime.now(timezone.utc).isoformat()
             try:
                 extracted = extract(group, runner)
-            except (TitleRejected, subprocess.TimeoutExpired) as exc:
-                logger.warning("influencer calls: extraction for %s rejected (%s)", source.name, type(exc).__name__)
-                extracted = {}
             except Exception as exc:
-                logger.warning("influencer calls: extraction call for %s failed (%s) — retried next run",
-                               source.name, type(exc).__name__)
-                break
+                logger.warning("influencer calls: extraction for %s failed (%s)", source.name, type(exc).__name__)
+                extracted, failures = None, failures + 1
+            if extracted is not None and not answered:
+                answered = True  # the route answers: this run's failures alone are the titles'
+                for row in uncharged:
+                    _charge(row, source.name)
             for row in group:
-                if row["video_id"] in extracted:
+                if extracted and row["video_id"] in extracted:
                     row["targets"] = extracted[row["video_id"]]
                     row["extracted_at"] = datetime.now(timezone.utc).isoformat()
                     for key in ("extract_alone", "extract_attempts", "extract_tried_at"):
                         row.pop(key, None)
                     continue
                 row["extract_alone"], row["extract_tried_at"] = True, tried_at
-                if len(group) == 1:  # only a title tried alone is charged with the failure
-                    row["extract_attempts"] = row.get("extract_attempts", 0) + 1
-                    if row["extract_attempts"] >= EXTRACT_MAX_ATTEMPTS:
-                        logger.warning("influencer calls: %s title %s given up", source.name, row["video_id"])
-                        row["targets"], row["extract_failed"] = [], True
+                if len(group) == 1:  # only a title tried alone can be the cause
+                    if answered:
+                        _charge(row, source.name)
+                    else:
+                        uncharged.append(row)
             _save(config, source.name, rows)
     return added
+
+
+def _charge(row: dict, source: str) -> None:
+    row["extract_attempts"] = row.get("extract_attempts", 0) + 1
+    if row["extract_attempts"] >= EXTRACT_MAX_ATTEMPTS:
+        logger.warning("influencer calls: %s title %s given up", source, row["video_id"])
+        row["targets"], row["extract_failed"] = [], True
 
 
 # ---------------------------------------------------------------------------
@@ -283,9 +294,9 @@ def _run_extract(prompt: str) -> dict:
     calls = envelope.get("_tool_calls") if isinstance(envelope.get("_tool_calls"), dict) else {}
     if (any(calls.get(field) for field in ("web_search_queries", "web_fetch_urls", "web_fetch_requests"))
             or _web_search_requests(envelope) > 0):
-        raise TitleRejected("extraction call used web tools")
+        raise RuntimeError("extraction call used web tools")
     if not isinstance(output, dict):
-        raise TitleRejected("extraction call returned no structured output")
+        raise RuntimeError("extraction call returned no structured output")
     return output
 
 
