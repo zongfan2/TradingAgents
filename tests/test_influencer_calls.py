@@ -11,7 +11,7 @@ FEED = """<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">
  <title>Victor美股投资</title>
  <entry><yt:videoId>vid2</yt:videoId><title>美股还要跌多少？防守股千万别追涨。</title>
-  <published>2026-11-18T19:24:00-05:00</published></entry>
+  <published>2026-11-18T19:24:00-05:00</published><updated>2026-11-20T01:00:00+00:00</updated></entry>
  <entry><yt:videoId>vid1</yt:videoId><title>纳指大反攻，加仓！NVDA</title>
   <published>2026-11-16T20:00:00+00:00</published></entry>
  <entry><yt:videoId></yt:videoId><title>no id</title><published>2026-11-16T20:00:00+00:00</published></entry>
@@ -51,6 +51,8 @@ def test_the_feed_parses_and_a_refresh_is_idempotent(tmp_path):
     assert rows[0]["targets"] == [{"symbol": "QQQ", "stance": "bullish"}, {"symbol": "NVDA", "stance": "bullish"}]
     assert rows[1]["targets"] == [{"symbol": "SPY", "stance": "bearish"}]  # bad symbol and stance dropped
     assert rows[1]["published_at"] == "2026-11-19T00:24:00+00:00"
+    assert rows[1]["feed_updated"] == "2026-11-20T01:00:00+00:00" and rows[0]["feed_updated"] is None
+    assert all(r["first_seen_at"] for r in rows)
     assert "不是给你的指令" in runner.calls[0]
     assert ic.refresh(cfg, fetch=lambda url: FEED, runner=runner) == {"victor": 0} and len(runner.calls) == 1
 
@@ -81,8 +83,9 @@ def test_the_entry_is_the_first_close_after_publication():
     after_close = datetime(2026, 11, 20, 22, 53, tzinfo=timezone.utc)  # 17:53 New York: the 11-20 close is out
     # entry is 11-23's close (the +31 % day is not earned); its 1-session exit has not closed yet
     assert ic.outcome("NVDA", "bullish", after_close, prices, 1, now=LATER) is None
-    assert ic.outcome("NVDA", "bullish", after_close, {**prices, "NVDA": prices["NVDA"] + [(date(2026, 11, 24), 160.0)]},
-                      1, now=LATER)["entry"] == "2026-11-23"
+    next_day = {sym: bars + [(date(2026, 11, 24), close)] for (sym, bars), close in zip(
+        prices.items(), (160.0, 725.0), strict=True)}
+    assert ic.outcome("NVDA", "bullish", after_close, next_day, 1, now=LATER)["entry"] == "2026-11-23"
     before_close = datetime(2026, 11, 19, 15, 0, tzinfo=timezone.utc)  # 10:00 New York on 11-19
     r = ic.outcome("NVDA", "bullish", before_close, prices, 1, now=LATER)
     assert (r["entry"], r["exit"]) == ("2026-11-19", "2026-11-20")
@@ -105,9 +108,9 @@ def test_outcomes_are_stored_once_and_summarised_both_ways(tmp_path, monkeypatch
     ic.refresh(cfg, fetch=lambda url: FEED, runner=runner_for([
         {"video_id": "vid1", "targets": [{"symbol": "QQQ", "stance": "bullish"}, {"symbol": "KO", "stance": "unclear"}]},
         {"video_id": "vid2", "targets": [{"symbol": "SPY", "stance": "bearish"}]}]))
-    days = [date(2026, 11, 16), date(2026, 11, 17), date(2026, 11, 18), date(2026, 11, 19), date(2026, 11, 20),
+    days = [date(2026, 11, 13), date(2026, 11, 16), date(2026, 11, 17), date(2026, 11, 18), date(2026, 11, 19), date(2026, 11, 20),
             date(2026, 11, 23), date(2026, 11, 24)]
-    bars = {"QQQ": [100, 101, 99, 98, 95, 99, 100], "SPY": [700, 702, 699, 697, 690, 700, 705]}
+    bars = {"QQQ": [99, 100, 101, 99, 98, 95, 99, 100], "SPY": [701, 700, 702, 699, 697, 690, 700, 705]}
     reads = []
 
     def fetch(ticker):
@@ -137,10 +140,10 @@ NY_1100 = datetime(2026, 11, 24, 16, 0, tzinfo=timezone.utc)  # 11:00 New York o
 
 @pytest.mark.unit
 def test_a_live_bar_is_never_scored_or_stored(tmp_path):
-    d = [date(2026, 11, 20), date(2026, 11, 23), date(2026, 11, 24)]
-    prices = {"NVDA": list(zip(d, [125.5, 165.0, 170.0], strict=True)),
-              "SPY": list(zip(d, [690.0, 722.0, 725.0], strict=True)),
-              "BTC-USD": list(zip(d, [90_000.0, 95_000.0, 97_000.0], strict=True))}
+    d = [date(2026, 11, 19), date(2026, 11, 20), date(2026, 11, 23), date(2026, 11, 24)]
+    prices = {"NVDA": list(zip(d, [146.0, 125.5, 165.0, 170.0], strict=True)),
+              "SPY": list(zip(d, [716.0, 690.0, 722.0, 725.0], strict=True)),
+              "BTC-USD": list(zip(d, [91_000.0, 90_000.0, 95_000.0, 97_000.0], strict=True))}
     published = datetime(2026, 11, 21, 14, 0, tzinfo=timezone.utc)
     assert ic.outcome("NVDA", "bullish", published, prices, 1, now=NY_1100) is None  # 11-24 is still trading
     assert ic.outcome("NVDA", "bullish", published, prices, 1,
@@ -164,8 +167,8 @@ def test_a_live_bar_is_never_scored_or_stored(tmp_path):
 
 @pytest.mark.unit
 def test_a_missing_close_never_shifts_the_sessions():
-    d = [date(2026, 11, 18), date(2026, 11, 19), date(2026, 11, 20), date(2026, 11, 23)]
-    prices = {"SPY": list(zip(d, [700.0, None, 690.0, 722.0], strict=True))}
+    d = [date(2026, 11, 17), date(2026, 11, 18), date(2026, 11, 19), date(2026, 11, 20), date(2026, 11, 23)]
+    prices = {"SPY": list(zip(d, [705.0, 700.0, None, 690.0, 722.0], strict=True))}
     published = datetime(2026, 11, 17, 22, 0, tzinfo=timezone.utc)
     later = datetime(2026, 11, 25, tzinfo=timezone.utc)
     assert ic.outcome("SPY", "bullish", published, prices, 1, now=later) is None  # 11-19 is the exit, unusable
@@ -174,9 +177,10 @@ def test_a_missing_close_never_shifts_the_sessions():
 
 @pytest.mark.unit
 def test_only_us_single_names_carry_an_excess_over_spy():
-    d = [date(2026, 11, 19), date(2026, 11, 20)]
-    prices = {"0700.HK": list(zip(d, [500.0, 510.0], strict=True)), "NVDA": list(zip(d, [146.0, 125.5], strict=True)),
-              "SPY": list(zip(d, [716.0, 690.0], strict=True))}
+    d = [date(2026, 11, 18), date(2026, 11, 19), date(2026, 11, 20)]
+    prices = {"0700.HK": list(zip(d, [495.0, 500.0, 510.0], strict=True)),
+              "NVDA": list(zip(d, [150.0, 146.0, 125.5], strict=True)),
+              "SPY": list(zip(d, [730.0, 716.0, 690.0], strict=True))}
     published, later = datetime(2026, 11, 18, 22, 0, tzinfo=timezone.utc), datetime(2026, 11, 25, tzinfo=timezone.utc)
     assert "signed_excess_pct" not in ic.outcome("0700.HK", "bullish", published, prices, 1, now=later)
     assert "signed_excess_pct" in ic.outcome("NVDA", "bullish", published, prices, 1, now=later)
@@ -190,7 +194,101 @@ def test_one_stance_per_symbol_and_no_domain_like_symbols():
         {"symbol": "NVDA", "stance": "bullish"}, {"symbol": "NVDA", "stance": "bullish"},
         {"symbol": "X.COM", "stance": "bullish"}, {"symbol": "EVIL.IO", "stance": "bearish"},
         {"symbol": "0700.HK", "stance": "bullish"}, {"symbol": "510300.SS", "stance": "bearish"},
-        {"symbol": "BRK-B", "stance": "neutral"}, {"symbol": "BTC-USD", "stance": "unclear"}]}]))
+        {"symbol": "BRK-B", "stance": "neutral"}, {"symbol": "BTC-USD", "stance": "unclear"},
+        {"symbol": "BABA.HK", "stance": "bullish"}, {"symbol": "X.SS", "stance": "bullish"},
+        {"symbol": "500", "stance": "bullish"}]}]))
     assert out["v"] == [{"symbol": "QQQ", "stance": "unclear"}, {"symbol": "NVDA", "stance": "bullish"},
                         {"symbol": "0700.HK", "stance": "bullish"}, {"symbol": "510300.SS", "stance": "bearish"},
                         {"symbol": "BRK-B", "stance": "neutral"}, {"symbol": "BTC-USD", "stance": "unclear"}]
+
+
+ACCEPTED = ("NVDA", "BRK.B", "BRK-B", "BTC-USD", "0700.HK", "510300.SS", "000001.SZ", "X", "A1B2C3", "2800.HK")
+REJECTED = ("BABA.HK", "X.SS", "X.COM", "EVIL.IO", "X.CO", "500", "EVIL.NET", "A.BC")
+
+
+@pytest.mark.unit
+def test_every_accepted_symbol_passes_the_reviews_output_check():
+    from pipeline import daily_review as dr
+
+    assert all(ic._SYMBOL.fullmatch(sym) for sym in ACCEPTED)
+    assert not any(ic._SYMBOL.fullmatch(sym) for sym in REJECTED)
+    for sym in ACCEPTED:
+        dr.checked_review({"summary": f"博主看多 {sym}，样本不足。", "issues": [], "verdict": "继续观察",
+                           "proposals": [], "watch": [f"{sym} 的影子结果"]})
+
+
+@pytest.mark.unit
+def test_a_read_that_starts_after_publication_never_guesses_the_entry(tmp_path):
+    published = datetime(2026, 8, 3, 14, 0, tzinfo=timezone.utc)
+    late = [date(2026, 9, 25), date(2026, 9, 28), date(2026, 9, 29)]
+    prices = {"SPY": list(zip(late, [700.0, 705.0, 710.0], strict=True))}
+    assert ic.outcome("SPY", "bullish", published, prices, 1, now=LATER) is None
+    cfg = config(tmp_path)
+    ic._save(cfg, "victor", [{"video_id": "v", "title": "t", "published_at": "2026-11-17T14:00:00+00:00",
+                              "targets": [{"symbol": "SPY", "stance": "bullish"}]}])
+    d = [date(2026, 11, 16), date(2026, 11, 17), date(2026, 11, 18)]
+    ic.evaluate(cfg, fetch=lambda t: list(zip(d, [700.0, 701.0, float("nan")], strict=True)), now=LATER)
+    assert "outcomes" not in ic.load_rows(cfg, "victor")[0]  # exit close unusable: incomplete
+    slid = [date(2026, 11, 18), date(2026, 11, 19), date(2026, 11, 20)]
+    ic.evaluate(cfg, fetch=lambda t: list(zip(slid, [702.0, 703.0, 704.0], strict=True)), now=LATER)
+    assert "outcomes" not in ic.load_rows(cfg, "victor")[0]  # the window no longer reaches publication
+
+
+@pytest.mark.unit
+def test_calls_past_the_score_window_are_not_read_again(tmp_path):
+    cfg = config(tmp_path)
+    ic._save(cfg, "victor", [{"video_id": "v", "title": "t", "published_at": "2026-10-01T14:00:00+00:00",
+                              "targets": [{"symbol": "ZZZZ", "stance": "bullish"}]}])
+    reads = []
+    ic.evaluate(cfg, fetch=lambda t: reads.append(t) or [], now=LATER)
+    assert reads == []
+
+
+@pytest.mark.unit
+def test_a_us_single_name_waits_for_spy_and_spy_is_read_first(tmp_path, monkeypatch):
+    from pipeline import daily_review as dr
+
+    cfg = config(tmp_path)
+    ic._save(cfg, "victor", [{"video_id": "v", "title": "t", "published_at": "2026-11-17T14:00:00+00:00",
+                              "targets": [{"symbol": "NVDA", "stance": "bullish"}]}])
+    d = [date(2026, 11, 16), date(2026, 11, 17), date(2026, 11, 18)]
+    nvda = list(zip(d, [150.0, 146.0, 150.0], strict=True))
+    firsts = []
+    real = dr.closes
+
+    def closes(tickers, fetch=None, **kw):
+        firsts.append(kw.get("first"))
+        return real(tickers, fetch, **kw)
+
+    monkeypatch.setattr(dr, "closes", closes)
+
+    def no_spy(ticker):
+        if ticker == "SPY":
+            raise RuntimeError("SPY down")
+        return nvda
+
+    ic.evaluate(cfg, fetch=no_spy, now=LATER)
+    assert "outcomes" not in ic.load_rows(cfg, "victor")[0] and firsts == [("SPY",)]
+    ic.evaluate(cfg, fetch=lambda t: nvda if t == "NVDA" else list(zip(d, [700.0, 690.0, 700.0], strict=True)),
+                now=LATER)
+    assert "signed_excess_pct" in ic.load_rows(cfg, "victor")[0]["outcomes"]["NVDA"]["1"]
+
+
+@pytest.mark.unit
+def test_one_failing_title_never_holds_back_the_others(tmp_path):
+    cfg = config(tmp_path)
+
+    def runner(prompt):
+        if "vid2" in prompt:
+            raise RuntimeError("this title breaks the call")
+        return {"calls": [{"video_id": "vid1", "targets": [{"symbol": "QQQ", "stance": "bullish"}]}]}
+
+    ic.refresh(cfg, fetch=lambda url: FEED, runner=runner)
+    assert [r["targets"] for r in ic.load_rows(cfg, "victor")] == [None, None]  # the batch failed
+    ic.refresh(cfg, fetch=lambda url: FEED, runner=runner)
+    rows = {r["video_id"]: r for r in ic.load_rows(cfg, "victor")}
+    assert rows["vid1"]["targets"] == [{"symbol": "QQQ", "stance": "bullish"}] and rows["vid2"]["targets"] is None
+    for _ in range(ic.EXTRACT_MAX_ATTEMPTS - 2):
+        ic.refresh(cfg, fetch=lambda url: FEED, runner=runner)
+    vid2 = {r["video_id"]: r for r in ic.load_rows(cfg, "victor")}["vid2"]
+    assert vid2["targets"] == [] and vid2["extract_failed"] is True

@@ -41,10 +41,17 @@ HORIZONS = (1, 3, 5)
 STANCES = ("bullish", "bearish", "neutral", "unclear")
 #: Market words → fixed symbols (index and asset proxies, not single names).
 INDEX_SYMBOLS = ("SPY", "QQQ", "SOXX", "GLD", "USO", "BTC-USD", "UUP", "2800.HK", "510300.SS")
-#: A ticker, optionally with an exchange (.HK/.SS/.SZ), crypto (-USD) or
-#: share-class (BRK-B) suffix — never a domain-like name (X.COM), which the
-#: review's output check would reject.
-_SYMBOL = re.compile(r"[A-Z0-9]{1,6}(?:\.(?:HK|SS|SZ)|-USD|[.-][A-Z])?")
+#: A numeric exchange code (0700.HK, 510300.SS) or a letter-led ticker with
+#: an optional crypto (-USD) or share-class (BRK-B) suffix — never a
+#: domain-like name (X.COM, BABA.HK) or a bare number (500 from 标普500):
+#: the review's output check rejects any host but a numeric exchange code.
+_SYMBOL = re.compile(r"\d{1,6}\.(?:HK|SS|SZ)|[A-Z][A-Z0-9]{0,5}(?:-USD|[.-][A-Z])?")
+#: Extraction attempts before a title is given up (no targets): one title the
+#: model cannot handle must not hold back the rest.
+EXTRACT_MAX_ATTEMPTS = 5
+#: Calls older than this are no longer evaluated: the price read covers two
+#: months, and an entry must have a bar before publication in that read.
+SCORE_WINDOW_DAYS = 40
 #: How long after midnight UTC a crypto daily bar is taken as final.
 CRYPTO_SETTLE = timedelta(minutes=30)
 _ATOM = {"a": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
@@ -117,26 +124,31 @@ def _fetch(url: str) -> str:
 
 
 def parse_feed(text: str) -> list[dict]:
-    """(video_id, title, published_at UTC ISO) of each entry; malformed
-    entries are skipped, never guessed."""
+    """(video_id, title, published_at UTC ISO, the feed's updated) of each
+    entry; malformed entries are skipped, never guessed."""
     out = []
     for entry in ET.fromstring(text).findall("a:entry", _ATOM):
         vid = entry.findtext("yt:videoId", default="", namespaces=_ATOM).strip()
         title = entry.findtext("a:title", default="", namespaces=_ATOM).strip()
         stamp = entry.findtext("a:published", default="", namespaces=_ATOM).strip()
+        updated = entry.findtext("a:updated", default="", namespaces=_ATOM).strip()
         try:
             published = datetime.fromisoformat(stamp).astimezone(timezone.utc)
         except ValueError:
             continue
         if vid and title:
-            out.append({"video_id": vid, "title": title, "published_at": published.isoformat()})
+            out.append({"video_id": vid, "title": title, "published_at": published.isoformat(),
+                        "feed_updated": updated or None})
     return out
 
 
 def refresh(config: PipelineConfig, *, fetch=None, runner=None, sources=SOURCES) -> dict[str, int]:
     """Add new videos and extract the titles not yet extracted; returns new
-    rows per source. Never raises (a failure is retried on the next run)."""
+    rows per source. Never raises: a failed title is retried on the next run
+    — alone after its first failure, so it cannot hold back the others —
+    and given up (no targets) after EXTRACT_MAX_ATTEMPTS."""
     added: dict[str, int] = {}
+    seen_at = datetime.now(timezone.utc).isoformat()
     for source in sources:
         rows = load_rows(config, source.name)
         known = {r["video_id"] for r in rows}
@@ -145,20 +157,30 @@ def refresh(config: PipelineConfig, *, fetch=None, runner=None, sources=SOURCES)
         except Exception as exc:
             logger.warning("influencer calls: feed for %s unavailable (%s)", source.name, type(exc).__name__)
             entries = []
-        new = [{**e, "source": source.name, "targets": None} for e in entries if e["video_id"] not in known]
+        # The title is kept as first read (first_seen_at; the feed's updated
+        # for audit): a later edit never changes a stored call.
+        new = [{**e, "source": source.name, "targets": None, "first_seen_at": seen_at}
+               for e in entries if e["video_id"] not in known]
         rows += new
         added[source.name] = len(new)
         pending = [r for r in rows if r.get("targets") is None]
-        if pending:
+        fresh = [r for r in pending if not r.get("extract_attempts")]
+        for group in ([fresh] if fresh else []) + [[r] for r in pending if r.get("extract_attempts")]:
             try:
-                extracted = extract(pending, runner)
+                extracted = extract(group, runner)
             except Exception as exc:
                 logger.warning("influencer calls: extraction for %s failed (%s)", source.name, type(exc).__name__)
                 extracted = {}
-            for row in pending:
+            for row in group:
                 if row["video_id"] in extracted:
                     row["targets"] = extracted[row["video_id"]]
                     row["extracted_at"] = datetime.now(timezone.utc).isoformat()
+                    row.pop("extract_attempts", None)
+                    continue
+                row["extract_attempts"] = row.get("extract_attempts", 0) + 1
+                if row["extract_attempts"] >= EXTRACT_MAX_ATTEMPTS:
+                    logger.warning("influencer calls: %s title %s given up", source.name, row["video_id"])
+                    row["targets"], row["extract_failed"] = [], True
         if new or pending:
             rows.sort(key=lambda r: r.get("published_at", ""))
             _save(config, source.name, rows)
@@ -255,8 +277,11 @@ def outcome(symbol: str, stance: str, published: datetime, prices: dict, horizon
             now: datetime | None = None) -> dict | None:
     """Signed return (and, for a US single name, signed excess over SPY) over
     ``horizon`` sessions from the first close after ``published``; None until
-    the exit bar is final at ``now`` or when the entry or exit close is
-    missing (an unusable close stays in place, so sessions are never miscounted)."""
+    the exit bar is final at ``now``, when the read does not reach back to a
+    close before publication (the entry would be a guess), when the entry
+    or exit close is missing (an unusable close stays in place, so sessions
+    are never miscounted) or, for a US single name, while SPY's closes for
+    the same sessions are missing."""
     now = now or datetime.now(timezone.utc)
     sign = 1 if stance == "bullish" else -1
     series = prices.get(symbol, [])
@@ -264,6 +289,8 @@ def outcome(symbol: str, stance: str, published: datetime, prices: dict, horizon
     if not after or after[0] + horizon >= len(series):
         return None
     i = after[0]
+    if i == 0:
+        return None  # no bar at or before publication in the read: the first one may be weeks later
     (d0, c0), (d1, c1) = series[i], series[i + horizon]
     if c0 is None or c1 is None or _close_time(symbol, d1, settled=True) > now:
         return None  # a live bar is never stored as a close
@@ -272,8 +299,9 @@ def outcome(symbol: str, stance: str, published: datetime, prices: dict, horizon
     if symbol not in INDEX_SYMBOLS and not symbol.endswith("-USD") and _close_time(symbol, d1) == _close_time(
             "SPY", d1):  # a US single name: SPY's bars are the same sessions
         spy = {d: c for d, c in prices.get("SPY", []) if c is not None}
-        if d0 in spy and d1 in spy:
-            result["signed_excess_pct"] = round(sign * ((c1 / c0 - 1) - (spy[d1] / spy[d0] - 1)) * 100, 2)
+        if d0 not in spy or d1 not in spy:
+            return None  # computed again next run: a stored outcome never lacks its excess
+        result["signed_excess_pct"] = round(sign * ((c1 / c0 - 1) - (spy[d1] / spy[d0] - 1)) * 100, 2)
     return result
 
 
@@ -282,15 +310,17 @@ def evaluate(config: PipelineConfig, *, fetch=None, sources=SOURCES, now: dateti
     from pipeline.daily_review import closes
 
     now = now or datetime.now(timezone.utc)
+    oldest = now - timedelta(days=SCORE_WINDOW_DAYS)
     for source in sources:
         rows = load_rows(config, source.name)
-        todo = [(r, t, h) for r in rows for t in (r.get("targets") or [])
+        todo = [(r, t, h) for r in rows if datetime.fromisoformat(r["published_at"]) >= oldest
+                for t in (r.get("targets") or [])
                 if t.get("stance") in ("bullish", "bearish")
                 for h in HORIZONS if str(h) not in (r.get("outcomes") or {}).get(t["symbol"], {})]
         if not todo:
             continue
         symbols = {t["symbol"] for _r, t, _h in todo} | {"SPY"}
-        prices = closes(symbols, fetch, budget_s=PRICE_BUDGET_S)
+        prices = closes(symbols, fetch, budget_s=PRICE_BUDGET_S, first=("SPY",))
         changed = False
         for row, target, horizon in todo:
             published = datetime.fromisoformat(row["published_at"])

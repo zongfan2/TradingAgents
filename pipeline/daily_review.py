@@ -357,6 +357,10 @@ def _usage_log() -> Path:
     return usage_log_path()
 
 
+def _today_new_york() -> date:
+    return datetime.now(ZoneInfo("America/New_York")).date()
+
+
 def archive_day(config: PipelineConfig, day: date, *, broker=None, fetch=None,
                 prices: dict[str, list[tuple[date, float]]] | None = None,
                 quote_filled: list[str] | None = None) -> dict[str, int]:
@@ -412,9 +416,12 @@ def _archive_into(config, day, root, iso, counts, *, broker, fetch, prices, quot
     _write(root / "llm_usage" / iso / "analysis.jsonl",
            _jsonl_text(None if analysis is None else [r for r in analysis if r.get("date") == iso]),
            counts, "llm_usage")
-    with contextlib.suppress(OSError):  # the shadow influencer calls, as kept that day
-        for store in sorted((config.state_dir / "influencers").glob("*.jsonl")):
-            _copy(store, root / "influencers" / iso / store.name, counts, "influencers")
+    # The shadow influencer calls, as kept that day: copied only on the day
+    # itself (a later archive of an older day would file later outcomes).
+    if day == _today_new_york():
+        with contextlib.suppress(OSError):
+            for store in sorted((config.state_dir / "influencers").glob("*.jsonl")):
+                _copy(store, root / "influencers" / iso / store.name, counts, "influencers")
     tickers = set().union(*_day_tickers(config, day).values()) | set(BENCHMARKS.values())
     fetched: dict = {}
     handed = prices is not None  # the review's own read: its quote fills are these prices'

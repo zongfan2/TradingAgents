@@ -1159,10 +1159,18 @@ def test_the_review_carries_the_influencer_shadow_and_archives_it(tmp_path, arch
     store.parent.mkdir(parents=True)
     store.write_text(json.dumps({"video_id": "v1", "source": "victor", "title": "t", "targets": [],
                                  "published_at": "2026-11-03T20:00:00+00:00"}) + "\n")
+    monkeypatch.setattr(dr, "_today_new_york", lambda: DAY)
     prompts = []
     dr.review_day(cfg, DAY, send=None, runner=lambda prompt: prompts.append(prompt) or review())
     assert '"influencer_shadow"' in prompts[0] and "影子评估" in prompts[0]
-    assert (archive / "influencers" / DAY.isoformat() / "victor.jsonl").exists()
+    copy = archive / "influencers" / DAY.isoformat() / "victor.jsonl"
+    kept = copy.read_text()
+    # a later archive of that day never files the store as it is then
+    store.write_text(store.read_text() + json.dumps({"video_id": "v2", "title": "t", "targets": [],
+                                                     "published_at": "2026-11-05T20:00:00+00:00"}) + "\n")
+    monkeypatch.setattr(dr, "_today_new_york", lambda: DAY + timedelta(days=3))
+    dr.archive_day(cfg, DAY, prices={})
+    assert copy.read_text() == kept
 
 
 @pytest.mark.unit
