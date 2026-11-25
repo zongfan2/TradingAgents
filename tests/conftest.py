@@ -80,6 +80,8 @@ def _offline_influencer_calls(monkeypatch):
     (a test that needs them injects its own fetch/runner)."""
     from pipeline import influencer_calls
 
+    monkeypatch.setattr(influencer_calls, "REAL_RUN_EXTRACT", influencer_calls._run_extract, raising=False)
+
     def offline(*a, **k):
         raise RuntimeError("influencer calls are offline in tests")
 

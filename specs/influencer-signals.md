@@ -35,10 +35,14 @@ uploads) and keeps one row per video in
 first read, `published_at` (the feed's UTC instant), `first_seen_at`, the
 feed's `feed_updated` (for audit), `targets` (R2) and, once known,
 `outcomes` (R3). A failed feed read is logged and retried on the next run;
-rows are never dropped. A title whose extraction failed is retried alone
-(new titles still go in one call, so one title the model cannot handle never
-holds back the rest), at most two such retries a run, and given up — no
-targets, `extract_failed` — after 5 attempts. The step has a 90 s budget
+rows are never dropped. New titles go in one call; a title that call could
+not settle (the model used a web tool or gave no structured output, the call
+timed out, or the answer omitted it) is retried alone — at most five a run,
+least recently tried first — so one title the model cannot handle never
+holds back the rest, and given up (no targets, `extract_failed`) after 5
+failures alone. A failed call (CLI missing, auth, exit code) is the
+provider's: no title is charged, nothing is split, and the rest wait for the
+next run. The step has a 90 s budget
 inside the review (the whole review must fit the watchdog's 15-minute task
 limit): no call starts after it, waiting titles stay pending, and the store
 is saved after each call so an interrupted run keeps its progress.
@@ -58,7 +62,8 @@ the enum is dropped. A symbol is a numeric exchange code (0700.HK,
 510300.SS) or a letter-led ticker with an optional crypto (-USD) or
 share-class (BRK-B) suffix: a domain-like symbol (X.COM, BABA.HK) is dropped,
 as the review's output check rejects any host but a numeric exchange code,
-and so is a bare number (500 from 标普500). One stance per symbol
+and so is a bare number (500 from 标普500). At most 8 targets are kept per
+title (the summary reaches the review prompt). One stance per symbol
 and video: a symbol read two ways in one title is `unclear`. A call that used
 a web tool is rejected (nothing is stored, retried next run).
 
@@ -76,8 +81,12 @@ the same dates. A horizon is complete only when its exit bar is final at the tim
 of the read (the review's read-after time — US 16:30 New York, cn 16:00
 Shanghai, hk 17:00 Hong Kong; crypto 00:30 UTC the next day): Yahoo's bar for
 a session still trading is the live price, and a catch-up review or a crypto
-bar can see one. The read (two months, SPY first) must reach back to a close
-at or before publication, or the entry would be a guess. A missing close
+bar can see one. The read (two months, SPY first, plus each target market's
+benchmark — 2800.HK, 510300.SS) must reach back to a close at or before
+publication, or the entry would be a guess, and the span from that close to
+the exit must list every session of the market (crypto: every day; another
+market: every date any series of that market lists in the read), or an
+unlisted session would shift the entry and shorten the horizon. A missing close
 stays in place (sessions are never miscounted) and leaves the horizon
 incomplete, as does a US name's missing SPY close (a stored outcome
 never lacks its excess). A complete horizon is stored on the row and never
@@ -118,6 +127,11 @@ direction over 3d and 5d).
 - A title edited before our first read is scored as edited: the feed has no
   title history. The title is kept as first read, and `first_seen_at` /
   `feed_updated` are stored so such rows can be found later.
+- A call timing out is charged to the titles it carried, as a title can
+  make the model run long; a provider hang of five review days or more
+  could therefore give up a title tried alone.
+- A session missing from every series of its market in the read cannot be
+  seen; the market's benchmark is always read to make that unlikely.
 - First live sample (Victor, 15 videos back to 10-07): 6 scored calls —
   1d hit 67 % / mean −0.20 %, 3d 17 % / −1.86 %, 5d 67 % / −0.63 %. Far too
   small for any conclusion.
@@ -143,7 +157,8 @@ direction over 3d and 5d).
 ## Acceptance criteria
 
 1. A feed read adds one row per new video, idempotently; a failed read or
-   extraction loses nothing and is retried.
+   extraction loses nothing and is retried; a provider outage charges no
+   title; the step stays within its time budget.
 2. Extraction is schema-bound, tool-free and validated (symbol pattern,
    stance enum, known video ids).
 3. A call's entry is the first close after its publish time in the

@@ -1169,8 +1169,10 @@ def test_the_review_carries_the_influencer_shadow_and_archives_it(tmp_path, arch
     store.write_text(store.read_text() + json.dumps({"video_id": "v2", "title": "t", "targets": [],
                                                      "published_at": "2026-11-05T20:00:00+00:00"}) + "\n")
     monkeypatch.setattr(dr, "_today_new_york", lambda: DAY + timedelta(days=3))
-    dr.archive_day(cfg, DAY, prices={})
+    assert "influencers" not in dr.archive_day(cfg, DAY, prices={})
     assert copy.read_text() == kept
+    monkeypatch.setattr(dr, "_today_new_york", lambda: DAY)
+    assert dr.archive_day(cfg, DAY, prices={})["influencers"] == 1
 
 
 @pytest.mark.unit

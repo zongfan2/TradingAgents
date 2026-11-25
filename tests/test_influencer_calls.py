@@ -1,5 +1,6 @@
 """Influencer calls, shadow-evaluated (specs/influencer-signals.md)."""
 
+import subprocess
 from datetime import date, datetime, timezone
 
 import pytest
@@ -141,9 +142,10 @@ NY_1100 = datetime(2026, 11, 24, 16, 0, tzinfo=timezone.utc)  # 11:00 New York o
 @pytest.mark.unit
 def test_a_live_bar_is_never_scored_or_stored(tmp_path):
     d = [date(2026, 11, 19), date(2026, 11, 20), date(2026, 11, 23), date(2026, 11, 24)]
+    btc_days = [date(2026, 11, 20), date(2026, 11, 21), date(2026, 11, 22), date(2026, 11, 23), date(2026, 11, 24)]
     prices = {"NVDA": list(zip(d, [146.0, 125.5, 165.0, 170.0], strict=True)),
               "SPY": list(zip(d, [716.0, 690.0, 722.0, 725.0], strict=True)),
-              "BTC-USD": list(zip(d, [91_000.0, 90_000.0, 95_000.0, 97_000.0], strict=True))}
+              "BTC-USD": list(zip(btc_days, [90_000.0, 91_000.0, 92_000.0, 95_000.0, 97_000.0], strict=True))}
     published = datetime(2026, 11, 21, 14, 0, tzinfo=timezone.utc)
     assert ic.outcome("NVDA", "bullish", published, prices, 1, now=NY_1100) is None  # 11-24 is still trading
     assert ic.outcome("NVDA", "bullish", published, prices, 1,
@@ -151,10 +153,10 @@ def test_a_live_bar_is_never_scored_or_stored(tmp_path):
     done = ic.outcome("NVDA", "bullish", published, prices, 1, now=datetime(2026, 11, 24, 21, 31, tzinfo=timezone.utc))
     assert (done["entry"], done["exit"]) == ("2026-11-23", "2026-11-24")
     # crypto: the 11-24 bar closes at 11-25 00:00 UTC, so a review at 22:00 UTC on 11-24 sees it live
-    btc_post = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
-    assert ic.outcome("BTC-USD", "bullish", btc_post, prices, 1,
-                      now=datetime(2026, 11, 24, 22, 0, tzinfo=timezone.utc))["exit"] == "2026-11-23"
+    btc_post = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)
     assert ic.outcome("BTC-USD", "bullish", btc_post, prices, 2,
+                      now=datetime(2026, 11, 24, 22, 0, tzinfo=timezone.utc))["exit"] == "2026-11-23"
+    assert ic.outcome("BTC-USD", "bullish", btc_post, prices, 3,
                       now=datetime(2026, 11, 24, 22, 0, tzinfo=timezone.utc)) is None
     cfg = config(tmp_path)
     ic._save(cfg, "victor", [{"video_id": "v", "title": "t", "published_at": published.isoformat(),
@@ -283,7 +285,7 @@ def test_one_failing_title_never_holds_back_the_others(tmp_path):
 
     def runner(prompt):
         if "vid2" in prompt:
-            raise RuntimeError("this title breaks the call")
+            raise ic.TitleRejected("this title steers the model to the web")
         return {"calls": [{"video_id": "vid1", "targets": [{"symbol": "QQQ", "stance": "bullish"}]}]}
 
     ic.refresh(cfg, fetch=lambda url: FEED, runner=runner)
@@ -291,7 +293,8 @@ def test_one_failing_title_never_holds_back_the_others(tmp_path):
     ic.refresh(cfg, fetch=lambda url: FEED, runner=runner)
     rows = {r["video_id"]: r for r in ic.load_rows(cfg, "victor")}
     assert rows["vid1"]["targets"] == [{"symbol": "QQQ", "stance": "bullish"}] and rows["vid2"]["targets"] is None
-    for _ in range(ic.EXTRACT_MAX_ATTEMPTS - 2):
+    assert rows["vid2"]["extract_attempts"] == 1  # the failed batch charged nobody; alone, it is charged
+    for _ in range(ic.EXTRACT_MAX_ATTEMPTS - 1):
         ic.refresh(cfg, fetch=lambda url: FEED, runner=runner)
     vid2 = {r["video_id"]: r for r in ic.load_rows(cfg, "victor")}["vid2"]
     assert vid2["targets"] == [] and vid2["extract_failed"] is True
@@ -305,27 +308,40 @@ class Clock:
         return self.t
 
 
-def seed_pending(cfg, n, attempts):
-    ic._save(cfg, "victor", [{"video_id": f"v{i:02d}", "title": "t", "published_at": f"2026-11-{i + 1:02d}T14:00:00+00:00",
-                              "targets": None, "extract_attempts": attempts} for i in range(n)])
+def seed_pending(cfg, n, attempts=None):
+    rows = [{"video_id": f"v{i:02d}", "title": "t", "published_at": f"2026-11-{i + 1:02d}T14:00:00+00:00",
+             "targets": None} for i in range(n)]
+    for row in rows if attempts is not None else []:
+        row.update(extract_alone=True, extract_attempts=attempts)
+    ic._save(cfg, "victor", rows)
+
+
+EMPTY_FEED = "<feed xmlns='http://www.w3.org/2005/Atom'/>"
 
 
 @pytest.mark.unit
 def test_extraction_retries_are_capped_and_budgeted(tmp_path):
     cfg, clock, calls = config(tmp_path), Clock(), []
 
-    def slow_failure(prompt):
+    def rejected(prompt):
         calls.append(prompt)
-        clock.t += ic.EXTRACT_TIMEOUT_S
-        raise TimeoutError("timed out")
+        raise ic.TitleRejected("no structured output")
 
     seed_pending(cfg, 15, attempts=1)
-    ic.refresh(cfg, fetch=lambda url: "<feed xmlns='http://www.w3.org/2005/Atom'/>", runner=slow_failure, clock=clock)
-    assert len(calls) == ic.EXTRACT_RETRIES_PER_RUN  # 15 failed titles: two single retries a run, not fifteen
-    assert sorted(r.get("extract_attempts") for r in ic.load_rows(cfg, "victor"))[-2:] == [2, 2]
+    ic.refresh(cfg, fetch=lambda url: EMPTY_FEED, runner=rejected, clock=clock)
+    assert len(calls) == ic.EXTRACT_RETRIES_PER_RUN  # 15 titles to retry alone: a few a run, not fifteen
+    first = set(calls)
     calls.clear()
-    clock.t = 0.0
-    ic.refresh(cfg, fetch=lambda url: FEED, runner=slow_failure, clock=clock)  # two new titles plus retries
+    ic.refresh(cfg, fetch=lambda url: EMPTY_FEED, runner=rejected, clock=clock)
+    assert not first & set(calls)  # least recently tried first: the others get their turn
+
+    def slow_timeout(prompt):
+        calls.append(prompt)
+        clock.t += ic.EXTRACT_TIMEOUT_S
+        raise subprocess.TimeoutExpired("claude", ic.EXTRACT_TIMEOUT_S)
+
+    calls.clear()
+    ic.refresh(cfg, fetch=lambda url: FEED, runner=slow_timeout, clock=clock)  # two new titles plus retries
     assert len(calls) == 2 and "vid1" in calls[0]  # new titles first; no call starts once 90 s are spent
 
 
@@ -338,8 +354,108 @@ def test_an_interrupted_extraction_keeps_its_progress(tmp_path):
         calls.append(prompt)
         if len(calls) == 2:
             raise SystemExit("watchdog")
-        raise RuntimeError("model")
+        raise ic.TitleRejected("model")
 
     with pytest.raises(SystemExit):
-        ic.refresh(cfg, fetch=lambda url: "<feed xmlns='http://www.w3.org/2005/Atom'/>", runner=killed_on_second)
+        ic.refresh(cfg, fetch=lambda url: EMPTY_FEED, runner=killed_on_second)
     assert [r["extract_attempts"] for r in ic.load_rows(cfg, "victor")] == [2, 1, 1]
+
+
+@pytest.mark.unit
+def test_a_provider_outage_charges_no_title(tmp_path):
+    cfg, calls = config(tmp_path), []
+    seed_pending(cfg, 3)
+
+    def outage(prompt):
+        calls.append(prompt)
+        raise FileNotFoundError("claude")
+
+    for _ in range(ic.EXTRACT_MAX_ATTEMPTS + 1):
+        ic.refresh(cfg, fetch=lambda url: EMPTY_FEED, runner=outage)
+    rows = ic.load_rows(cfg, "victor")
+    assert len(calls) == ic.EXTRACT_MAX_ATTEMPTS + 1  # one batch call a run, never split, never charged
+    assert not any(r.get("extract_failed") or r.get("extract_attempts") or r.get("extract_alone") for r in rows)
+    ic.refresh(cfg, fetch=lambda url: EMPTY_FEED, runner=runner_for(
+        [{"video_id": r["video_id"], "targets": []} for r in rows]))
+    assert [r["targets"] for r in ic.load_rows(cfg, "victor")] == [[], [], []]
+
+
+@pytest.mark.unit
+def test_targets_are_capped_per_title():
+    many = [{"symbol": f"A{i:03d}", "stance": "bullish"} for i in range(200)]
+    out = ic.extract([{"video_id": "v", "title": "t"}], runner_for([{"video_id": "v", "targets": many}]))
+    assert [t["symbol"] for t in out["v"]] == [f"A{i:03d}" for i in range(ic.MAX_TARGETS)]
+
+
+@pytest.mark.unit
+def test_an_unlisted_session_never_shifts_the_entry_or_the_horizon():
+    hk = [date(2026, 11, 17), date(2026, 11, 18), date(2026, 11, 19), date(2026, 11, 20)]
+    published = datetime(2026, 11, 17, 12, 0, tzinfo=timezone.utc)  # 20:00 Hong Kong: after the 11-17 close
+    prices = {"0700.HK": list(zip(hk, [500.0, 505.0, 510.0, 515.0], strict=True)),
+              "2800.HK": [(hk[0], 23.0), (hk[2], 23.4), (hk[3], 23.6)]}  # 11-18 not listed
+    assert ic.outcome("2800.HK", "bullish", published, prices, 1, now=LATER) is None
+    assert ic.outcome("0700.HK", "bullish", published, prices, 1, now=LATER)["entry"] == "2026-11-18"
+    btc = [date(2026, 11, 17), date(2026, 11, 18), date(2026, 11, 20), date(2026, 11, 21)]  # 11-19 missing
+    gap = {"BTC-USD": list(zip(btc, [90e3, 91e3, 92e3, 93e3], strict=True))}
+    assert ic.outcome("BTC-USD", "bullish", datetime(2026, 11, 18, 12, 0, tzinfo=timezone.utc), gap, 1,
+                      now=LATER) is None
+
+
+@pytest.mark.unit
+def test_each_markets_benchmark_is_read_for_its_calendar(tmp_path):
+    cfg = config(tmp_path)
+    ic._save(cfg, "victor", [{"video_id": "v", "title": "t", "published_at": "2026-11-17T12:00:00+00:00",
+                              "targets": [{"symbol": "0700.HK", "stance": "bullish"}]}])
+    reads = []
+    ic.evaluate(cfg, fetch=lambda t: reads.append(t) or [], now=LATER)
+    assert set(reads) == {"0700.HK", "2800.HK", "SPY"}
+
+
+def extract_env(monkeypatch, envelope=None, returncode=0, timeout=False):
+    from pipeline import claude_cli
+
+    usage, failed = [], []
+    monkeypatch.setattr(claude_cli, "claude_command", lambda *a, **k: ["claude"])
+    monkeypatch.setattr(claude_cli, "call_env", lambda command: None)
+    monkeypatch.setattr(claude_cli, "parse_envelope", lambda stdout: envelope)
+    monkeypatch.setattr(claude_cli, "record_usage", lambda component, *a, **k: usage.append(component))
+    monkeypatch.setattr(claude_cli, "record_failed_call", lambda component, *a, **k: failed.append(component))
+
+    def run(*a, **k):
+        if timeout:
+            raise subprocess.TimeoutExpired("claude", k.get("timeout"))
+        return subprocess.CompletedProcess(a, returncode, stdout="{}", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return usage, failed
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("envelope", [
+    {"structured_output": {"calls": []}, "_tool_calls": {"web_search_queries": ["x"]}},
+    {"structured_output": {"calls": []}, "modelUsage": {"m": {"webSearchRequests": 1}}, "_tool_calls": {}},
+    {"structured_output": None, "_tool_calls": {}},
+])
+def test_an_unusable_answer_is_rejected_and_its_usage_recorded(monkeypatch, envelope):
+    usage, failed = extract_env(monkeypatch, envelope)
+    with pytest.raises(ic.TitleRejected):
+        ic.REAL_RUN_EXTRACT("prompt")
+    assert usage == ["influencer_calls"] and failed == []
+
+
+@pytest.mark.unit
+def test_a_failed_or_timed_out_call_is_recorded_as_failed(monkeypatch):
+    usage, failed = extract_env(monkeypatch, returncode=1)
+    with pytest.raises(RuntimeError) as exc:
+        ic.REAL_RUN_EXTRACT("prompt")
+    assert not isinstance(exc.value, ic.TitleRejected) and failed == ["influencer_calls"] and usage == []
+    usage, failed = extract_env(monkeypatch, timeout=True)
+    with pytest.raises(subprocess.TimeoutExpired):
+        ic.REAL_RUN_EXTRACT("prompt")
+    assert failed == ["influencer_calls"]
+
+
+@pytest.mark.unit
+def test_a_clean_answer_passes(monkeypatch):
+    usage, _failed = extract_env(monkeypatch, {"structured_output": {"calls": []}, "_tool_calls": {}})
+    assert ic.REAL_RUN_EXTRACT("prompt") == {"calls": []} and usage == ["influencer_calls"]

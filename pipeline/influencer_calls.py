@@ -16,6 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -24,6 +25,12 @@ from pipeline.common import atomic_write
 from pipeline.config import PipelineConfig
 
 logger = logging.getLogger("pipeline.influencer_calls")
+
+
+class TitleRejected(RuntimeError):
+    """The model ran but its answer for these titles is unusable (it used a
+    web tool or gave no structured output): charged to the titles, unlike a
+    failed call (CLI, auth, exit code), which is the provider's."""
 
 
 @dataclass(frozen=True)
@@ -47,14 +54,16 @@ INDEX_SYMBOLS = ("SPY", "QQQ", "SOXX", "GLD", "USO", "BTC-USD", "UUP", "2800.HK"
 #: domain-like name (X.COM, BABA.HK) or a bare number (500 from 标普500):
 #: the review's output check rejects any host but a numeric exchange code.
 _SYMBOL = re.compile(r"\d{1,6}\.(?:HK|SS|SZ)|[A-Z][A-Z0-9]{0,5}(?:-USD|[.-][A-Z])?")
-#: Extraction attempts before a title is given up (no targets): one title the
-#: model cannot handle must not hold back the rest.
+#: Failed attempts of a title tried alone before it is given up (no targets):
+#: one title the model cannot handle must not hold back the rest.
 EXTRACT_MAX_ATTEMPTS = 5
 #: The extraction step's share of the review's time (the whole review must
 #: fit the watchdog's 15-minute task limit): no call starts after it is spent,
-#: and at most EXTRACT_RETRIES_PER_RUN failed titles are retried per run.
+#: and at most EXTRACT_RETRIES_PER_RUN titles are retried alone per run.
 EXTRACT_BUDGET_S = 90.0
-EXTRACT_RETRIES_PER_RUN = 2
+EXTRACT_RETRIES_PER_RUN = 5
+#: Targets kept per title (a title names a handful; more is a runaway answer).
+MAX_TARGETS = 8
 #: Calls older than this are no longer evaluated: the price read covers two
 #: months, and an entry must have a bar before publication in that read.
 SCORE_WINDOW_DAYS = 40
@@ -151,10 +160,12 @@ def parse_feed(text: str) -> list[dict]:
 def refresh(config: PipelineConfig, *, fetch=None, runner=None, sources=SOURCES,
             clock=_time.monotonic) -> dict[str, int]:
     """Add new videos and extract the titles not yet extracted; returns new
-    rows per source. Never raises: a failed title is retried on a later run
-    — alone after its first failure, so it cannot hold back the others —
-    and given up (no targets) after EXTRACT_MAX_ATTEMPTS. New titles go
-    first; no call starts once EXTRACT_BUDGET_S is spent, and the store is
+    rows per source. Never raises. New titles go in one call; a title that
+    call could not settle (a rejected answer, a timeout, an omitted id) is
+    retried alone, least recently tried first, and given up (no targets)
+    after EXTRACT_MAX_ATTEMPTS failures alone. A failed call (CLI, auth,
+    exit code) is the provider's: nothing is charged and the rest wait for
+    the next run. No call starts once EXTRACT_BUDGET_S is spent; the store is
     saved after each call, so an interrupted run keeps its progress."""
     added: dict[str, int] = {}
     seen_at = datetime.now(timezone.utc).isoformat()
@@ -174,30 +185,38 @@ def refresh(config: PipelineConfig, *, fetch=None, runner=None, sources=SOURCES,
         rows += new
         added[source.name] = len(new)
         pending = [r for r in rows if r.get("targets") is None]
-        fresh = [r for r in pending if not r.get("extract_attempts")]
-        retries = [[r] for r in pending if r.get("extract_attempts")][:EXTRACT_RETRIES_PER_RUN]
+        fresh = [r for r in pending if not r.get("extract_alone")]
+        alone = sorted((r for r in pending if r.get("extract_alone")), key=lambda r: r.get("extract_tried_at", ""))
         rows.sort(key=lambda r: r.get("published_at", ""))
         if new:
             _save(config, source.name, rows)
-        for group in ([fresh] if fresh else []) + retries:
+        for group in ([fresh] if fresh else []) + [[r] for r in alone[:EXTRACT_RETRIES_PER_RUN]]:
             if clock() > deadline:
                 logger.warning("influencer calls: extraction budget spent — %s titles wait", source.name)
                 break
+            tried_at = datetime.now(timezone.utc).isoformat()
             try:
                 extracted = extract(group, runner)
-            except Exception as exc:
-                logger.warning("influencer calls: extraction for %s failed (%s)", source.name, type(exc).__name__)
+            except (TitleRejected, subprocess.TimeoutExpired) as exc:
+                logger.warning("influencer calls: extraction for %s rejected (%s)", source.name, type(exc).__name__)
                 extracted = {}
+            except Exception as exc:
+                logger.warning("influencer calls: extraction call for %s failed (%s) — retried next run",
+                               source.name, type(exc).__name__)
+                break
             for row in group:
                 if row["video_id"] in extracted:
                     row["targets"] = extracted[row["video_id"]]
                     row["extracted_at"] = datetime.now(timezone.utc).isoformat()
-                    row.pop("extract_attempts", None)
+                    for key in ("extract_alone", "extract_attempts", "extract_tried_at"):
+                        row.pop(key, None)
                     continue
-                row["extract_attempts"] = row.get("extract_attempts", 0) + 1
-                if row["extract_attempts"] >= EXTRACT_MAX_ATTEMPTS:
-                    logger.warning("influencer calls: %s title %s given up", source.name, row["video_id"])
-                    row["targets"], row["extract_failed"] = [], True
+                row["extract_alone"], row["extract_tried_at"] = True, tried_at
+                if len(group) == 1:  # only a title tried alone is charged with the failure
+                    row["extract_attempts"] = row.get("extract_attempts", 0) + 1
+                    if row["extract_attempts"] >= EXTRACT_MAX_ATTEMPTS:
+                        logger.warning("influencer calls: %s title %s given up", source.name, row["video_id"])
+                        row["targets"], row["extract_failed"] = [], True
             _save(config, source.name, rows)
     return added
 
@@ -221,7 +240,7 @@ def extract(rows: list[dict], runner=None) -> dict[str, list[dict]]:
             if not isinstance(target, dict):
                 continue
             symbol, stance = str(target.get("symbol") or "").strip().upper(), target.get("stance")
-            if _SYMBOL.fullmatch(symbol) and stance in STANCES:
+            if _SYMBOL.fullmatch(symbol) and stance in STANCES and (symbol in stances or len(stances) < MAX_TARGETS):
                 # a symbol read two ways in one title has no stance
                 stances[symbol] = stance if stances.get(symbol, stance) == stance else "unclear"
         out[call["video_id"]] = [{"symbol": sym, "stance": st} for sym, st in stances.items()]
@@ -264,15 +283,37 @@ def _run_extract(prompt: str) -> dict:
     calls = envelope.get("_tool_calls") if isinstance(envelope.get("_tool_calls"), dict) else {}
     if (any(calls.get(field) for field in ("web_search_queries", "web_fetch_urls", "web_fetch_requests"))
             or _web_search_requests(envelope) > 0):
-        raise RuntimeError("extraction call used web tools")
+        raise TitleRejected("extraction call used web tools")
     if not isinstance(output, dict):
-        raise RuntimeError("extraction call returned no structured output")
+        raise TitleRejected("extraction call returned no structured output")
     return output
 
 
 # ---------------------------------------------------------------------------
 # R3 — shadow evaluation
 # ---------------------------------------------------------------------------
+
+
+def _market_of(symbol: str) -> str:
+    if symbol.endswith("-USD"):
+        return "crypto"
+    from pipeline.daily_review import _market
+
+    return _market(symbol)
+
+
+def _sessions_complete(symbol: str, span: list, prices: dict) -> bool:
+    """Whether ``span`` (the bar before the entry through the exit) lists
+    every session of its market: crypto trades daily; another market's
+    sessions are those any series of that market lists in the read (its
+    benchmark is always read). A session row Yahoo has not listed would
+    otherwise shift the entry and shorten the horizon."""
+    days = [d for d, _c in span]
+    market = _market_of(symbol)
+    if market == "crypto":
+        return all((b - a).days == 1 for a, b in pairwise(days))
+    listed = {d for sym, bars in prices.items() if _market_of(sym) == market for d, _c in bars}
+    return sorted(d for d in listed if days[0] <= d <= days[-1]) == days
 
 
 def _close_time(symbol: str, day: date, *, settled: bool = False) -> datetime:
@@ -294,7 +335,8 @@ def outcome(symbol: str, stance: str, published: datetime, prices: dict, horizon
     proxies, an ETF such as SMH included — signed excess over SPY) over
     ``horizon`` sessions from the first close after ``published``; None until
     the exit bar is final at ``now``, when the read does not reach back to a
-    close before publication (the entry would be a guess), when the entry
+    close before publication (the entry would be a guess), when a session
+    of the span is not listed (_sessions_complete), when the entry
     or exit close is missing (an unusable close stays in place, so sessions
     are never miscounted) or, for a US name, while SPY's closes for
     the same sessions are missing."""
@@ -307,6 +349,8 @@ def outcome(symbol: str, stance: str, published: datetime, prices: dict, horizon
     i = after[0]
     if i == 0:
         return None  # no bar at or before publication in the read: the first one may be weeks later
+    if not _sessions_complete(symbol, series[i - 1:i + horizon + 1], prices):
+        return None  # computed again next run, once the missing session is listed
     (d0, c0), (d1, c1) = series[i], series[i + horizon]
     if c0 is None or c1 is None or _close_time(symbol, d1, settled=True) > now:
         return None  # a live bar is never stored as a close
@@ -323,7 +367,7 @@ def outcome(symbol: str, stance: str, published: datetime, prices: dict, horizon
 
 def evaluate(config: PipelineConfig, *, fetch=None, sources=SOURCES, now: datetime | None = None) -> None:
     """Store every newly complete outcome on its row (computed once)."""
-    from pipeline.daily_review import closes
+    from pipeline.daily_review import BENCHMARKS, closes
 
     now = now or datetime.now(timezone.utc)
     oldest = now - timedelta(days=SCORE_WINDOW_DAYS)
@@ -336,6 +380,8 @@ def evaluate(config: PipelineConfig, *, fetch=None, sources=SOURCES, now: dateti
         if not todo:
             continue
         symbols = {t["symbol"] for _r, t, _h in todo} | {"SPY"}
+        # each market's benchmark too: its rows name the market's sessions
+        symbols |= {BENCHMARKS[m] for m in map(_market_of, symbols) if m in BENCHMARKS}
         prices = closes(symbols, fetch, budget_s=PRICE_BUDGET_S, first=("SPY",))
         changed = False
         for row, target, horizon in todo:

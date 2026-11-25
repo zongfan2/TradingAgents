@@ -419,9 +419,13 @@ def _archive_into(config, day, root, iso, counts, *, broker, fetch, prices, quot
     # The shadow influencer calls, as kept that day: copied only on the day
     # itself (a later archive of an older day would file later outcomes).
     if day == _today_new_york():
-        with contextlib.suppress(OSError):
-            for store in sorted((config.state_dir / "influencers").glob("*.jsonl")):
-                _copy(store, root / "influencers" / iso / store.name, counts, "influencers")
+        try:
+            stores = sorted((config.state_dir / "influencers").glob("*.jsonl"))
+        except OSError:  # an unreadable store is missing input; a failed write still undoes the day
+            stores = []
+            counts["influencers:missing"] += 1
+        for store in stores:
+            _copy(store, root / "influencers" / iso / store.name, counts, "influencers")
     tickers = set().union(*_day_tickers(config, day).values()) | set(BENCHMARKS.values())
     fetched: dict = {}
     handed = prices is not None  # the review's own read: its quote fills are these prices'
