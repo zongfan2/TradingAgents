@@ -1145,3 +1145,33 @@ def test_the_review_reads_split_adjusted_history():
 @pytest.mark.unit
 def test_the_rules_say_when_a_price_move_triggers():
     assert "到下一个时段才触发" in dr.rules_text()
+
+
+@pytest.mark.unit
+def test_the_review_carries_the_influencer_shadow_and_archives_it(tmp_path, archive, monkeypatch):
+    from pipeline import influencer_calls
+
+    cfg = config(tmp_path)
+    slot(cfg)
+    monkeypatch.setattr(dr, "closes", lambda tickers, fetch=None, **k: prices_for("NVDA", "FN"))
+    monkeypatch.setattr(influencer_calls, "_fetch", lambda url: "<feed xmlns='http://www.w3.org/2005/Atom'/>")
+    store = cfg.state_dir / "influencers" / "victor.jsonl"
+    store.parent.mkdir(parents=True)
+    store.write_text(json.dumps({"video_id": "v1", "source": "victor", "title": "t", "targets": [],
+                                 "published_at": "2026-11-03T20:00:00+00:00"}) + "\n")
+    prompts = []
+    dr.review_day(cfg, DAY, send=None, runner=lambda prompt: prompts.append(prompt) or review())
+    assert '"influencer_shadow"' in prompts[0] and "影子评估" in prompts[0]
+    assert (archive / "influencers" / DAY.isoformat() / "victor.jsonl").exists()
+
+
+@pytest.mark.unit
+def test_a_failing_influencer_step_never_costs_the_review(tmp_path, archive, monkeypatch):
+    from pipeline import influencer_calls
+
+    cfg = config(tmp_path)
+    slot(cfg)
+    monkeypatch.setattr(dr, "closes", lambda tickers, fetch=None, **k: prices_for("NVDA", "FN"))
+    monkeypatch.setattr(influencer_calls, "shadow_summary", lambda config: (_ for _ in ()).throw(ValueError("x")))
+    text = dr.review_day(cfg, DAY, send=None, runner=lambda prompt: review())
+    assert "复盘模型不可用" not in text

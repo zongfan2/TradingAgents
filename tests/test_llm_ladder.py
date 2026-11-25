@@ -512,6 +512,9 @@ def test_every_claude_command_caller_states_its_cli_role():
         # The digest's summaries: the cheap collect model on every rung.
         "research_digest.py": ['command = claude_command(model, effort, "--json-schema", json.dumps(_SUMMARY_SCHEMA), '
                                'role="collect")'],
+        # Influencer title extraction (shadow only): the same cheap collect model.
+        "influencer_calls.py": ['command = claude_command(model, effort, "--json-schema", json.dumps(EXTRACT_SCHEMA), '
+                                'role="collect")'],
     }
 
 

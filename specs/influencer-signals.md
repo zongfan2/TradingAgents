@@ -1,0 +1,121 @@
+# Spec: Influencer calls — shadow evaluation from YouTube titles
+
+**Builder**: Claude Code · **Status**: Implemented (2026-11-25, shadow only)
+
+## Why
+
+User decision 2026-11-25: try two Chinese-language US-stock influencers as an
+auxiliary sentiment and turning-point signal. Before any of it may touch a
+trigger, a gate or an order, its predictive value is measured on our own
+prices ("shadow"). This first step reads only what is public and free on a
+compliant path: each source's YouTube upload titles and publish times.
+
+- **Victor美股投资** (`@victormeigu`, channel `UClzA2Ebxj7P_x4cgaqFj-Hw`): ~2
+  videos a week on index and semiconductor turning points plus single names
+  that overlap our pool (NVDA, SOXX, SPCX, INTC, MU, AMAT, PANW). No captions;
+  its Telegram is a paid member group.
+- **Brant** (`@BrantChinesefn` on X): not included yet. X needs the paid API
+  (no compliant unattended read; logged-in browser automation is against X's
+  terms and was declined); his YouTube channel 布布为赢
+  (`UCEzs0TzO8rQJ05IbjnasWsw`) can be added to `SOURCES` as one line once the
+  user asks.
+
+Video content is out of scope: neither channel has captions, the YouTube
+captions API serves only the owner, and downloading audio is against
+YouTube's terms. Comments (15–120 a video) were judged too thin to use alone.
+
+## Design
+
+### R1 — Collect (daily, inside the daily review)
+
+`pipeline.influencer_calls.refresh(config)` reads each source's public
+YouTube Atom feed (`/feeds/videos.xml?channel_id=…`, no key, the latest 15
+uploads) and keeps one row per video in
+`state_dir/influencers/<source>.jsonl` (atomic rewrite): video id, title,
+`published_at` (the feed's UTC instant), `targets` (R2) and, once known,
+`outcomes` (R3). A failed read or extraction is logged and retried on the
+next run; rows are never dropped.
+
+### R2 — Extract (one schema-bound call per source with new titles)
+
+The titles are untrusted data. One hermetic `claude -p` call on the digest's
+summary model (Haiku 5.5, role `collect`, usage component
+`influencer_calls`) turns each new title into `targets`: `{symbol, stance}`
+with stance `bullish` / `bearish` / `neutral` / `unclear`. The prompt maps
+market words to fixed symbols (美股/标普/大盘 → SPY, 纳指 → QQQ, 半导体/芯片 →
+SOXX, 黄金 → GLD, 原油 → USO, 比特币 → BTC-USD, 美元 → UUP, 港股/恒指 → 2800.HK,
+A股 → 510300.SS) and asks for a stance only where the title states one (a
+question title without a lean is `unclear`). Output is schema-bound; a
+symbol outside the ticker pattern, an unknown video id or a stance outside
+the enum is dropped; a call that used a web tool is rejected (nothing is
+stored, retried next run).
+
+### R3 — Shadow evaluation
+
+For each `bullish` / `bearish` target, the entry is the first daily close
+**after** `published_at` (the market's close time in its own zone — US
+16:00 New York, cn 15:00 Shanghai, hk 16:00 Hong Kong; crypto at the next
+UTC midnight), so a title posted after the move it describes never earns
+that move (2026-11-23: a bullish NVDA title went up after NVDA's +31 %
+close). Over 1, 3 and 5 sessions from that close: the signed return (stance
+sign × return) and, for single names, the signed excess over SPY on the same
+dates. A complete horizon is stored on the row and never recomputed; an
+incomplete one is computed again on the next run.
+
+`shadow_summary` gives, per source and horizon: `n`, the hit rate (signed
+return > 0), the mean signed return and the mean signed excess for single
+names — following the call; fading it is the same numbers with the sign
+flipped (the prior art finds most finfluencers anti-skilled) — plus the last
+five calls with their outcomes. The daily review's facts carry it as
+`influencer_shadow`; the prompt says it is shadow data, not a rule, and
+that under 10 samples it is a watch item only.
+
+### R4 — Archive
+
+The review's archive copies `influencers/<source>.jsonl` to
+`<root>/influencers/<day>/<source>.jsonl`.
+
+Nothing in this spec changes a trigger, a gate, an order, the research
+digest or the brief prompts. Using the signal is a later user decision on
+the shadow results (proposal: at least 30 calls a source, a consistent
+direction over 3d and 5d).
+
+## Known limits
+
+- Titles are ambiguous; two extractions of the same title can differ (live
+  2026-11-25: 10-07's 标普500新高但虚的很 read unclear once, bearish/bullish
+  another time). A title is extracted once and its stance kept, so the
+  record is stable; the noise is part of what the shadow measures.
+- First live sample (Victor, 15 videos back to 10-07): 6 scored calls —
+  1d hit 67 % / mean −0.20 %, 3d 17 % / −1.86 %, 5d 67 % / −0.63 %. Far too
+  small for any conclusion.
+
+## Prior art (specs/README.md rule 6)
+
+- **feedparser** — https://github.com/kurtmckee/feedparser @ `a22c5521cbb1`,
+  BSD-2-Clause: the reference Atom/RSS parser. Not taken as a dependency: a
+  YouTube feed is one fixed Atom shape, read with the standard library's
+  `xml.etree`; taken: treat every field as optional and the entry id as the
+  key (re-reads are idempotent).
+- **yt-dlp** — https://github.com/yt-dlp/yt-dlp @ `da452a569fb3`, Unlicense,
+  and **youtube-transcript-api** — https://github.com/jdepoix/youtube-transcript-api
+  @ `de797bfa1c27`, MIT: the usual ways to get video content. Avoided:
+  downloading media is against YouTube's terms, and neither channel exposes
+  captions for the transcript library to read.
+- **Finfluencers** — Kakhbod, Kazempour, Livdan, Schürhoff, Swiss Finance
+  Institute Research Paper 23-30 (2023; CEPR DP 20204, 2025): 28 % of
+  finfluencers skilled, 16 % unskilled, 56 % anti-skilled; fading the
+  anti-skilled earned ~1.2 % a month out of sample. Taken: score each source
+  both ways and judge it only on out-of-sample, after-publication returns.
+
+## Acceptance criteria
+
+1. A feed read adds one row per new video, idempotently; a failed read or
+   extraction loses nothing and is retried.
+2. Extraction is schema-bound, tool-free and validated (symbol pattern,
+   stance enum, known video ids).
+3. A call's entry is the first close after its publish time in the
+   instrument's own market; horizons 1/3/5; complete outcomes are stored.
+4. The review's facts carry the per-source summary; the prompt marks it
+   shadow-only; no trading path reads it.
+5. Tests are offline (feed, model and prices stubbed).
