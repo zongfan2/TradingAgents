@@ -19,6 +19,7 @@ import logging
 import math
 import os
 import re
+import statistics
 import subprocess
 import sys
 from collections import defaultdict
@@ -53,6 +54,11 @@ REVIEW_TIMEOUT_S = 300.0
 BENCHMARKS = {"us": "SPY", "cn": "510300.SS", "hk": "2800.HK"}
 #: Scoreboard horizons in sessions, from the close before the decision day.
 HORIZONS = (1, 3, 5)
+#: Share of a bucket's samples dropped at EACH end for its trimmed mean
+#: (int(n × share): none under 10 samples). 2026-11-26: a −75 % CAPR crash
+#: in 3 of 37 rows made Underweight's 5d mean −7.34 % (median −2.86 %), and
+#: two reviews proposed a rule from that mean alone.
+SCOREBOARD_TRIM_SHARE = 0.10
 VERDICTS = ("需要优化", "继续观察", "暂不调整")
 SEVERITIES = ("高", "中", "低")
 #: Size bounds (prompt and check — not the schema: codex sends it in OpenAI
@@ -603,7 +609,9 @@ def _scoreboard(config: PipelineConfig, day: date, prices: dict) -> dict:
     snapshot: the excess return after each decision over HORIZONS sessions
     (from the close before the pre-market decision, so the first includes
     the overnight gap before the 09:45 execution), by decision, brief impact
-    word and PM rating. A horizon not yet closed is left out of its bucket."""
+    word and PM rating. A horizon not yet closed is left out of its bucket.
+    Each bucket has its mean, median, trimmed mean (SCOREBOARD_TRIM_SHARE)
+    and distinct tickers next to its count (see :func:`bucket_stats`)."""
     kinds = ("decision", "impact", "pm_rating")
     buckets = {h: {kind: defaultdict(list) for kind in kinds} for h in HORIZONS}
     d, seen = day, 0
@@ -623,12 +631,25 @@ def _scoreboard(config: PipelineConfig, day: date, prices: dict) -> dict:
                         continue
                     for kind in kinds:
                         if row[kind]:
-                            buckets[h][kind][row[kind]].append(excess)
+                            buckets[h][kind][row[kind]].append((row["ticker"], excess))
         d -= timedelta(days=1)
     return {"sessions": seen, "definition": "excess vs SPY over 1/3/5 sessions from the close before the decision",
-            "horizons": {f"{h}d": {kind: {key: {"n": len(v), "mean_excess_pct": round(sum(v) / len(v), 2)}
-                                          for key, v in sorted(group.items())}
+            "horizons": {f"{h}d": {kind: {key: bucket_stats(v) for key, v in sorted(group.items())}
                                    for kind, group in buckets[h].items()} for h in HORIZONS}}
+
+
+def bucket_stats(samples: list[tuple[str, float]]) -> dict:
+    """One scoreboard bucket from its ``(ticker, excess %)`` samples: the
+    count, the mean, the median, the mean with int(n × SCOREBOARD_TRIM_SHARE)
+    samples dropped at each end, and the distinct tickers (one name's
+    consecutive days overlap, so ``tickers`` is the independent count)."""
+    values = sorted(x for _t, x in samples)
+    n, cut = len(values), int(len(values) * SCOREBOARD_TRIM_SHARE)
+    kept = values[cut:n - cut]
+    return {"n": n, "mean_excess_pct": round(sum(values) / n, 2),
+            "median_excess_pct": round(statistics.median(values), 2),
+            "trimmed_mean_excess_pct": round(sum(kept) / len(kept), 2),
+            "tickers": len({t.upper() for t, _x in samples})}
 
 
 def _error_kinds(config: PipelineConfig, day: date) -> dict[str, int]:
@@ -790,7 +811,9 @@ core_analysed 为 false 的市场按配置只做催化剂触发的研究，核�
 brief_used 不为空表示分析用的是那一天的旧简报（当天简报缺失时按合约沿用前一天的）；
 未分析却大幅波动的股票（missed_moves）；宏观判断；分析出错的原因分类（unrecorded 表示出错但没有留下用量记录、原因未知，常见于调用前就被拒，如认证失败）；账户、持仓与成交；
 以及最近 {sessions} 个交易日的滚动统计（scoreboard.horizons：决策后 1d/3d/5d 个交易日相对基准的超额收益，
-按分析结论 decision、简报方向 impact、PM 评级 pm_rating 分组，含样本数；尚未走完的区间不计入）。
+按分析结论 decision、简报方向 impact、PM 评级 pm_rating 分组；每组有样本数 n、平均 mean_excess_pct、
+中位数 median_excess_pct、截尾均值 trimmed_mean_excess_pct（两端各去掉 10% 的样本，不足 10 个时不去）
+和不同股票数 tickers（同一只股票连续多天的样本相互重叠）；尚未走完的区间不计入）。
 
 请用中文复盘：
 1. summary：两三句话总结今天的操作和结果。
@@ -800,6 +823,9 @@ brief_used 不为空表示分析用的是那一天的旧简报（当天简报缺
    样本数少于 10 的规律不足以支撑策略改动，只能列入 watch。
    判断规律以 3d/5d 为准：1d 只反映一天的行情（板块普涨普跌时尤其失真），1d 与 3d/5d 方向相反时，
    不得据 1d 提出策略改动；引用滚动统计时写明区间（如"5d n=15 平均 -8.55%"）。
+   依据还必须同时引用中位数和截尾均值：平均值可能被少数极端样本左右（如一只股票单日暴跌 75% 进了好几行样本）。
+   组间差异在中位数或截尾均值上方向相反或基本消失时，不得据此提出策略改动，只能列入 watch；
+   样本集中在少数股票（tickers 远小于 n）时，要在风险里说明。
 5. watch：需要继续积累数据观察的现象。
 
 规则：只使用下面的事实，不要搜索、不要引用外部信息、不要编造任何数字；数字写阿拉伯数字；

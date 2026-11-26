@@ -121,13 +121,23 @@ prompt):
 - a rolling scoreboard over the last 20 us sessions with a snapshot: the
   excess return over **1, 3 and 5 sessions** from the close before the
   pre-market decision (so it includes the overnight gap before the 09:45
-  execution), by decision, brief impact word and PM rating, with counts; a
+  execution), by decision, brief impact word and PM rating; a
   horizon not yet closed, or whose start or end close is missing, is left out
   (only the two end closes are needed: a missing bar inside the span does not
-  change the return between them). The
+  change the return between them). Each bucket gives its count `n`, mean,
+  median, a trimmed mean (`int(n × 10 %)` samples dropped at each end, so
+  none under 10) and `tickers`, its distinct names (one name's consecutive
+  days overlap). The
   prompt has the model judge patterns on 3d/5d — 1d is one session's tape
   (2026-11-09: a sector rally made Underweight look inverted on 1d while its
-  3d/5d agreed) — and never propose a change from 1d against 3d/5d;
+  3d/5d agreed) — and never propose a change from 1d against 3d/5d. A
+  proposal must also cite the median and the trimmed mean. A group
+  difference that reverses or mostly vanishes on either one is a watch item,
+  never a proposal. A bucket concentrated in a few names (`tickers` well
+  under `n`) is named as a risk. Example, 2026-11-26: on 11-24 and 11-25 the
+  review proposed an Underweight holding alert from a 5d mean of −7.34 %.
+  That mean came from CAPR's −75 % crash in 3 of 37 rows; the median was
+  −2.86 % and the trimmed mean −3.27 %, against Hold's −1.19 % and −2.22 %;
 - `influencer_shadow` ([influencer-signals.md](influencer-signals.md) R3):
   the shadow scores of influencer calls, refreshed just before (feed read,
   title extraction, one more price read) and left out when that step fails;
