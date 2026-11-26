@@ -281,12 +281,16 @@ class BriefInfo:
 
     ``abs_path`` keeps the resolved on-disk location so the runner can re-hash
     the file after a child returns and flag mid-run revision drift.
+    ``brief_date`` is the served file's own date (its ``YYYY-MM-DD.md``
+    name): the reader may serve an earlier day's brief when today's is
+    missing, so "today's brief" is a check on this, not on presence.
     """
 
     verdict: GateVerdict
     ref: dict | None = None  # {"path", "generated_at", "sha256"} or None
     catalyst_score: float | None = None
     abs_path: str | None = None
+    brief_date: date | None = None
 
 
 def _frontmatter(path: str | Path) -> dict:
@@ -341,7 +345,11 @@ def inspect_ticker_brief(resolvers: Resolvers, ticker: str, date_iso: str) -> Br
     except (KeyError, TypeError, ValueError):
         score = None
     rel = f"{Path(path).parent.name}/{Path(path).name}"
-    return BriefInfo(verdict, _input_ref(path, rel, frontmatter), score, str(path))
+    try:
+        brief_date = date.fromisoformat(Path(path).stem)
+    except ValueError:  # not a dated brief name: its day is unknown
+        brief_date = None
+    return BriefInfo(verdict, _input_ref(path, rel, frontmatter), score, str(path), brief_date)
 
 
 # ---------------------------------------------------------------------------
@@ -965,7 +973,7 @@ def select_core_runs(
       at or beyond ``CORE_MOVE_SESSION_PCT``, total below
       ``CORE_MOVE_TOTAL_PCT``). Any doubt (no or stale snapshot, no prior
       decision, no brief, no score, eval ``fail``/missing, an unknown price
-      move) runs it.
+      move, an earlier day's brief served for today) runs it.
     """
     price_move = price_move or price_move_since
     if session not in settings.core_analysis_sessions:
@@ -1019,10 +1027,13 @@ def select_core_runs(
         age = _weekdays_between(last, slot_date) + 1  # trading days since, slot day included
         info = inspect_ticker(ticker)
         score = info.catalyst_score
-        # Only a present, eval-vouched brief can show that nothing changed:
-        # no brief, no score or a failed/missing eval is doubt, and runs.
+        # Only a present, eval-vouched brief of the slot day can show that
+        # nothing changed: no brief, an earlier day's brief served in its
+        # place (a failed collect: AMZN 2026-11-13, AAPL 2026-11-25), no
+        # score or a failed/missing eval is doubt, and runs.
         if (
             age > CORE_UNCHANGED_MAX_AGE
+            or info.brief_date != slot_date
             or info.verdict not in ("pass", "warn")
             or score is None
             or score >= threshold

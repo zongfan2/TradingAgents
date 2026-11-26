@@ -159,7 +159,10 @@ caches common prefixes automatically. Behavior is otherwise unchanged
   run at least weekly); it has no scheduled row today yet (a same-day rerun
   is left to the already-done rule); today's brief exists, its eval is
   `pass`/`warn` and its catalyst score is below the trigger threshold (no
-  brief, no score or a failed/missing eval is doubt); **and its price has
+  brief, no score or a failed/missing eval is doubt; so is an earlier day's
+  brief the reader serves in today's place — 2026-11-26: AMZN on 11-13 and
+  AAPL on 11-25 were skipped on the previous day's brief after their collect
+  failed; the served file's `YYYY-MM-DD.md` date must be the slot date); **and its price has
   not moved since that HOLD** (2026-11-06, after nine core names were
   skipped on 11-05 following −7%/−8% sessions, the day before a −17%/−22%
   one): over the sessions on or after the HOLD's date (it was decided
