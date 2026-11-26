@@ -314,9 +314,9 @@ def test_the_scoreboard_counts_decision_day_excess_by_impact_and_rating(tmp_path
     sb = board["scoreboard"]
     assert sb["sessions"] == 1
     one = sb["horizons"]["1d"]
-    assert one["impact"] == {"偏空": {"n": 1, "mean_excess_pct": 2.0}, "分歧": {"n": 1, "mean_excess_pct": -3.0}}
-    assert one["pm_rating"] == {"Overweight": {"n": 1, "mean_excess_pct": 2.0}}
-    assert one["decision"] == {"BUY": {"n": 1, "mean_excess_pct": 2.0}}
+    assert one["impact"] == {"偏空": {"n": 1, "mean_excess_pct": 2.0, "median_excess_pct": 2.0, "trimmed_mean_excess_pct": 2.0, "tickers": 1}, "分歧": {"n": 1, "mean_excess_pct": -3.0, "median_excess_pct": -3.0, "trimmed_mean_excess_pct": -3.0, "tickers": 1}}
+    assert one["pm_rating"] == {"Overweight": {"n": 1, "mean_excess_pct": 2.0, "median_excess_pct": 2.0, "trimmed_mean_excess_pct": 2.0, "tickers": 1}}
+    assert one["decision"] == {"BUY": {"n": 1, "mean_excess_pct": 2.0, "median_excess_pct": 2.0, "trimmed_mean_excess_pct": 2.0, "tickers": 1}}
     assert sb["horizons"]["3d"]["impact"] == {}  # not closed yet: left out, never a partial span
 
 
@@ -668,6 +668,41 @@ def test_the_review_schema_survives_the_strict_form():
 
 
 @pytest.mark.unit
+def test_a_bucket_shows_what_a_few_extreme_rows_do_to_its_mean():
+    """2026-11-26: Underweight's 5d mean was −7.34 % from one −75 % crash in 3
+    of 37 rows; the median and the trimmed mean show the rest."""
+    rows = [("CAPR", -74.5), ("capr", -74.1), ("CAPR", -73.9)] + [(f"T{i}", float(i % 5 - 2)) for i in range(27)]
+    stats = dr.bucket_stats(rows)
+    assert stats["n"] == 30 and stats["tickers"] == 28  # CAPR's three rows are one name
+    assert stats["mean_excess_pct"] == pytest.approx(-7.52, abs=0.01)
+    assert stats["median_excess_pct"] == -0.5
+    # 3 dropped at each end: all of CAPR, and three of the +2.0 rows.
+    assert stats["trimmed_mean_excess_pct"] == pytest.approx(-0.38, abs=0.01)
+    few = dr.bucket_stats([("A", -9.0), ("B", 1.0), ("C", 2.0)])  # under 10: nothing trimmed
+    assert few["trimmed_mean_excess_pct"] == few["mean_excess_pct"] == -2.0 and few["median_excess_pct"] == 1.0
+
+
+@pytest.mark.unit
+def test_the_prompt_makes_a_proposal_hold_on_the_median_and_trimmed_mean(tmp_path, archive, monkeypatch):
+    """The prompt the model gets names the robust fields its facts carry, and
+    a pattern that reverses or vanishes on them is a watch item only."""
+    cfg = config(tmp_path)
+    slot(cfg)
+    monkeypatch.setattr(dr, "closes", lambda tickers, fetch=None, **k: prices_for("NVDA", "FN"))
+    prompts = []
+    dr.review_day(cfg, DAY, send=None, runner=lambda prompt: prompts.append(prompt) or review())
+    prompt = prompts[0]
+    facts = json.loads(prompt[prompt.index('{"date"'):])
+    bucket = facts["scoreboard"]["horizons"]["1d"]["decision"]["BUY"]
+    assert set(bucket) == {"n", "mean_excess_pct", "median_excess_pct", "trimmed_mean_excess_pct", "tickers"}
+    rules = prompt[:prompt.index('{"date"')]
+    for field in ("median_excess_pct", "trimmed_mean_excess_pct", "tickers"):
+        assert field in rules
+    assert "依据还必须同时引用中位数和截尾均值" in rules
+    assert "在中位数或截尾均值上方向相反或基本消失时，不得据此提出策略改动，只能列入 watch" in rules
+
+
+@pytest.mark.unit
 def test_the_scoreboard_counts_multi_session_excess_once_closed(tmp_path):
     from datetime import timedelta
 
@@ -682,9 +717,9 @@ def test_the_scoreboard_counts_multi_session_excess_once_closed(tmp_path):
               **{b: [(d, 1.0) for d in days] for b in dr.BENCHMARKS.values()}}
     prices["SPY"] = list(zip(days, map(float, spy), strict=True))
     board = dr.build_facts(cfg, DAY, prices=prices)["scoreboard"]["horizons"]
-    assert board["3d"]["decision"] == {"BUY": {"n": 1, "mean_excess_pct": 3.0}}  # 104/100 vs 101/100
-    assert board["5d"]["impact"] == {"偏空": {"n": 1, "mean_excess_pct": -3.0},  # 99/100 vs 102/100
-                                     "分歧": {"n": 1, "mean_excess_pct": -6.0}}  # FN 48/50: both ends present
+    assert board["3d"]["decision"] == {"BUY": {"n": 1, "mean_excess_pct": 3.0, "median_excess_pct": 3.0, "trimmed_mean_excess_pct": 3.0, "tickers": 1}}  # 104/100 vs 101/100
+    assert board["5d"]["impact"] == {"偏空": {"n": 1, "mean_excess_pct": -3.0, "median_excess_pct": -3.0, "trimmed_mean_excess_pct": -3.0, "tickers": 1},  # 99/100 vs 102/100
+                                     "分歧": {"n": 1, "mean_excess_pct": -6.0, "median_excess_pct": -6.0, "trimmed_mean_excess_pct": -6.0, "tickers": 1}}  # FN 48/50: both ends present
     assert dr.forward_excess(prices, "FN", "us", DAY, 3) is None  # its end close is missing
     assert dr.forward_excess(prices, "FN", "us", DAY, 2) == pytest.approx(1.0)
     no_start = {**prices, "NVDA": prices["NVDA"][1:]}  # the close before the decision day is missing

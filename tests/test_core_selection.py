@@ -38,12 +38,14 @@ def row(ticker, day, decision="HOLD", *, n=1, session="us", arm="brief", trigger
             "session": session, "arm": arm, "trigger": trigger, "decision": decision}
 
 
-def brief(score, verdict="pass"):
+def brief(score, verdict="pass", day=FRIDAY):
+    """Today's brief (dated ``day``, the slot date) with ``score``; a
+    BriefInfo value is served as given."""
     def inspect(ticker):
         value = score.get(ticker) if isinstance(score, dict) else score
         if isinstance(value, ar.BriefInfo):
             return value
-        return ar.BriefInfo(verdict, catalyst_score=value)
+        return ar.BriefInfo(verdict, catalyst_score=value, brief_date=day)
     return inspect
 
 
@@ -100,7 +102,7 @@ def test_age_counts_trading_days_across_the_weekend():
         ["AAA", "BBB"], session="us", slot_date=date(2026, 8, 10),
         settings=ar.RunnerSettings(core_skip_unchanged=True), decision_rows=rows,
         positions=snapshot(as_of=datetime(2026, 8, 7, 21, tzinfo=timezone.utc)),
-        inspect_ticker=brief(5.0), price_move=flat,
+        inspect_ticker=brief(5.0, day=date(2026, 8, 10)), price_move=flat,
     )
     assert out[0] == ["BBB"] and [s[0] for s in out[1]] == ["AAA"]
 
@@ -157,10 +159,39 @@ def test_doubt_about_todays_brief_runs_the_ticker():
         "BBB": ar.BriefInfo("pass", catalyst_score=None),     # no parseable score
         "CCC": ar.BriefInfo("fail", catalyst_score=3.0),      # contaminated brief
         "DDD": ar.BriefInfo("missing", catalyst_score=3.0),   # brief, no eval
-        "EEE": ar.BriefInfo("warn", catalyst_score=3.0),      # vouched, low -> skip
+        "EEE": ar.BriefInfo("warn", catalyst_score=3.0, brief_date=FRIDAY),  # vouched, low -> skip
+        # 2026-11-26: the reader serves yesterday's brief when today's collect
+        # failed (AAPL 11-25) — it cannot show that nothing changed today.
+        "FFF": ar.BriefInfo("warn", catalyst_score=3.0, brief_date=date(2026, 8, 6)),
+        "GGG": ar.BriefInfo("warn", catalyst_score=3.0),      # undated brief
     }
+    rows += [row(t, "2026-08-06") for t in ("FFF", "GGG")]
     run_, skipped = select(list(scores), rows, snapshot(), score=scores)
-    assert run_ == ["AAA", "BBB", "CCC", "DDD"] and [s[0] for s in skipped] == ["EEE"]
+    assert run_ == ["AAA", "BBB", "CCC", "DDD", "FFF", "GGG"] and [s[0] for s in skipped] == ["EEE"]
+
+
+@pytest.mark.unit
+def test_only_the_slot_days_served_brief_can_skip_a_core_run(tmp_path):
+    """The runner's own inspection carries the served file's date: a brief
+    the reader falls back to (yesterday's, after a failed collect) runs the
+    ticker; today's file with the same eval and score skips it."""
+    config = make_config(tmp_path)
+    rows = [row("AAA", "2026-08-06")]
+    for name, skips in (("2026-08-06.md", False), ("2026-08-07.md", True)):
+        path = write_brief(config.ticker_brief_dir / "AAA" / name, catalyst_score=3.0)
+        write_eval(path, "warn")
+        resolvers = make_resolvers(None, {"AAA": path})
+        info = ar.inspect_ticker_brief(resolvers, "AAA", "2026-08-07")
+        assert info.brief_date == date.fromisoformat(name[:-3]) and info.verdict == "warn"
+        run_, skipped = ar.select_core_runs(
+            ["AAA"], session="us", slot_date=FRIDAY, settings=ar.RunnerSettings(core_skip_unchanged=True),
+            decision_rows=rows, positions=snapshot(),
+            inspect_ticker=lambda t, r=resolvers: ar.inspect_ticker_brief(r, t, "2026-08-07"),
+            price_move=flat,
+        )
+        assert (run_, [s[0] for s in skipped]) == (([], ["AAA"]) if skips else (["AAA"], []))
+    odd = write_brief(config.ticker_brief_dir / "AAA" / "latest.md", catalyst_score=3.0)
+    assert ar.inspect_ticker_brief(make_resolvers(None, {"AAA": odd}), "AAA", "2026-08-07").brief_date is None
 
 
 @pytest.mark.unit
