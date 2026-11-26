@@ -683,6 +683,26 @@ def test_a_bucket_shows_what_a_few_extreme_rows_do_to_its_mean():
 
 
 @pytest.mark.unit
+def test_the_prompt_makes_a_proposal_hold_on_the_median_and_trimmed_mean(tmp_path, archive, monkeypatch):
+    """The prompt the model gets names the robust fields its facts carry, and
+    a pattern that reverses or vanishes on them is a watch item only."""
+    cfg = config(tmp_path)
+    slot(cfg)
+    monkeypatch.setattr(dr, "closes", lambda tickers, fetch=None, **k: prices_for("NVDA", "FN"))
+    prompts = []
+    dr.review_day(cfg, DAY, send=None, runner=lambda prompt: prompts.append(prompt) or review())
+    prompt = prompts[0]
+    facts = json.loads(prompt[prompt.index('{"date"'):])
+    bucket = facts["scoreboard"]["horizons"]["1d"]["decision"]["BUY"]
+    assert set(bucket) == {"n", "mean_excess_pct", "median_excess_pct", "trimmed_mean_excess_pct", "tickers"}
+    rules = prompt[:prompt.index('{"date"')]
+    for field in ("median_excess_pct", "trimmed_mean_excess_pct", "tickers"):
+        assert field in rules
+    assert "依据还必须同时引用中位数和截尾均值" in rules
+    assert "在中位数或截尾均值上方向相反或基本消失时，不得据此提出策略改动，只能列入 watch" in rules
+
+
+@pytest.mark.unit
 def test_the_scoreboard_counts_multi_session_excess_once_closed(tmp_path):
     from datetime import timedelta
 
