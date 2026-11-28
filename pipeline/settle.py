@@ -346,7 +346,17 @@ def default_bars_and_splits(symbol: str, start: date, end: date
     except Exception as exc:
         logger.warning("daily bars fetch failed for %s: %s", symbol, _one_line(exc))
         return [], None
-    return _bars_from(history, symbol), _splits_from(history)
+    try:  # a malformed frame costs that symbol this run, never the run
+        bars = _bars_from(history, symbol)
+    except Exception as exc:
+        logger.warning("daily bars unreadable for %s: %s", symbol, _one_line(exc))
+        bars = []
+    try:
+        splits = _splits_from(history)
+    except Exception as exc:
+        logger.warning("split history unreadable for %s: %s", symbol, _one_line(exc))
+        splits = None
+    return bars, splits
 
 
 def _no_splits(_symbol: str, _start: date, _end: date) -> list[tuple[date, float]]:
@@ -605,11 +615,13 @@ def execution_outcome(
     """The execution replay for ``record``, or ``None`` — not yet computed,
     the stored value (if any) standing. The ticker's bar for the order's
     session proves it traded. Without it a stored replay is never rewritten
-    (a gap in this read is not news). Neither series showing the session
-    means a closed day — the order placed nothing — or a hole in both, so
-    that verdict waits for :data:`EXECUTION_GAP_SESSIONS` later sessions in
-    each; the ticker alone missing it (a suspension or a vendor hole) is
-    ``session_unread`` — unknown, and final. Both are logged with the run."""
+    (a gap in this read is not news), and the verdict waits until the
+    benchmark — the calendar — has printed :data:`EXECUTION_GAP_SESSIONS`
+    sessions past the order's (a vendor hole may still be repaired): no
+    benchmark bar for it either means a closed day, the order placed
+    nothing; else the ticker did not trade it (a suspension, a delisting or
+    a hole) — ``session_unread``, unknown and final. Each is logged with the
+    run."""
     # A stored replay names its session: a recompute keeps it, so a later
     # read missing that day can never move the order.
     session_day = (date.fromisoformat(str(stored["session_date"])) if stored is not None

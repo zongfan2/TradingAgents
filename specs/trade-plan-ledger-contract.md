@@ -236,22 +236,19 @@ staleness around a holiday, never under-report it.
   same-day submission (inline step 7, a manual `submit --execute`), which a
   daily bar cannot replay. The ticker's bar for the session proves it
   traded. Without it: a stored execution replay is never rewritten (a gap
-  in a later read is not news); neither series showing the session is a
-  closed day, so once each has printed 5 later sessions the order placed
-  nothing (unfilled) — fewer, and it waits, as a hole in both may still be
-  repaired; the ticker alone missing it while it printed later sessions (a
-  suspension or a vendor hole) is `session_unread: true` — unknown, and
-  final (unfilled, no S8a verdict); a ticker series that has not reached
-  the session yet waits. Every wait ends once the benchmark has printed 5
-  sessions past the order's: no benchmark bar either ⇒ a closed day, the
-  order placed nothing; else ⇒ `session_unread` (a suspension, delisting or
-  vendor hole). Each is logged with the run. `session_date` records the
-  session the replay modelled; every later recompute keeps it, so no later
-  read can move the order to another day. The first inference is final: a
-  post-open run whose first replayable read misses the true next session in
-  both series (one vendor hole across both) is pinned to the session after
-  it — an accepted limit (3 of 150 US BUY plans are post-open). That session opening more than S8a's tolerance
-  (1 %) below `entry_zone[0]` ⇒ `below_entry_zone: true`, unfilled. Else
+  in a later read is not news), and the verdict waits — a missing bar may
+  be a vendor hole — until the benchmark (the calendar) has printed 5
+  sessions past the order's; then no benchmark bar for it either ⇒ a closed
+  day, the order placed nothing (unfilled); else ⇒ `session_unread: true`
+  (a suspension, a delisting or a vendor hole) — unknown, and final
+  (unfilled, no S8a verdict). Each is logged with the run.
+  `session_date` records the session the replay modelled; every later
+  recompute keeps it, so no later read can move the order to another day.
+  The first inference is final: a post-open run whose first replayable
+  read misses the true next session in both series (one vendor hole across
+  both) is pinned to the session after it — an accepted limit (3 of 150 US
+  BUY plans are post-open). On the order session's bar: an open more than
+  S8a's tolerance (1 %) below `entry_zone[0]` ⇒ `below_entry_zone: true`, unfilled. Else
   open ≤ `entry_zone[1]` ⇒ filled at the open; low ≤ `entry_zone[1]` ⇒
   filled at the limit; else unfilled. The bracket is live from the fill: on
   the fill bar a stop touch is a stop, a target touch is a target after an

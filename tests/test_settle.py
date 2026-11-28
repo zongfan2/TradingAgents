@@ -1012,6 +1012,11 @@ def test_a_run_on_a_market_holiday_places_no_order(tmp_path, caplog):
     assert record.execution_replay is None  # SPY printed fewer than 5 sessions since: waits
     assert "2026-05-30-us-NVDA-brief-1: no market session on 2026-05-30 yet" in caplog.text
 
+    config = make_config(tmp_path / "short-ticker")  # SPY 8 sessions on, NVDA only 1: the calendar decides
+    buy_decision(config, date_iso="2026-05-30", decided_at="2026-05-30T12:00:00Z")
+    record = execution_of(config, [bar(JUN1, 99.5, low=99.0, open_=99.8)])
+    assert not record.execution_replay.entry_filled and not record.execution_replay.session_unread
+
     config = make_config(tmp_path / "settled")
     buy_decision(config, date_iso="2026-05-30", decided_at="2026-05-30T12:00:00Z")
     record = execution_of(config, [bar(JUN1, 99.5, low=99.0, open_=99.8)] + NVDA_BARS[1:])
@@ -1206,6 +1211,35 @@ def test_the_default_read_is_one_history_call_per_symbol(tmp_path, monkeypatch):
     settle.run_settle(config=config, session="us", refresh_runner=FakeRefresh(), clock=lambda: NOW_LATE)
     assert sorted(calls) == ["NVDA", "SPY"]
     assert latest_outcome(config).execution_replay is not None
+
+
+@pytest.mark.unit
+def test_a_malformed_history_costs_one_symbol_never_the_run(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    import pandas as pd
+
+    days = pd.to_datetime([b.date for b in NVDA_BARS]).tz_localize("America/New_York")
+    closes = [b.close for b in NVDA_BARS]
+
+    class FakeTicker:
+        def __init__(self, symbol):
+            self.symbol = symbol
+
+        def history(self, **kwargs):
+            splits = ["bad"] * len(closes) if self.symbol == "NVDA" else [0.0] * len(closes)
+            return pd.DataFrame({"Open": closes, "High": closes, "Low": closes, "Close": closes,
+                                 "Adj Close": closes, "Stock Splits": splits}, index=days)
+
+    monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(Ticker=FakeTicker))
+    bars, splits = settle.default_bars_and_splits("NVDA", JUN1, date(2026, 6, 12))
+    assert len(bars) == len(NVDA_BARS) and splits is None  # the bars survive a bad splits column
+    config = make_config(tmp_path)
+    buy_decision(config)
+    buy_decision(config, ticker="AAPL")
+    summary = settle.run_settle(config=config, session="us", refresh_runner=FakeRefresh(), clock=lambda: NOW_LATE)
+    assert summary["settled"] == 2  # both rows settle; NVDA's replays wait for a readable split history
 
 
 @pytest.mark.unit
