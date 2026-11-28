@@ -194,7 +194,8 @@ staleness around a holiday, never under-report it.
     "target_hit_first": true, "ambiguous": false, "realized_rr": 0.94
   },
   "execution_replay": {                                        // same rows as plan_replay; optional
-    "entry_filled": true, "below_entry_zone": false, "session_unread": false, "fill_price": 99.6,
+    "session": "2026-08-03", "entry_filled": true, "below_entry_zone": false,
+    "session_unread": false, "fill_price": 99.6,
     "stop_hit_first": false, "target_hit_first": true, "ambiguous": false, "realized_rr": 1.04
   },
   "paper": {"realized_pnl": 214.7, "closed": true}             // null when run never executed
@@ -241,7 +242,9 @@ staleness around a holiday, never under-report it.
   repaired; the ticker alone missing it while it printed later sessions (a
   suspension or a vendor hole) is `session_unread: true` — unknown, and
   final (unfilled, no S8a verdict); a ticker series that has not reached
-  the session yet waits. Each is logged with the run. That session opening more than S8a's tolerance
+  the session yet waits. Each is logged with the run. `session` records
+  the session the replay modelled; every later recompute keeps it, so no
+  later read can move the order to another day. That session opening more than S8a's tolerance
   (1 %) below `entry_zone[0]` ⇒ `below_entry_zone: true`, unfilled. Else
   open ≤ `entry_zone[1]` ⇒ filled at the open; low ≤ `entry_zone[1]` ⇒
   filled at the limit; else unfilled. The bracket is live from the fill: on

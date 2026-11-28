@@ -506,19 +506,20 @@ def replay_execution(
         return None
     day = bars[first]
     if day.open < low * (1 - ENTRY_ZONE_GAP_TOLERANCE):
-        return ExecutionReplay(entry_filled=False, below_entry_zone=True, stop_hit_first=False,
-                               target_hit_first=False, ambiguous=False)
+        return ExecutionReplay(session=session_day, entry_filled=False, below_entry_zone=True,
+                               stop_hit_first=False, target_hit_first=False, ambiguous=False)
     if day.open <= entry:
         fill, at_open = day.open, True
     elif day.low <= entry:
         fill, at_open = entry, False
     else:
-        return ExecutionReplay(entry_filled=False, below_entry_zone=False, stop_hit_first=False,
-                               target_hit_first=False, ambiguous=False)
+        return ExecutionReplay(session=session_day, entry_filled=False, below_entry_zone=False,
+                               stop_hit_first=False, target_hit_first=False, ambiguous=False)
     risk = entry - stop
 
     def outcome(kind: str | None, exit_price: float | None = None) -> ExecutionReplay:
         return ExecutionReplay(
+            session=session_day,
             entry_filled=True,
             below_entry_zone=False,
             fill_price=fill * factor,
@@ -592,7 +593,10 @@ def execution_outcome(
     that verdict waits for :data:`EXECUTION_GAP_SESSIONS` later sessions in
     each; the ticker alone missing it (a suspension or a vendor hole) is
     ``session_unread`` — unknown, and final. Both are logged with the run."""
-    session_day = order_session(record, bars, bench_bars, hours)
+    # A stored replay names its session: a recompute keeps it, so a later
+    # read missing that day can never move the order.
+    session_day = (date.fromisoformat(str(stored["session"])) if stored is not None
+                   else order_session(record, bars, bench_bars, hours))
     if session_day is None:
         return None
     if _has(bars, session_day):
@@ -605,14 +609,15 @@ def execution_outcome(
             return None  # the ticker's series has not reached that session yet
         logger.warning("%s: no %s bar on %s (a suspension or a vendor hole) — execution replay unknown",
                        record.run_id, record.ticker, day)
-        return ExecutionReplay(entry_filled=False, below_entry_zone=False, session_unread=True,
-                               stop_hit_first=False, target_hit_first=False, ambiguous=False)
+        return ExecutionReplay(session=session_day, entry_filled=False, below_entry_zone=False,
+                               session_unread=True, stop_hit_first=False, target_hit_first=False,
+                               ambiguous=False)
     if all(sum(1 for bar in series if bar.date > session_day) >= EXECUTION_GAP_SESSIONS
            for series in (bars, bench_bars)):
         logger.warning("%s: no market session on %s after %d sessions — the order placed nothing",
                        record.run_id, day, EXECUTION_GAP_SESSIONS)
-        return ExecutionReplay(entry_filled=False, below_entry_zone=False, stop_hit_first=False,
-                               target_hit_first=False, ambiguous=False)
+        return ExecutionReplay(session=session_day, entry_filled=False, below_entry_zone=False,
+                               stop_hit_first=False, target_hit_first=False, ambiguous=False)
     logger.warning("%s: no market session on %s yet — the execution replay waits", record.run_id, day)
     return None
 

@@ -1064,6 +1064,17 @@ def test_the_order_session_after_the_open_holds_against_holes_and_late_records(t
         run(config, FakeBars({"NVDA": nvda, "SPY": spy}))
         assert latest_outcome(config).execution_replay is None, name  # waits for the calendar
 
+    config = make_config(tmp_path / "pinned")  # review round 13: a re-read missing Jun 2 everywhere
+    buy_decision(config, decided_at="2026-06-01T15:00:00Z")
+    nvda = [bar(JUN1, 101.0, low=100.5), bar(date(2026, 6, 2), 103.0, low=101.0, open_=102.0),
+            bar(date(2026, 6, 3), 100.0, low=99.0, open_=100.0)]
+    run(config, FakeBars({"NVDA": nvda, "SPY": SPY_BARS}), now=datetime(2026, 6, 4, tzinfo=timezone.utc))
+    assert latest_outcome(config).execution_replay.session == date(2026, 6, 2)
+    holed = [b for b in nvda if b.date != date(2026, 6, 2)]
+    run(config, FakeBars({"NVDA": holed, "SPY": [b for b in SPY_BARS if b.date != date(2026, 6, 2)]}))
+    pinned = latest_outcome(config).execution_replay
+    assert pinned.session == date(2026, 6, 2) and not pinned.entry_filled  # never a Jun 3 fill
+
     config = make_config(tmp_path / "late-record")
     buy_decision(config, decided_at="2026-06-03T15:00:00Z")  # dated Jun 1, decided Jun 3 mid-session
     nvda = [bar(JUN1, 101.0), bar(date(2026, 6, 2), 102.0), bar(date(2026, 6, 3), 101.0),
@@ -1220,9 +1231,13 @@ def test_the_execution_replay_contract_rejects_inconsistent_rows(fields):
 
     from pipeline.contracts.ledger import ExecutionReplay
 
-    base = {"stop_hit_first": False, "target_hit_first": False, "ambiguous": False}
+    base = {"session": "2026-06-01", "stop_hit_first": False, "target_hit_first": False, "ambiguous": False}
+    ExecutionReplay.model_validate({**base, "entry_filled": False, "below_entry_zone": False})  # the base is valid
     with pytest.raises(ValidationError):
         ExecutionReplay.model_validate({**base, **fields})
+    with pytest.raises(ValidationError):  # the session is required
+        ExecutionReplay.model_validate({"stop_hit_first": False, "target_hit_first": False, "ambiguous": False,
+                                        "entry_filled": False, "below_entry_zone": False})
 
 
 # ---------------------------------------------------------------------------

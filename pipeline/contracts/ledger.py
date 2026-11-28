@@ -352,6 +352,7 @@ class ExecutionReplay(ContractModel):
     bar for the order's session (a suspension or a vendor hole) — nothing is
     known, and that is final."""
 
+    session: date  # the order's session — every later recompute keeps it
     entry_filled: bool
     below_entry_zone: bool
     session_unread: bool = False
