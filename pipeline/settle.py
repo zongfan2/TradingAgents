@@ -81,7 +81,14 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from pipeline.common import SESSIONS, append_log_line, locked_append, session_date, to_utc_iso
+from pipeline.common import (
+    SESSION_TZ,
+    SESSIONS,
+    append_log_line,
+    locked_append,
+    session_date,
+    to_utc_iso,
+)
 from pipeline.config import PipelineConfig, load_config
 from pipeline.contracts.ledger import (
     DecisionRecord,
@@ -129,7 +136,7 @@ SCALE_TOLERANCE = 0.12
 #: the replay waits — a vendor hole may still be repaired.
 EXECUTION_GAP_SESSIONS = 5
 #: A ``session_unread`` verdict keeps its row open until this many weekdays
-#: have passed since it was written — counted in the market's local dates,
+#: have passed since it was written — counted in the session's local dates,
 #: as the slots run on its weekdays, so a Friday verdict is re-read Monday and Tuesday whatever the
 #: slot clock's jitter: the one-time backfill draws it on its first read
 #: (every legacy row is weeks old), and that read may be the one with the
@@ -910,9 +917,9 @@ def _fully_settled(record: DecisionRecord, payload: dict, order_rows: list[dict]
         return False
     execution = payload["execution_replay"]
     if execution is not None and execution.get("session_unread") and settled_at is not None and now is not None:
-        # Dates in the market's own zone, as the slots' weekday gate is: an
-        # evening slot never crosses into the next UTC day here.
-        zone = ZoneInfo(market_hours(record.ticker).tz)
+        # Dates in the session's zone, where the slots' weekday gate counts
+        # (a .AX name settles in the us session): no slot time crosses a day.
+        zone = ZoneInfo(SESSION_TZ[record.session])
         if _weekdays_after(settled_at.astimezone(zone).date(), now.astimezone(zone).date()) < UNREAD_RECHECK_WEEKDAYS:
             return False  # re-read for a few weekdays: the read that drew it may have had the hole
     paper = payload["paper"]

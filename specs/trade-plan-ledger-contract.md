@@ -242,7 +242,7 @@ staleness around a holiday, never under-report it.
   day, the order placed nothing (unfilled); else ⇒ `session_unread: true`
   (a suspension, a delisting or a vendor hole) — unknown (unfilled, no S8a
   verdict), and final once 3 weekdays have passed since it was written
-  with nothing changing — counted in the market's local dates, as the
+  with nothing changing — counted in the session's local dates, as the
   slots run on its weekdays,
   so every verdict is re-read on at least two slots: the one-time backfill
   draws it on its first read (every legacy row is weeks old), and a vendor
