@@ -44,10 +44,10 @@ Outcome rules implemented here (ledger contract, verbatim):
   history, or an entry mid still more than :data:`SCALE_TOLERANCE` off the
   last close before the decision, computes no replay that run (a stored one
   is kept) — never a replay on prices of another scale. On a row settled
-  before split scaling (no execution replay yet), a stored plan replay the
-  unscaled levels reproduce on today's bars after a split is on the wrong
-  scale and is replaced by the verified recompute at any rank (cleared
-  while that is undetermined). The replays run on split-only
+  before split scaling (no execution replay yet), a stored plan replay that
+  matches the scaled replay on no prefix of today's bars after a split is
+  on the wrong scale and is replaced by the verified recompute at any rank
+  (cleared while that is undetermined). The replays run on split-only
   OHLC, the returns on the dividend-adjusted close.
 - **Paper block** from the ``orders.jsonl`` join (latest ``written_at`` per
   ``client_order_id``, live rows only): realized paper P&L over filled closes
@@ -565,16 +565,20 @@ def _scale_ok(mid: float, bars: Sequence[DailyBar], decided_at: datetime, hours:
 def _on_wrong_scale(stored: Mapping | None, plan: TradePlan, bars: Sequence[DailyBar], decided_at: datetime,
                     hours: MarketHours, factor: float) -> bool:
     """Is ``stored`` — the plan replay of a row settled before split scaling
-    (2026-11-28; it carries no execution replay yet) — the one the plan's
-    unscaled levels give on these bars after a split? Every such row was
-    replayed unscaled. A right-scale replay can coincide with it (a true
-    stop-first after a forward split is the same −1 R), which only matters
-    when this one backfill run also has a truncated fetch, and heals: the
-    demoted replay is not terminal, so a later full fetch advances it."""
+    (2026-11-28; it carries no execution replay yet) — off the right scale
+    after a split? A replay stored on the right scale is one state of the
+    scaled replay as the bars grew: it equals the scaled replay on some
+    prefix of today's bars. One that matches no prefix was replayed on other
+    prices — unscaled, as every such row was, on however many bars it had.
+    A truncated fetch on this one backfill run can make a right one look
+    wrong; the demoted replay is not terminal, so a later full fetch heals
+    it."""
     if stored is None or factor == 1.0:
         return False
-    unscaled = replay_plan(plan, bars, decided_at, hours, 1.0)
-    return unscaled is not None and unscaled.model_dump(mode="json") == dict(stored)
+    states = {None if (state := replay_plan(plan, bars[:k], decided_at, hours, factor)) is None
+              else json.dumps(state.model_dump(mode="json"), sort_keys=True)
+              for k in range(1, len(bars) + 1)}
+    return json.dumps(dict(stored), sort_keys=True) not in states
 
 
 def _wants_replay(record: DecisionRecord) -> bool:

@@ -261,13 +261,13 @@ staleness around a holiday, never under-report it.
   run; a stored one is kept — never a replay on prices of another scale
   (2026-11-20: SNDK's 8:1 split had turned a +1.44 R target into a −1.0 R
   stop). On a row settled before split scaling (no `execution_replay`
-  yet), a stored `plan_replay` that the plan's unscaled levels reproduce
-  exactly on today's bars, after a split, is on the wrong scale (every such
-  row was replayed unscaled): the verified recompute replaces it at any
-  rank, or clears it while still undetermined. A true stop-first can
-  coincide with that reproduction; replacing it is harmless on a full fetch
-  and heals after a truncated one (the demoted replay is not terminal).
-  Otherwise a replay never moves backwards. The one-time backfill
+  yet) with a split after the decision, a stored `plan_replay` that equals
+  the scaled replay on no prefix of today's bars was replayed on other
+  prices (every such row was replayed unscaled, on however many bars it
+  had): the verified recompute replaces it at any rank, or clears it while
+  still undetermined. A truncated fetch on that one backfill run can make a
+  right one look wrong; the demoted replay is not terminal, so a later full
+  fetch heals it. Otherwise a replay never moves backwards. The one-time backfill
   recomputes both replays on these bars, so a stored `plan_replay` can
   change where it was computed on another scale; it re-reads the row's
   returns too, which merge as on any settle run (computed values win), so a

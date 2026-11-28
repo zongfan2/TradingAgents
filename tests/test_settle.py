@@ -947,6 +947,45 @@ def test_a_wrong_scale_replay_is_cleared_while_the_true_one_is_undetermined(tmp_
 
 
 @pytest.mark.unit
+def test_a_wrong_scale_replay_from_fewer_bars_is_still_recognised(tmp_path):
+    """Review round 5: the old code may have stored an unscaled entry-hit
+    after one eligible bar; today's unscaled replay is a stop-first, so only
+    a prefix test against the scaled replay recognises it."""
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan=SPLIT_PLAN, plan_valid=True)
+    entered = {"run_id": "2026-06-01-us-NVDA-brief-1", "settled_at": "2026-06-02T00:00:00Z",
+               "returns": {"d1": None, "d5": None, "d20": None},
+               "benchmark_returns": {"d1": None, "d5": None, "d20": None},
+               "plan_replay": {"entry_hit": True, "stop_hit_first": False, "target_hit_first": False,
+                               "ambiguous": False, "realized_rr": None},
+               "paper": None}
+    (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(entered) + "\n", encoding="utf-8")
+    above = [bar(b.date, 160.0, low=158.0, high=161.0, open_=159.0) for b in weekday_bars(JUN1, [0.0] * 12)]
+    later = datetime(2026, 6, 20, tzinfo=timezone.utc)
+    _summary, record = split_run(config, [(date(2026, 6, 19), 8.0)], bars=above, now=later)
+    assert record.plan_replay.entry_hit is False
+    _summary, record = split_run(config, [(date(2026, 6, 19), 8.0)], bars=above, now=later)
+    assert record.plan_replay.entry_hit is False
+
+
+@pytest.mark.unit
+def test_a_legacy_replay_on_the_right_scale_survives_its_backfill(tmp_path):
+    """A row replayed before the bars were split-adjusted is on the right
+    scale already: it is a state of the scaled replay and is kept."""
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan=SPLIT_PLAN, plan_valid=True)
+    right = {"run_id": "2026-06-01-us-NVDA-brief-1", "settled_at": "2026-06-03T00:00:00Z",
+             "returns": {"d1": None, "d5": None, "d20": None},
+             "benchmark_returns": {"d1": None, "d5": None, "d20": None},
+             "plan_replay": {"entry_hit": True, "stop_hit_first": False, "target_hit_first": False,
+                             "ambiguous": False, "realized_rr": None},  # entered, as after Jun 1–2
+             "paper": None}
+    (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(right) + "\n", encoding="utf-8")
+    _summary, record = split_run(config, [(SPLIT_DAY, 8.0)], bars=SPLIT_BARS[:2])  # a truncated fetch
+    assert record.plan_replay.entry_hit is True and record.plan_replay.stop_hit_first is False
+
+
+@pytest.mark.unit
 def test_a_true_stop_first_stored_since_split_scaling_survives_a_truncated_fetch(tmp_path):
     """Review round 4: a right-scale stop-first after a forward split equals
     the unscaled reproduction (−1 R); a row replayed since split scaling is
