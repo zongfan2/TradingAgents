@@ -349,8 +349,9 @@ class ExecutionReplay(ContractModel):
     contract): one session's day order at ``entry_zone[1]``, skipped by S8a
     when the open is below the zone, filled at the lower of open and limit,
     the bracket live from the fill. ``session_unread``: the ticker has no
-    bar for the order's session (a suspension or a vendor hole) — nothing is
-    known, and that is final."""
+    bar for the order's session (a suspension, a delisting or a vendor hole)
+    — nothing is known; settle re-reads it for a few weekdays before the
+    row is final."""
 
     session_date: date  # the order's session — every later recompute keeps it
     entry_filled: bool

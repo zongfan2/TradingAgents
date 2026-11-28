@@ -128,11 +128,18 @@ SCALE_TOLERANCE = 0.12
 #: nothing) or the ticker did not trade it (``session_unread``). Fewer, and
 #: the replay waits — a vendor hole may still be repaired.
 EXECUTION_GAP_SESSIONS = 5
-#: A ``session_unread`` verdict is re-read this long after it was written
-#: before the row can be final: the one-time backfill draws it on its first
-#: read (every legacy row is weeks old), and that read may be the one with
-#: the vendor hole.
-UNREAD_RECHECK = timedelta(days=3)
+#: A ``session_unread`` verdict keeps its row open until this many weekdays
+#: have passed since it was written — counted in dates, as the slots run on
+#: weekdays, so a Friday verdict is re-read Monday and Tuesday whatever the
+#: slot clock's jitter: the one-time backfill draws it on its first read
+#: (every legacy row is weeks old), and that read may be the one with the
+#: vendor hole.
+UNREAD_RECHECK_WEEKDAYS = 3
+
+
+def _weekdays_after(start: date, end: date) -> int:
+    """Weekdays ``d`` with ``start < d <= end``."""
+    return sum(1 for k in range(1, (end - start).days + 1) if (start + timedelta(days=k)).weekday() < 5)
 _CLOSE_CID_RE = re.compile(r"-close-[1-9][0-9]*$")
 _EPS = 1e-9
 
@@ -625,8 +632,8 @@ def execution_outcome(
     sessions past the order's (a vendor hole may still be repaired): no
     benchmark bar for it either means a closed day, the order placed
     nothing; else the ticker did not trade it (a suspension, a delisting or
-    a hole) — ``session_unread``, unknown and final. Each is logged with the
-    run."""
+    a hole) — ``session_unread``, unknown, and final once its recheck has
+    passed (:data:`UNREAD_RECHECK_WEEKDAYS`). Each is logged with the run."""
     # A stored replay names its session: a recompute keeps it, so a later
     # read missing that day can never move the order.
     if not bars:
@@ -879,9 +886,12 @@ def _has_content(payload: dict) -> bool:
 def _fully_settled(record: DecisionRecord, payload: dict, order_rows: list[dict], *,
                    settled_at: datetime | None = None, now: datetime | None = None) -> bool:
     """True when the stored record can never change again: every horizon
-    present on both return series, the replay terminal (exit resolved or
-    ambiguous — rank 2 — or the entry window elapsed without entry — rank 0 —
-    or no replay wanted), and the paper block final (closed, or impossible
+    present on both return series, both replays terminal (exit resolved or
+    ambiguous — rank 2 — or the entry window elapsed without entry, the
+    order unfilled or its session unread — rank 0 — or no replay wanted; a
+    ``session_unread`` one only once :data:`UNREAD_RECHECK_WEEKDAYS` have
+    passed since ``settled_at``, which a caller passing no ``settled_at`` /
+    ``now`` skips), and the paper block final (closed, or impossible
     because the run never executed live; an open position keeps settling).
     Such records skip the bars fetch entirely — without this cutoff every
     historical decision row would refetch its ticker AND benchmark daily
@@ -896,12 +906,12 @@ def _fully_settled(record: DecisionRecord, payload: dict, order_rows: list[dict]
     ):
         # A null execution replay is one not computed yet — a row settled
         # before the field existed backfills it, and a failed split read is
-        # retried; an unknowable one is stored as ``session_unread``, final.
+        # retried; an unknowable one is stored as ``session_unread``.
         return False
     execution = payload["execution_replay"]
     if (execution is not None and execution.get("session_unread") and settled_at is not None
-            and now is not None and now - settled_at < UNREAD_RECHECK):
-        return False  # re-read for a few days: the read that drew it may have had the hole
+            and now is not None and _weekdays_after(settled_at.date(), now.date()) < UNREAD_RECHECK_WEEKDAYS):
+        return False  # re-read for a few weekdays: the read that drew it may have had the hole
     paper = payload["paper"]
     if paper is not None:
         return bool(paper["closed"])

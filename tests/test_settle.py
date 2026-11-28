@@ -1047,7 +1047,7 @@ def test_an_unknown_execution_replay_never_keeps_a_finished_row_open(tmp_path, c
     assert latest.execution_replay.session_unread and latest.returns.d20 is not None
     assert "2026-06-01-us-NVDA-brief-1: no NVDA bar on 2026-06-01" in caplog.text
     again = FakeBars({"NVDA": nvda, "SPY": spy})
-    run(config, again, now=late + settle.UNREAD_RECHECK + timedelta(hours=1))
+    run(config, again, now=late + timedelta(days=5))
     assert again.calls == []  # final after its recheck window: never re-read
 
 
@@ -1135,7 +1135,7 @@ def test_a_legacy_row_with_an_unread_session_is_final_after_its_backfill(tmp_pat
     assert first.calls  # the backfill read
     assert latest_outcome(config).execution_replay.session_unread
     again = FakeBars({"NVDA": nvda, "SPY": spy})
-    run(config, again, now=late + settle.UNREAD_RECHECK + timedelta(hours=1))
+    run(config, again, now=late + timedelta(days=5))
     assert again.calls == []
 
 
@@ -1143,7 +1143,7 @@ def test_a_legacy_row_with_an_unread_session_is_final_after_its_backfill(tmp_pat
 def test_an_unread_session_on_a_backfill_is_rechecked_before_it_is_final(tmp_path):
     """Review round 17: the backfill reads a weeks-old legacy row once; a
     vendor hole in that read must not freeze session_unread — it is re-read
-    for UNREAD_RECHECK, healed if the bar returns, final if not."""
+    for UNREAD_RECHECK_WEEKDAYS, healed if the bar returns, final if not."""
     config = make_config(tmp_path)
     buy_decision(config)
     full = weekday_bars(JUN1, [101.0 + i for i in range(25)])
@@ -1168,8 +1168,29 @@ def test_an_unread_session_on_a_backfill_is_rechecked_before_it_is_final(tmp_pat
             assert latest_outcome(config).execution_replay.fill_price == pytest.approx(100.0)
         else:
             third = FakeBars({"NVDA": holed, "SPY": spy})
-            run(config, third, now=day0 + settle.UNREAD_RECHECK + timedelta(hours=1))
-            assert third.calls == []  # three days on, unchanged: final
+            run(config, third, now=day0 + timedelta(days=5))  # Friday to Wednesday: 3 weekdays
+            assert third.calls == []  # unchanged: final
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("seconds", [-5, 5])
+def test_a_friday_unread_verdict_is_rechecked_on_the_next_slots_whatever_the_jitter(tmp_path, seconds):
+    """Review round 18: slots run on weekdays; a Friday verdict seen ~72 h
+    later on Monday must still be re-read, on Monday and Tuesday."""
+    config = make_config(tmp_path)
+    buy_decision(config)
+    holed = weekday_bars(date(2026, 6, 2), [101.0 + i for i in range(25)])
+    spy = weekday_bars(JUN1, [50.0 + i for i in range(26)])
+    friday = datetime(2026, 7, 10, 9, 30, tzinfo=timezone.utc)
+    run(config, FakeBars({"NVDA": holed, "SPY": spy}), now=friday)
+    assert latest_outcome(config).execution_replay.session_unread
+    for days in (3, 4):  # Monday, Tuesday
+        reread = FakeBars({"NVDA": holed, "SPY": spy})
+        run(config, reread, now=friday + timedelta(days=days, seconds=seconds))
+        assert reread.calls, days
+    final = FakeBars({"NVDA": holed, "SPY": spy})
+    run(config, final, now=friday + timedelta(days=5, seconds=seconds))  # Wednesday
+    assert final.calls == []
 
 
 @pytest.mark.unit

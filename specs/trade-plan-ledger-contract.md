@@ -241,10 +241,11 @@ staleness around a holiday, never under-report it.
   sessions past the order's; then no benchmark bar for it either ⇒ a closed
   day, the order placed nothing (unfilled); else ⇒ `session_unread: true`
   (a suspension, a delisting or a vendor hole) — unknown (unfilled, no S8a
-  verdict), and final once 3 days have passed since it was written with
-  nothing changing: the one-time backfill draws it on its first read (every
-  legacy row is weeks old), and a vendor hole in that one read gets those
-  days to heal. Each is logged with the run. An empty
+  verdict), and final once 3 weekdays have passed since it was written
+  with nothing changing — counted in dates, as the slots run on weekdays,
+  so every verdict is re-read on at least two slots: the one-time backfill
+  draws it on its first read (every legacy row is weeks old), and a vendor
+  hole in that one read gets those slots to heal. Each is logged with the run. An empty
   ticker read (a failed or unparsable fetch) is no evidence: no execution
   replay that run. `session_date` records the session the replay modelled; every later
   recompute keeps it, so no later read can move the order to another day.
