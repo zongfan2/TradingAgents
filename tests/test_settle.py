@@ -868,12 +868,17 @@ def test_the_orders_session_is_never_moved_to_a_later_bar(tmp_path):
     run(config, FakeBars({"NVDA": nvda, "SPY": SPY_BARS[1:]}))
     (record,) = read_outcomes(config)
     assert not record.execution_replay.entry_filled  # judged on Jun 1, not filled on Jun 2
+    config = make_config(tmp_path / "benchmark-gap-fill")
+    buy_decision(config)
+    run(config, FakeBars({"NVDA": [bar(JUN1, 103.0, low=99.5, open_=102.0)], "SPY": SPY_BARS[1:]}))
+    (record,) = read_outcomes(config)
+    assert record.execution_replay.fill_price == pytest.approx(100.0)  # replayed on Jun 1 as it traded
 
-    config = make_config(tmp_path / "no-calendar")  # the benchmark was not read: the session waits
+    config = make_config(tmp_path / "no-calendar")  # a pre-open run's session is its own date
     buy_decision(config)
     run(config, FakeBars({"NVDA": nvda, "SPY": []}))
     (record,) = read_outcomes(config)
-    assert record.execution_replay is None and record.plan_replay is not None
+    assert not record.execution_replay.entry_filled and record.plan_replay is not None
 
     config = make_config(tmp_path / "stale-calendar")  # SPY's series ends before the decision
     buy_decision(config)
@@ -980,6 +985,41 @@ def test_a_stored_replay_is_kept_while_the_scale_is_unverified(tmp_path):
     stored = record.plan_replay
     _summary, latest = split_run(config, [])  # the split no longer listed: the scale check fails
     assert latest.plan_replay == stored
+
+
+@pytest.mark.unit
+def test_a_run_on_a_market_holiday_places_no_order(tmp_path, caplog):
+    """2026-09-07 (Labor Day) and the cn holidays of 09-25 and 10-01 had BUY
+    runs: the adapter's market-day guard places nothing, so the order is
+    never replayed on the next session, however that session trades."""
+    import logging
+
+    caplog.set_level(logging.WARNING, logger="pipeline.settle")
+    config = make_config(tmp_path / "soon")
+    buy_decision(config, date_iso="2026-05-30", decided_at="2026-05-30T12:00:00Z")  # a Saturday
+    record = execution_of(config, [bar(JUN1, 99.5, low=99.0, open_=99.8)])
+    assert record.execution_replay is None  # SPY printed fewer than 5 sessions since: waits
+    assert "2026-05-30-us-NVDA-brief-1: no market session on 2026-05-30 yet" in caplog.text
+
+    config = make_config(tmp_path / "settled")
+    buy_decision(config, date_iso="2026-05-30", decided_at="2026-05-30T12:00:00Z")
+    record = execution_of(config, [bar(JUN1, 99.5, low=99.0, open_=99.8)] + NVDA_BARS[1:])
+    assert not record.execution_replay.entry_filled and not record.execution_replay.below_entry_zone
+    assert "2026-05-30-us-NVDA-brief-1: no market session on 2026-05-30 after 5 sessions" in caplog.text
+
+
+@pytest.mark.unit
+def test_a_gapped_read_never_rewrites_a_stored_execution_replay(tmp_path):
+    """Review round 9: an S8a skip stored on one read must not become a
+    gap-inferred plain unfilled on a later read that lacks the session."""
+    config = make_config(tmp_path)
+    buy_decision(config)
+    record = execution_of(config, [bar(JUN1, 99.0, open_=97.9, high=99.5)] + NVDA_BARS[1:],
+                          now=datetime(2026, 6, 5, tzinfo=timezone.utc))
+    assert record.execution_replay.below_entry_zone
+    summary, _ = run(config, FakeBars({"NVDA": NVDA_BARS[1:], "SPY": SPY_BARS}))
+    latest = max(read_outcomes(config), key=lambda r: r.settled_at)
+    assert latest.execution_replay.below_entry_zone
 
 
 @pytest.mark.unit

@@ -483,11 +483,10 @@ def replay_execution(
     factor: float = 1.0,
     session_day: date | None = None,
 ) -> ExecutionReplay | None:
-    """The adapter's order on ``session_day``, the first session of the
-    market's calendar opening at/after ``decided_at`` (ledger contract
-    "execution replay"); ``None`` while it is unknown or the ticker has no
-    bar for it — the one-session order is never replayed on a later day. The daily bar stands in for the 09:45 quote the
-    adapter checks: S8a on its open, the fill at the open when the open is
+    """The adapter's order on ``session_day`` (:func:`order_session`; ledger
+    contract "execution replay"); ``None`` without it or the ticker's bar for
+    it — the one-session order is never replayed on another day. The daily
+    bar stands in for the 09:45 quote the adapter checks: S8a on its open, the fill at the open when the open is
     inside the limit, else at the limit when the low reaches it. On the fill
     bar a target touch after a limit fill is ``ambiguous`` (its high may
     precede the fill); a stop touch is a stop (prices crossed the limit on
@@ -501,14 +500,7 @@ def replay_execution(
         return None
     first = next((i for i, bar in enumerate(bars) if bar.date == session_day), None)
     if first is None:
-        if sum(1 for bar in bars if bar.date > session_day) >= EXECUTION_GAP_SESSIONS:
-            # Sessions on, still no bar for the order's own (a suspension or
-            # halt, or a hole the vendor left): the order could not have filled.
-            return ExecutionReplay(entry_filled=False, below_entry_zone=False, stop_hit_first=False,
-                                   target_hit_first=False, ambiguous=False)
-        logger.warning("no bar for the order session %s yet — the execution replay waits",
-                       session_day.isoformat())
-        return None  # that session's bar may still be on its way, or be repaired
+        return None
     day = bars[first]
     if day.open < low * (1 - ENTRY_ZONE_GAP_TOLERANCE):
         return ExecutionReplay(entry_filled=False, below_entry_zone=True, stop_hit_first=False,
@@ -554,6 +546,52 @@ def replay_execution(
         if bar.high >= target:
             return outcome("target", target)
     return outcome(None)  # filled, no exit yet — R stays null until one
+
+
+def order_session(record: DecisionRecord, bench_bars: Sequence[DailyBar], hours: MarketHours) -> date | None:
+    """The session the adapter's order lives in: the run's own date for a
+    pre-open decision (the 09:45 submit runs that day — on a day the market
+    is closed it places nothing); for a run decided after that open, the
+    next session of the benchmark's calendar (a counterfactual: a same-day
+    submission cannot be replayed from a daily bar). ``None`` while that next
+    session has not printed."""
+    if record.decided_at < open_instant(record.date, hours):
+        return record.date
+    return next((bar.date for bar in bench_bars if bar.date > record.date), None)
+
+
+def execution_outcome(
+    record: DecisionRecord,
+    bars: Sequence[DailyBar],
+    bench_bars: Sequence[DailyBar],
+    hours: MarketHours,
+    factor: float,
+    stored: Mapping | None,
+) -> ExecutionReplay | None:
+    """The execution replay for ``record``, or ``None`` (the stored value, if
+    any, stands). A session missing from the benchmark (the market closed:
+    a holiday run) or from the ticker (a suspension) means the order placed
+    nothing or could not fill — but a missing bar may also be a vendor hole,
+    so that verdict waits until the series has printed
+    :data:`EXECUTION_GAP_SESSIONS` later sessions, is logged with the run,
+    and never replaces a stored replay."""
+    session_day = order_session(record, bench_bars, hours)
+    if session_day is None:
+        return None
+    if any(bar.date == session_day for bar in bars):  # the ticker traded: the market was open
+        return replay_execution(record.plan, bars, record.decided_at, hours, factor, session_day)
+    if stored is not None:
+        return None  # a gap in this read never rewrites what an earlier read saw
+    gaps = [bars] + ([bench_bars] if not any(bar.date == session_day for bar in bench_bars) else [])
+    which = "market session" if len(gaps) == 2 else f"{record.ticker} bar"
+    if all(sum(1 for bar in series if bar.date > session_day) >= EXECUTION_GAP_SESSIONS for series in gaps):
+        logger.warning("%s: no %s on %s after %d sessions — the order is unfilled (closed, suspended, "
+                       "or a vendor hole)", record.run_id, which, session_day.isoformat(), EXECUTION_GAP_SESSIONS)
+        return ExecutionReplay(entry_filled=False, below_entry_zone=False, stop_hit_first=False,
+                               target_hit_first=False, ambiguous=False)
+    logger.warning("%s: no %s on %s yet — the execution replay waits", record.run_id, which,
+                   session_day.isoformat())
+    return None
 
 
 def _scale_ok(mid: float, bars: Sequence[DailyBar], decided_at: datetime, hours: MarketHours) -> bool:
@@ -986,15 +1024,8 @@ def run_settle(
                                record.run_id)
             else:
                 replay = replay_plan(record.plan, bars, record.decided_at, hours, factor)
-                # The order's session: the first one either series shows (the
-                # benchmark's bars are the market calendar; the ticker's own
-                # bar proves a day the benchmark's series misses), so a gap in
-                # one series never moves the one-session order to a later day.
-                firsts = [next((bar.date for bar in series if open_instant(bar.date, hours) >= record.decided_at),
-                               None) for series in (bench_bars, bars)]
-                session_day = (min(day for day in firsts if day is not None)
-                               if firsts[0] is not None else None)  # no calendar yet: the order's session waits
-                execution = replay_execution(record.plan, bars, record.decided_at, hours, factor, session_day)
+                execution = execution_outcome(record, bars, bench_bars, hours, factor,
+                                              prior_payload["execution_replay"] if prior_payload else None)
         paper = compute_paper(record, order_rows)
         computed = {
             "returns": returns.model_dump(mode="json"),

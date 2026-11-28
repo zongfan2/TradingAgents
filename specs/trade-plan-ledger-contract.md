@@ -221,19 +221,23 @@ staleness around a holiday, never under-report it.
   the order's), so judge execution rules on `execution_replay`.
 - `execution_replay` (added 2026-11-28; absent on older rows until settle
   backfills them — one read per symbol) replays the order the execution
-  adapter places: a limit at `entry_zone[1]` for **one session only** —
-  the first session opening at/after `decided_at` that either the
-  benchmark's bars (the market calendar) or the ticker's own show; the
-  stale-entry cancel takes it after one trading day, so it is never moved
-  to a later day: while the benchmark shows no session at/after the
-  decision yet, or neither series has that session, the replay stays null.
-  A ticker with no bar for that session while it printed later ones waits
-  too — a priceless vendor row is not a suspension — until 5 later sessions
-  have printed, then it is unfilled (a suspension, or a hole the vendor did
-  not repair; the 2026-11-28 ledger has no such row). A run decided
-  during a session is replayed on the next one — a counterfactual for a
-  same-day submission (inline step 7, a manual `submit --execute`), which
-  a daily bar cannot replay. That session opening more than S8a's tolerance
+  adapter places: a limit at `entry_zone[1]` for **one session only**,
+  never moved to another day (the stale-entry cancel takes it after one
+  trading day). For a run decided before its own date's open (147 of the
+  150 US BUY plans to 2026-11-28) that session is the run's `date`, when
+  the 09:45 submit runs; the adapter's market-day guard places nothing on a
+  closed day, so a holiday run (2026-09-07; cn 09-25, 10-01: 18 BUY rows
+  to 2026-11-28) is never replayed on the next session. A run decided after
+  that open is replayed on the next session of the benchmark's calendar —
+  a counterfactual for a same-day submission (inline step 7, a manual
+  `submit --execute`), which
+  a daily bar cannot replay. The ticker's bar for the session proves the
+  market traded; without it the replay waits — a missing bar may be a
+  vendor hole — until the series lacking that session (the ticker's, and
+  the benchmark's when it lacks it too) has printed 5 later sessions, then
+  it is unfilled (closed, suspended, or a hole the vendor did not repair),
+  logged with the run. A gap in a later read never rewrites a stored
+  execution replay. That session opening more than S8a's tolerance
   (1 %) below `entry_zone[0]` ⇒ `below_entry_zone: true`, unfilled. Else
   open ≤ `entry_zone[1]` ⇒ filled at the open; low ≤ `entry_zone[1]` ⇒
   filled at the limit; else unfilled. The bracket is live from the fill: on
