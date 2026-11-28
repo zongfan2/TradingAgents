@@ -227,17 +227,18 @@ staleness around a holiday, never under-report it.
   150 US BUY plans to 2026-11-28) that session is the run's `date`, when
   the 09:45 submit runs; the adapter's market-day guard places nothing on a
   closed day, so a holiday run (2026-09-07; cn 09-25, 10-01: 18 BUY rows
-  to 2026-11-28) is never replayed on the next session. A run decided after
-  that open is replayed on the next session of the benchmark's calendar —
-  a counterfactual for a same-day submission (inline step 7, a manual
-  `submit --execute`), which
-  a daily bar cannot replay. The ticker's bar for the session proves the
-  market traded; without it the replay waits — a missing bar may be a
-  vendor hole — until the series lacking that session (the ticker's, and
-  the benchmark's when it lacks it too) has printed 5 later sessions, then
-  it is unfilled (closed, suspended, or a hole the vendor did not repair),
-  logged with the run. A gap in a later read never rewrites a stored
-  execution replay. That session opening more than S8a's tolerance
+  to 2026-11-28) is never replayed on the next session — nor is a run
+  dated on a day neither series shows, whenever it was decided. A run
+  decided after its date's open is replayed on the first session opening
+  at/after `decided_at` that either series shows — a counterfactual for a
+  same-day submission (inline step 7, a manual `submit --execute`), which a
+  daily bar cannot replay. The ticker's bar for the session proves it
+  traded. Without it: a stored execution replay is never rewritten (a gap
+  in a later read is not news); neither series showing the session is a
+  closed day, so once each has printed 5 later sessions the order placed
+  nothing (unfilled) — fewer, and it waits, as a hole in both may still be
+  repaired; the ticker alone missing it (a suspension or a vendor hole) is
+  unknown (null). Each is logged with the run. That session opening more than S8a's tolerance
   (1 %) below `entry_zone[0]` ⇒ `below_entry_zone: true`, unfilled. Else
   open ≤ `entry_zone[1]` ⇒ filled at the open; low ≤ `entry_zone[1]` ⇒
   filled at the limit; else unfilled. The bracket is live from the fill: on
@@ -260,7 +261,8 @@ staleness around a holiday, never under-report it.
   target into a stop on a re-settle), and the levels are divided by the
   ratio of every split taking effect at a session open after `decided_at`
   (as the bars' own history lists it); `returns` stay on the dividend-
-  adjusted close (a bar without one falls back to its close). An
+  adjusted close (a series with a row lacking one uses the close
+  throughout — one basis per ratio). An
   unreadable split history, or a scaled entry mid more than 12 % off the
   last close before `decided_at` (the plan validator held it within 10 %:
   a split not listed yet — sure to be caught from 5:4 or 4:5 on, a smaller
@@ -273,11 +275,15 @@ staleness around a holiday, never under-report it.
   population of such rows is fixed (every replay since is split-scaled): a
   dry run of the backfill on the 2026-11-28 ledger found exactly one, SNDK
   10-26, whose correct target-first ranks with its wrong stop-first, so it
-  is corrected; no row needs more. A replay never moves backwards. A BUY
-  row whose replays stay unverifiable (splits unreadable, or the scale check
-  failing on every run) is never terminal and is re-read on every run with
-  a warning, as such rows always were for the plan replay; the 2026-11-28
-  backfill left none (239 of 239 replayed). The one-time backfill
+  is corrected; no row needs more. A replay never moves backwards. A row
+  is final once its returns, plan replay and paper block are, and its
+  execution replay is resolved or unfilled — or null on a row this code
+  wrote (unknown for good; the key is present). A row written before the
+  field existed (no `execution_replay` key) is re-read once to backfill it.
+  A BUY row whose plan replay stays unverifiable (splits unreadable, or the
+  scale check failing on every run) is never final and is re-read on every
+  run with a warning, as it always was; the 2026-11-28 backfill left none
+  (239 of 239 replayed). The one-time backfill
   recomputes both replays on these bars, so a stored `plan_replay` can
   change where it was computed on another scale; it re-reads the row's
   returns too, which merge as on any settle run (computed values win), so a

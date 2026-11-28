@@ -851,11 +851,11 @@ def test_the_orders_session_is_never_moved_to_a_later_bar(tmp_path):
     record = execution_of(config, healed, now=datetime(2026, 6, 12, tzinfo=timezone.utc))
     assert record.execution_replay.entry_filled and record.execution_replay.fill_price == pytest.approx(100.0)
 
-    config = make_config(tmp_path / "suspended")  # five sessions on, still no Jun 1 bar: unfilled
+    config = make_config(tmp_path / "suspended")  # SPY traded Jun 1, NVDA did not: unknown, never guessed
     buy_decision(config)
     later = weekday_bars(date(2026, 6, 2), [104.0, 105.0, 106.0, 107.0, 108.0])
     record = execution_of(config, later)
-    assert not record.execution_replay.entry_filled and not record.execution_replay.below_entry_zone
+    assert record.execution_replay is None
 
     config = make_config(tmp_path / "pending")  # no NVDA bar yet at all: the session's bar may follow
     buy_decision(config)
@@ -1009,6 +1009,58 @@ def test_a_run_on_a_market_holiday_places_no_order(tmp_path, caplog):
 
 
 @pytest.mark.unit
+def test_an_unknown_execution_replay_never_keeps_a_finished_row_open(tmp_path, caplog):
+    """Review rounds 2, 8 and 10: a row this code wrote whose execution
+    replay could not be known (here NVDA has no bar for its order session)
+    is final once its returns and plan replay are; a legacy row without the
+    field is re-read once to backfill it."""
+    import logging
+
+    caplog.set_level(logging.WARNING, logger="pipeline.settle")
+    config = make_config(tmp_path)
+    buy_decision(config)
+    nvda = weekday_bars(date(2026, 6, 2), [101.0 + i for i in range(25)])  # never down to 100; no Jun 1 bar
+    spy = weekday_bars(JUN1, [50.0 + i for i in range(26)])
+    late = datetime(2026, 7, 10, tzinfo=timezone.utc)
+    run(config, FakeBars({"NVDA": nvda, "SPY": spy}), now=late)
+    latest = max(read_outcomes(config), key=lambda r: r.settled_at)
+    assert latest.execution_replay is None and latest.returns.d20 is not None
+    assert "2026-06-01-us-NVDA-brief-1: no NVDA bar on 2026-06-01" in caplog.text
+    again = FakeBars({"NVDA": nvda, "SPY": spy})
+    run(config, again, now=late)
+    assert again.calls == []  # final: never re-read
+
+
+@pytest.mark.unit
+def test_the_order_session_after_the_open_holds_against_holes_and_late_records(tmp_path):
+    """Review round 10: a closed-day run decided after its nominal open
+    places nothing; a post-open run takes the first session either series
+    shows; a record decided days after its date replays the session after
+    its decision instead of nothing."""
+    config = make_config(tmp_path / "closed-day")
+    buy_decision(config, date_iso="2026-05-30", decided_at="2026-05-30T15:00:00Z")  # a Saturday, 11:00 NY
+    record = execution_of(config, [bar(JUN1, 99.5, low=99.0, open_=99.8)] + NVDA_BARS[1:])
+    assert not record.execution_replay.entry_filled  # never the Jun 1 fill
+
+    config = make_config(tmp_path / "benchmark-hole")
+    buy_decision(config, decided_at="2026-06-01T15:00:00Z")
+    nvda = [bar(JUN1, 101.0, low=99.0), bar(date(2026, 6, 2), 103.0, low=101.0, open_=102.0),
+            bar(date(2026, 6, 3), 100.0, low=99.0, open_=100.5)]
+    spy = [b for b in SPY_BARS if b.date != date(2026, 6, 2)]
+    run(config, FakeBars({"NVDA": nvda, "SPY": spy}))
+    (record,) = read_outcomes(config)
+    assert not record.execution_replay.entry_filled  # judged on Jun 2, which NVDA printed
+
+    config = make_config(tmp_path / "late-record")
+    buy_decision(config, decided_at="2026-06-03T15:00:00Z")  # dated Jun 1, decided Jun 3 mid-session
+    nvda = [bar(JUN1, 101.0), bar(date(2026, 6, 2), 102.0), bar(date(2026, 6, 3), 101.0),
+            bar(date(2026, 6, 4), 100.0, low=99.0, open_=100.5)]
+    run(config, FakeBars({"NVDA": nvda, "SPY": SPY_BARS}))
+    (record,) = read_outcomes(config)
+    assert record.execution_replay.fill_price == pytest.approx(100.0)  # the Jun 4 session
+
+
+@pytest.mark.unit
 def test_a_gapped_read_never_rewrites_a_stored_execution_replay(tmp_path):
     """Review round 9: an S8a skip stored on one read must not become a
     gap-inferred plain unfilled on a later read that lacks the session."""
@@ -1081,10 +1133,11 @@ def test_a_bar_without_an_adjusted_close_is_kept_on_its_close(monkeypatch, caplo
 
     monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(Ticker=FakeTicker))
     gap = settle.default_bars_fetcher("GAP", date(2026, 11, 1), date(2026, 11, 28))
-    assert [b.adj_close for b in gap] == [1.4, None] and gap[1].return_close == 1.6
+    assert [b.adj_close for b in gap] == [None, None]  # one basis per series: the close throughout
+    assert [b.return_close for b in gap] == [1.5, 1.6]
     nocol = settle.default_bars_fetcher("NOCOL", date(2026, 11, 1), date(2026, 11, 28))
     assert nocol == [settle.DailyBar(date(2026, 11, 18), 1.0, 2.0, 0.5, 1.5)]
-    assert "carry no Adj Close" in caplog.text
+    assert "lack an Adj Close on some row" in caplog.text
 
 
 @pytest.mark.unit

@@ -122,10 +122,10 @@ _FILLEDISH = ("filled", "partially_filled")
 #: less); a smaller one only when the mid sits near the close — no guard can
 #: tell an unlisted 11:10 from a plan 9 % under the close.
 SCALE_TOLERANCE = 0.12
-#: The ticker printed this many sessions after the order's own without a bar
-#: for it ⇒ the order is unfilled (a suspension, or a vendor hole left
-#: unrepaired); fewer, and the replay waits — a priceless vendor row (as
-#: SNDK's around its 2026-11-20 split) is not a suspension.
+#: Neither the ticker nor the benchmark shows the order's session while each
+#: has printed this many later ones ⇒ the market was closed that day (a
+#: holiday run) and the order placed nothing; fewer, and the replay waits —
+#: a vendor hole in both series may still be repaired.
 EXECUTION_GAP_SESSIONS = 5
 _CLOSE_CID_RE = re.compile(r"-close-[1-9][0-9]*$")
 _EPS = 1e-9
@@ -276,8 +276,6 @@ def default_bars_fetcher(symbol: str, start: date, end: date) -> list[DailyBar]:
         )
         if history is None or history.empty:
             return []
-        if "Adj Close" not in history.columns:
-            logger.warning("daily bars for %s carry no Adj Close — returns use the close", symbol)
         bars: list[DailyBar] = []
         for idx, row in history.iterrows():
             values = [row.get(field) for field in ("Open", "High", "Low", "Close")]
@@ -287,6 +285,11 @@ def default_bars_fetcher(symbol: str, start: date, end: date) -> list[DailyBar]:
             usable = adjusted is not None and math.isfinite(float(adjusted)) and float(adjusted) > 0
             bars.append(DailyBar(idx.date(), *(float(value) for value in values),
                                  adj_close=float(adjusted) if usable else None))
+        if any(bar.adj_close is None for bar in bars):
+            # One basis per series: a return never divides an adjusted close
+            # by an unadjusted one.
+            logger.warning("daily bars for %s lack an Adj Close on some row — returns use the close", symbol)
+            bars = [DailyBar(bar.date, bar.open, bar.high, bar.low, bar.close) for bar in bars]
         return bars
     except Exception as exc:
         logger.warning("daily bars fetch failed for %s: %s", symbol, _one_line(exc))
@@ -548,16 +551,24 @@ def replay_execution(
     return outcome(None)  # filled, no exit yet — R stays null until one
 
 
-def order_session(record: DecisionRecord, bench_bars: Sequence[DailyBar], hours: MarketHours) -> date | None:
-    """The session the adapter's order lives in: the run's own date for a
-    pre-open decision (the 09:45 submit runs that day — on a day the market
-    is closed it places nothing); for a run decided after that open, the
-    next session of the benchmark's calendar (a counterfactual: a same-day
-    submission cannot be replayed from a daily bar). ``None`` while that next
-    session has not printed."""
-    if record.decided_at < open_instant(record.date, hours):
+def _has(series: Sequence[DailyBar], day: date) -> bool:
+    return any(bar.date == day for bar in series)
+
+
+def order_session(record: DecisionRecord, bars: Sequence[DailyBar], bench_bars: Sequence[DailyBar],
+                  hours: MarketHours) -> date | None:
+    """The session the adapter's order lives in. A run decided before its
+    date's open, or dated on a day neither series shows (a closed day — the
+    market-day guard places nothing), has its own date: the 09:45 submit
+    runs then. A run decided after that open is replayed on the first
+    session opening at/after ``decided_at`` that either series shows (a
+    counterfactual: a same-day submission cannot be replayed from a daily
+    bar). ``None`` while that session has not printed."""
+    if record.decided_at < open_instant(record.date, hours) or not (
+            _has(bars, record.date) or _has(bench_bars, record.date)):
         return record.date
-    return next((bar.date for bar in bench_bars if bar.date > record.date), None)
+    return min((bar.date for series in (bench_bars, bars) for bar in series
+                if open_instant(bar.date, hours) >= record.decided_at), default=None)
 
 
 def execution_outcome(
@@ -568,29 +579,33 @@ def execution_outcome(
     factor: float,
     stored: Mapping | None,
 ) -> ExecutionReplay | None:
-    """The execution replay for ``record``, or ``None`` (the stored value, if
-    any, stands). A session missing from the benchmark (the market closed:
-    a holiday run) or from the ticker (a suspension) means the order placed
-    nothing or could not fill — but a missing bar may also be a vendor hole,
-    so that verdict waits until the series has printed
-    :data:`EXECUTION_GAP_SESSIONS` later sessions, is logged with the run,
-    and never replaces a stored replay."""
-    session_day = order_session(record, bench_bars, hours)
+    """The execution replay for ``record``, or ``None`` — unknown, the
+    stored value (if any) standing. The ticker's bar for the order's
+    session proves it traded. Without it a stored replay is never rewritten
+    (a gap in this read is not news). Neither series showing the session
+    means a closed day — the order placed nothing — or a hole in both, so
+    that verdict waits for :data:`EXECUTION_GAP_SESSIONS` later sessions in
+    each; the ticker alone missing it (a suspension or a vendor hole) stays
+    unknown. Both are logged with the run."""
+    session_day = order_session(record, bars, bench_bars, hours)
     if session_day is None:
         return None
-    if any(bar.date == session_day for bar in bars):  # the ticker traded: the market was open
+    if _has(bars, session_day):
         return replay_execution(record.plan, bars, record.decided_at, hours, factor, session_day)
     if stored is not None:
-        return None  # a gap in this read never rewrites what an earlier read saw
-    gaps = [bars] + ([bench_bars] if not any(bar.date == session_day for bar in bench_bars) else [])
-    which = "market session" if len(gaps) == 2 else f"{record.ticker} bar"
-    if all(sum(1 for bar in series if bar.date > session_day) >= EXECUTION_GAP_SESSIONS for series in gaps):
-        logger.warning("%s: no %s on %s after %d sessions — the order is unfilled (closed, suspended, "
-                       "or a vendor hole)", record.run_id, which, session_day.isoformat(), EXECUTION_GAP_SESSIONS)
+        return None
+    day = session_day.isoformat()
+    if _has(bench_bars, session_day):
+        logger.warning("%s: no %s bar on %s (a suspension or a vendor hole) — execution replay unknown",
+                       record.run_id, record.ticker, day)
+        return None
+    if all(sum(1 for bar in series if bar.date > session_day) >= EXECUTION_GAP_SESSIONS
+           for series in (bars, bench_bars)):
+        logger.warning("%s: no market session on %s after %d sessions — the order placed nothing",
+                       record.run_id, day, EXECUTION_GAP_SESSIONS)
         return ExecutionReplay(entry_filled=False, below_entry_zone=False, stop_hit_first=False,
                                target_hit_first=False, ambiguous=False)
-    logger.warning("%s: no %s on %s yet — the execution replay waits", record.run_id, which,
-                   session_day.isoformat())
+    logger.warning("%s: no market session on %s yet — the execution replay waits", record.run_id, day)
     return None
 
 
@@ -807,7 +822,7 @@ def _has_content(payload: dict) -> bool:
     )
 
 
-def _fully_settled(record: DecisionRecord, payload: dict, order_rows: list[dict]) -> bool:
+def _fully_settled(record: DecisionRecord, payload: dict, order_rows: list[dict], *, legacy: bool = False) -> bool:
     """True when the stored record can never change again: every horizon
     present on both return series, the replay terminal (exit resolved or
     ambiguous — rank 2 — or the entry window elapsed without entry — rank 0 —
@@ -820,11 +835,15 @@ def _fully_settled(record: DecisionRecord, payload: dict, order_rows: list[dict]
     for key in ("returns", "benchmark_returns"):
         if any(payload[key][label] is None for label, _ in _HORIZONS):
             return False
-    if _wants_replay(record) and (
-        _replay_rank(payload["plan_replay"]) not in (0, 2)
-        or _execution_rank(payload["execution_replay"]) not in (0, 2)
-    ):
-        return False  # a record settled before the execution replay existed backfills it once
+    if _wants_replay(record):
+        if _replay_rank(payload["plan_replay"]) not in (0, 2):
+            return False
+        execution = _execution_rank(payload["execution_replay"])
+        # A row settled before the execution replay existed (``legacy``)
+        # backfills it once; on a row this code wrote, a null one is unknown
+        # for good once all else is final — never a reason to re-read forever.
+        if execution == 1 or (execution == -1 and legacy):
+            return False
     paper = payload["paper"]
     if paper is not None:
         return bool(paper["closed"])
@@ -983,7 +1002,8 @@ def run_settle(
             continue
         prior = existing.get(record.run_id)
         prior_payload = _outcome_payload(prior) if prior is not None else None
-        if prior_payload is not None and _fully_settled(record, prior_payload, order_rows):
+        legacy = prior is not None and "execution_replay" not in prior.model_fields_set
+        if prior_payload is not None and _fully_settled(record, prior_payload, order_rows, legacy=legacy):
             skipped += 1  # terminal record — nothing can change; skip the fetches
             continue
         due.append((record, prior_payload))
