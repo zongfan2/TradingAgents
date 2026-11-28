@@ -29,6 +29,21 @@ Outcome rules implemented here (ledger contract, verbatim):
   ``ambiguous`` (excluded from R:R). ``realized_rr`` = (exit − entry) /
   (entry − stop) with entry = ``entry_zone[1]`` and exit = the first-touched
   level.
+- **Execution replay** (same rows as the plan replay): the order the
+  execution adapter places — a limit at ``entry_zone[1]`` for the first
+  eligible session only (the stale-entry cancel takes it after one trading
+  day), skipped when that session opens more than S8a's tolerance below
+  ``entry_zone[0]``, filled at the lower of the open and the limit, the
+  bracket live from the fill: a gap through a level exits at the open, both
+  levels inside one bar after the fill is ``ambiguous``. ``realized_rr`` =
+  (exit − fill) / (``entry_zone[1]`` − stop), the sizing's risk unit.
+- **Split scale**: both replays compare the plan's levels — prices of the
+  decision day — with split-adjusted bars, so the levels are divided by the
+  ratio of every split taking effect after the decision (2026-11-20: SNDK's
+  8:1 split turned a +1.44 R target into a −1.0 R stop). An unreadable split
+  history, or levels still off the anchor close by more than
+  :data:`SCALE_LIMIT`, leave both replays null — never a replay on prices of
+  another scale.
 - **Paper block** from the ``orders.jsonl`` join (latest ``written_at`` per
   ``client_order_id``, live rows only): realized paper P&L over filled closes
   matched against the RECORD's own filled entry — the contract entry id is
@@ -66,6 +81,7 @@ from pipeline.common import SESSIONS, append_log_line, locked_append, session_da
 from pipeline.config import PipelineConfig, load_config
 from pipeline.contracts.ledger import (
     DecisionRecord,
+    ExecutionReplay,
     HorizonReturns,
     OutcomeRecord,
     PaperOutcome,
@@ -75,7 +91,12 @@ from pipeline.contracts.ledger import (
 
 # Ledger IO is shared with the adapter module (reading only — importing it
 # constructs no broker client; alpaca-py stays a lazy import over there).
-from pipeline.execution_adapter import latest_live_states, load_decision_records, read_order_rows
+from pipeline.execution_adapter import (
+    ENTRY_ZONE_GAP_TOLERANCE,
+    latest_live_states,
+    load_decision_records,
+    read_order_rows,
+)
 
 logger = logging.getLogger("pipeline.settle")
 
@@ -88,6 +109,10 @@ REFRESH_TIMEOUT_S = 600.0
 
 _HORIZONS = (("d1", 1), ("d5", 5), ("d20", 20))
 _FILLEDISH = ("filled", "partially_filled")
+#: A plan's ``entry_zone[1]`` after the split scale and the anchor close
+#: differ by more than this factor ⇒ the prices are of different scales (a
+#: split the history does not list yet) and neither replay is computed.
+SCALE_LIMIT = 2.0
 _CLOSE_CID_RE = re.compile(r"-close-[1-9][0-9]*$")
 _EPS = 1e-9
 
@@ -235,6 +260,57 @@ def default_bars_fetcher(symbol: str, start: date, end: date) -> list[DailyBar]:
         return []
 
 
+#: ``(symbol, start, end) -> [(effective date, ratio)]`` (a 2-for-1 split is
+#: 2.0), ``[]`` when the history lists none, ``None`` when it could not be
+#: read — the replays then wait for a later run.
+SplitsFetcher = Callable[[str, date, date], "list[tuple[date, float]] | None"]
+
+
+def default_splits_fetcher(symbol: str, start: date, end: date) -> list[tuple[date, float]] | None:
+    """Splits from the same yfinance daily history the bars come from (its
+    ``Stock Splits`` column, read on every row — the split day's own prices
+    may be missing, as SNDK's were after 2026-11-20). An empty or failed read
+    is ``None``: unknown, not "no splits"."""
+    try:
+        import yfinance as yf
+
+        from tradingagents.dataflows.symbol_utils import normalize_symbol
+
+        history = yf.Ticker(normalize_symbol(symbol)).history(
+            start=start.isoformat(),
+            end=(end + timedelta(days=1)).isoformat(),
+            interval="1d",
+            actions=True,
+        )
+        if history is None or history.empty or "Stock Splits" not in history.columns:
+            return None
+        splits: list[tuple[date, float]] = []
+        for idx, ratio in history["Stock Splits"].items():
+            value = float(ratio)
+            if math.isfinite(value) and value > 0 and value != 1.0:
+                splits.append((idx.date(), value))
+        return splits
+    except Exception as exc:
+        logger.warning("split history fetch failed for %s: %s", symbol, _one_line(exc))
+        return None
+
+
+def _no_splits(_symbol: str, _start: date, _end: date) -> list[tuple[date, float]]:
+    return []
+
+
+def split_factor(splits: Sequence[tuple[date, float]], decided_at: datetime, hours: MarketHours) -> float:
+    """The ratio the bars' prices are divided by relative to the decision
+    day's: every split taking effect at a session open after ``decided_at``
+    (a split effective the day of a pre-open decision counts — the plan was
+    priced before it)."""
+    factor = 1.0
+    for day, ratio in splits:
+        if open_instant(day, hours) > decided_at:
+            factor *= ratio
+    return factor
+
+
 def usable_bars(bars: Sequence[DailyBar], hours: MarketHours, now: datetime) -> list[DailyBar]:
     """Date-sorted bars whose regular-session close has already happened —
     an in-progress (or lookahead) bar is never treated as a close."""
@@ -277,6 +353,7 @@ def replay_plan(
     bars: Sequence[DailyBar],
     decided_at: datetime,
     hours: MarketHours,
+    factor: float = 1.0,
 ) -> PlanReplay | None:
     """Contract plan replay on bars strictly after ``decided_at``.
 
@@ -288,21 +365,13 @@ def replay_plan(
     window has printed — while bars inside it are still pending the outcome
     is undetermined and stays null, exactly like an uncomputable horizon
     return. The exit scan (bars after the entry bar) is unbounded, so a
-    pending exit resolves on a later settle run.
+    pending exit resolves on a later settle run. ``factor`` puts the plan's
+    levels on the bars' split-adjusted scale (:func:`split_factor`).
     """
-    if (
-        plan.entry_zone is None
-        or len(plan.entry_zone) != 2
-        or plan.stop is None
-        or not plan.targets
-        or plan.horizon_days is None
-    ):
-        return None  # plan_valid should preclude this; stay defensive
-    entry = plan.entry_zone[1]
-    stop = plan.stop
-    target = plan.targets[0]
-    if entry - stop <= 0:
+    levels = _levels(plan, factor)
+    if levels is None:
         return None
+    _low, entry, stop, target = levels
     i0 = anchor_index(bars, decided_at, hours)
     eligible = [
         (index, bar)
@@ -351,6 +420,104 @@ def replay_plan(
     return PlanReplay(
         entry_hit=True, stop_hit_first=False, target_hit_first=False, ambiguous=False
     )
+
+
+def _levels(plan: TradePlan, factor: float) -> tuple[float, float, float, float] | None:
+    """``(entry_zone[0], entry_zone[1], stop, targets[0])`` on the bars'
+    scale, or ``None`` for a plan no replay can run (plan_valid should
+    preclude it; stay defensive)."""
+    if (
+        plan.entry_zone is None
+        or len(plan.entry_zone) != 2
+        or plan.stop is None
+        or not plan.targets
+        or plan.horizon_days is None
+        or not (factor > 0 and math.isfinite(factor))
+    ):
+        return None
+    low, entry, stop, target = (value / factor for value in (*plan.entry_zone, plan.stop, plan.targets[0]))
+    if entry - stop <= 0:
+        return None
+    return low, entry, stop, target
+
+
+def replay_execution(
+    plan: TradePlan,
+    bars: Sequence[DailyBar],
+    decided_at: datetime,
+    hours: MarketHours,
+    factor: float = 1.0,
+) -> ExecutionReplay | None:
+    """The adapter's order on the first session opening at/after
+    ``decided_at`` (ledger contract "execution replay"); ``None`` until that
+    session's bar exists. The daily bar stands in for the 09:45 quote the
+    adapter checks: S8a on its open, the fill at the open when the open is
+    inside the limit, else at the limit when the low reaches it. On the fill
+    bar a target touch after a limit fill is ``ambiguous`` (its high may
+    precede the fill); a stop touch is a stop (prices crossed the limit on
+    their way down). Later bars exit at the open when it gaps through a
+    level."""
+    levels = _levels(plan, factor)
+    if levels is None:
+        return None
+    low, entry, stop, target = levels
+    first = next((i for i, bar in enumerate(bars) if open_instant(bar.date, hours) >= decided_at), None)
+    if first is None:
+        return None
+    day = bars[first]
+    if day.open < low * (1 - ENTRY_ZONE_GAP_TOLERANCE):
+        return ExecutionReplay(entry_filled=False, below_entry_zone=True, stop_hit_first=False,
+                               target_hit_first=False, ambiguous=False)
+    if day.open <= entry:
+        fill, at_open = day.open, True
+    elif day.low <= entry:
+        fill, at_open = entry, False
+    else:
+        return ExecutionReplay(entry_filled=False, below_entry_zone=False, stop_hit_first=False,
+                               target_hit_first=False, ambiguous=False)
+    risk = entry - stop
+
+    def outcome(kind: str | None, exit_price: float | None = None) -> ExecutionReplay:
+        return ExecutionReplay(
+            entry_filled=True,
+            below_entry_zone=False,
+            fill_price=fill * factor,
+            stop_hit_first=kind == "stop",
+            target_hit_first=kind == "target",
+            ambiguous=kind == "ambiguous",
+            realized_rr=(exit_price - fill) / risk if exit_price is not None else None,
+        )
+
+    if fill <= stop:  # opened through the stop: its leg triggers at the fill
+        return outcome("stop", fill)
+    stop_touch, target_touch = day.low <= stop, day.high >= target
+    if target_touch and (stop_touch or not at_open):
+        return outcome("ambiguous")
+    if stop_touch:
+        return outcome("stop", stop)
+    if target_touch:
+        return outcome("target", target)
+    for bar in bars[first + 1 :]:
+        if bar.open <= stop:
+            return outcome("stop", bar.open)
+        if bar.open >= target:
+            return outcome("target", bar.open)
+        if bar.low <= stop and bar.high >= target:
+            return outcome("ambiguous")
+        if bar.low <= stop:
+            return outcome("stop", stop)
+        if bar.high >= target:
+            return outcome("target", target)
+    return outcome(None)  # filled, no exit yet — R stays null until one
+
+
+def _scale_ok(entry: float, bars: Sequence[DailyBar], i0: int | None) -> bool:
+    """The split-scaled ``entry_zone[1]`` and the anchor close are on one
+    price scale (within :data:`SCALE_LIMIT` of each other)."""
+    if i0 is None or not entry > 0 or not bars[i0].close > 0:
+        return True  # nothing to compare yet: the replays have no bars either
+    ratio = bars[i0].close / entry
+    return 1 / SCALE_LIMIT <= ratio <= SCALE_LIMIT
 
 
 def _wants_replay(record: DecisionRecord) -> bool:
@@ -491,7 +658,7 @@ def read_latest_outcomes(ledger_dir: str | Path) -> dict[str, OutcomeRecord]:
     return latest
 
 
-_PAYLOAD_KEYS = ("returns", "benchmark_returns", "plan_replay", "paper")
+_PAYLOAD_KEYS = ("returns", "benchmark_returns", "plan_replay", "execution_replay", "paper")
 
 
 def _outcome_payload(record: OutcomeRecord) -> dict:
@@ -510,6 +677,16 @@ def _replay_rank(replay: Mapping | None) -> int:
     return 1 if replay["entry_hit"] else 0
 
 
+def _execution_rank(replay: Mapping | None) -> int:
+    """:func:`_replay_rank` for the execution replay: an unfilled one-session
+    order (0) is as final as a resolved exit (2)."""
+    if replay is None:
+        return -1
+    if replay["stop_hit_first"] or replay["target_hit_first"] or replay["ambiguous"]:
+        return 2
+    return 1 if replay["entry_filled"] else 0
+
+
 def _merge_payloads(computed: dict, existing: dict | None) -> dict:
     """Computed values win where present; a null never overwrites a stored
     value, and a replay never moves backwards — a transient/partial bars
@@ -526,6 +703,10 @@ def _merge_payloads(computed: dict, existing: dict | None) -> dict:
     if _replay_rank(replay) < _replay_rank(existing["plan_replay"]):
         replay = existing["plan_replay"]
     merged["plan_replay"] = replay
+    execution = computed["execution_replay"]
+    if _execution_rank(execution) < _execution_rank(existing["execution_replay"]):
+        execution = existing["execution_replay"]
+    merged["execution_replay"] = execution
     merged["paper"] = computed["paper"] if computed["paper"] is not None else existing["paper"]
     return merged
 
@@ -535,6 +716,7 @@ def _has_content(payload: dict) -> bool:
         any(value is not None for value in payload["returns"].values())
         or any(value is not None for value in payload["benchmark_returns"].values())
         or payload["plan_replay"] is not None
+        or payload["execution_replay"] is not None
         or payload["paper"] is not None
     )
 
@@ -552,8 +734,11 @@ def _fully_settled(record: DecisionRecord, payload: dict, order_rows: list[dict]
     for key in ("returns", "benchmark_returns"):
         if any(payload[key][label] is None for label, _ in _HORIZONS):
             return False
-    if _wants_replay(record) and _replay_rank(payload["plan_replay"]) not in (0, 2):
-        return False
+    if _wants_replay(record) and (
+        _replay_rank(payload["plan_replay"]) not in (0, 2)
+        or _execution_rank(payload["execution_replay"]) not in (0, 2)
+    ):
+        return False  # a record settled before the execution replay existed backfills it once
     paper = payload["paper"]
     if paper is not None:
         return bool(paper["closed"])
@@ -578,6 +763,21 @@ def _describe(payload: dict) -> str:
         replay_text = "entry-hit"
     else:
         replay_text = "no-entry"
+    execution = payload["execution_replay"]
+    if execution is None:
+        execution_text = "-"
+    elif execution["below_entry_zone"]:
+        execution_text = "below-entry-zone"
+    elif not execution["entry_filled"]:
+        execution_text = "no-fill"
+    elif execution["ambiguous"]:
+        execution_text = "ambiguous"
+    elif execution["stop_hit_first"]:
+        execution_text = "stop-first"
+    elif execution["target_hit_first"]:
+        execution_text = "target-first"
+    else:
+        execution_text = "filled"
     paper = payload["paper"]
     if paper is None:
         paper_text = "-"
@@ -586,7 +786,7 @@ def _describe(payload: dict) -> str:
     return (
         f"returns={horizons(payload['returns'])} | "
         f"benchmark={horizons(payload['benchmark_returns'])} | "
-        f"replay={replay_text} | paper={paper_text}"
+        f"replay={replay_text} | execution={execution_text} | paper={paper_text}"
     )
 
 
@@ -653,18 +853,23 @@ def run_settle(
     refresh_runner: RefreshRunner | None = None,
     clock: Clock = _utc_now,
     refresh_timeout: float = REFRESH_TIMEOUT_S,
+    splits_fetcher: SplitsFetcher | None = None,
 ) -> dict:
     """Step 0: adapter refresh, then emit/refresh outcome records.
 
     Only this session's decision rows are settled (cn/us data stays disjoint —
     concurrent slots can never double-append the same run). Returns the stdout
-    summary dict the orchestrator's outcome mapper parses.
+    summary dict the orchestrator's outcome mapper parses. Each symbol's bars
+    and splits are read once, from the earliest start a record to settle
+    needs. Without ``splits_fetcher`` the splits come from yfinance only when
+    the bars do (an injected ``bars_fetcher`` alone means no splits).
     """
     if session not in SESSIONS:
         raise ValueError(f"unknown session {session!r} — expected one of {sorted(SESSIONS)}")
     now = clock()
     slot_date = slot_date or session_date(session, now)
     fetch = bars_fetcher or default_bars_fetcher
+    fetch_splits = splits_fetcher or (default_splits_fetcher if bars_fetcher is None else _no_splits)
 
     refresh_ok, refresh_error = run_adapter_refresh(
         config, refresh_runner or default_refresh_runner, refresh_timeout
@@ -675,16 +880,17 @@ def run_settle(
     existing = read_latest_outcomes(config.ledger_dir)
     outcomes_path = Path(config.ledger_dir) / OUTCOMES_NAME
     log_path = Path(config.ledger_dir) / SETTLE_LOG_NAME
-    fetch_cache: dict[tuple[str, str], list[DailyBar]] = {}
-
-    def bars_for(symbol: str, start: date, hours: MarketHours) -> list[DailyBar]:
-        key = (symbol, start.isoformat())
-        if key not in fetch_cache:
-            fetch_cache[key] = fetch(symbol, start, now.date() + timedelta(days=1))
-        return usable_bars(fetch_cache[key], hours, now)
+    end = now.date() + timedelta(days=1)
 
     settled = 0
     skipped = 0
+    due: list[tuple[DecisionRecord, dict | None]] = []
+    # A few calendar days of slack before the decision date keeps the anchor
+    # scan robust; d20 needs bars well past it, up to today. One read per
+    # symbol from the earliest start any record to settle needs: a longer
+    # series anchors and replays identically (both scan by instant, not
+    # position), and a one-time backfill stays a read per symbol.
+    starts: dict[str, date] = {}
     for record in records:
         if record.decision == "ERROR":
             skipped += 1
@@ -694,28 +900,51 @@ def run_settle(
         if prior_payload is not None and _fully_settled(record, prior_payload, order_rows):
             skipped += 1  # terminal record — nothing can change; skip the fetches
             continue
-        hours = market_hours(record.ticker)
-        # A few calendar days of slack before the decision date keeps the
-        # anchor scan robust; d20 needs bars well past it, up to today.
+        due.append((record, prior_payload))
         start = record.date - timedelta(days=7)
-        bars = bars_for(record.ticker, start, hours)
+        for symbol in (record.ticker, resolve_benchmark(record.ticker)):
+            starts[symbol] = min(start, starts.get(symbol, start))
+    fetch_cache: dict[str, list[DailyBar]] = {}
+    splits_cache: dict[str, list[tuple[date, float]] | None] = {}
+
+    def bars_for(symbol: str, hours: MarketHours) -> list[DailyBar]:
+        if symbol not in fetch_cache:
+            fetch_cache[symbol] = fetch(symbol, starts[symbol], end)
+        return usable_bars(fetch_cache[symbol], hours, now)
+
+    def splits_for(symbol: str) -> list[tuple[date, float]] | None:
+        if symbol not in splits_cache:
+            splits_cache[symbol] = fetch_splits(symbol, starts[symbol], end)
+        return splits_cache[symbol]
+
+    for record, prior_payload in due:
+        hours = market_hours(record.ticker)
+        bars = bars_for(record.ticker, hours)
         i0 = anchor_index(bars, record.decided_at, hours)
         returns = horizon_returns(bars, i0)
         # The benchmark's own bar dates are its calendar; its session hours are
         # the ticker's market's (every BENCHMARK_MAP entry is that market's
         # own index).
-        bench_bars = bars_for(resolve_benchmark(record.ticker), start, hours)
+        bench_bars = bars_for(resolve_benchmark(record.ticker), hours)
         benchmark_returns = horizon_returns(bench_bars, anchor_index(bench_bars, record.decided_at, hours))
-        replay = (
-            replay_plan(record.plan, bars, record.decided_at, hours)
-            if _wants_replay(record)
-            else None
-        )
+        replay = execution = None
+        if _wants_replay(record):
+            splits = splits_for(record.ticker)
+            factor = split_factor(splits, record.decided_at, hours) if splits is not None else None
+            if factor is None:
+                logger.warning("%s: split history unreadable — replays wait", record.run_id)
+            elif not _scale_ok(record.plan.entry_zone[1] / factor, bars, i0):
+                logger.warning("%s: plan levels and bars are on different price scales — no replay",
+                               record.run_id)
+            else:
+                replay = replay_plan(record.plan, bars, record.decided_at, hours, factor)
+                execution = replay_execution(record.plan, bars, record.decided_at, hours, factor)
         paper = compute_paper(record, order_rows)
         computed = {
             "returns": returns.model_dump(mode="json"),
             "benchmark_returns": benchmark_returns.model_dump(mode="json"),
             "plan_replay": replay.model_dump(mode="json") if replay is not None else None,
+            "execution_replay": execution.model_dump(mode="json") if execution is not None else None,
             "paper": paper.model_dump(mode="json") if paper is not None else None,
         }
         merged = _merge_payloads(computed, prior_payload)

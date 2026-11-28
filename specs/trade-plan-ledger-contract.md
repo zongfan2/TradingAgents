@@ -193,6 +193,10 @@ staleness around a holiday, never under-report it.
     "entry_hit": true, "stop_hit_first": false,
     "target_hit_first": true, "ambiguous": false, "realized_rr": 0.94
   },
+  "execution_replay": {                                        // same rows as plan_replay; optional
+    "entry_filled": true, "below_entry_zone": false, "fill_price": 99.6,
+    "stop_hit_first": false, "target_hit_first": true, "ambiguous": false, "realized_rr": 1.04
+  },
   "paper": {"realized_pnl": 214.7, "closed": true}             // null when run never executed
 }
 ```
@@ -211,7 +215,37 @@ staleness around a holiday, never under-report it.
   first-touch ordering of `stop` vs `targets[0]` on subsequent bars.
   `realized_rr` = (exit − entry) / (entry − stop) with entry = `entry_zone[1]`
   and exit = the first-touched level. Both touched in one bar ⇒
-  `ambiguous: true`, excluded from R:R aggregates.
+  `ambiguous: true`, excluded from R:R aggregates. It measures the plan, not
+  the order: the adapter's order lives one session (2026-11-28: over
+  08-10..11-26, 104 of 116 US brief BUY plans entered on this window, 58 on
+  the order's), so judge execution rules on `execution_replay`.
+- `execution_replay` (added 2026-11-28; absent on older rows until settle
+  backfills them — one read per symbol) replays the order the execution
+  adapter places, on the same eligible bars: a limit at `entry_zone[1]` for
+  the **first eligible session only** (the stale-entry cancel takes it
+  after one trading day). That session opening more than S8a's tolerance
+  (1 %) below `entry_zone[0]` ⇒ `below_entry_zone: true`, unfilled. Else
+  open ≤ `entry_zone[1]` ⇒ filled at the open; low ≤ `entry_zone[1]` ⇒
+  filled at the limit; else unfilled. The bracket is live from the fill: on
+  the fill bar a stop touch is a stop, a target touch is a target after an
+  open fill and `ambiguous` after a limit fill (its high may precede the
+  fill), both touched is `ambiguous`; on later bars an open through a level
+  exits at the open, then first touch as in `plan_replay`. `fill_price` is
+  on the plan's price scale; `realized_rr` = (exit − fill) /
+  (`entry_zone[1]` − stop), the sizing's risk unit, null until a stop or
+  target exit. The daily bar stands in for the 09:45 New York quote the
+  adapter checks and fills at (2026-11-06 MSFT: open 524.68, filled
+  530.26), so a gap day's fill can be off by the first 15 minutes' move.
+  Rule filters on top of the order (S5 eval gates, S8c, S9 maintain) are
+  the reader's to apply.
+- **Split scale** (both replays): plan levels are prices of the decision
+  day and bars are split-adjusted, so the levels are divided by the ratio
+  of every split taking effect at a session open after `decided_at` (as the
+  bars' own history lists it). An unreadable split history, or a scaled
+  `entry_zone[1]` more than 2× off the anchor close (a split not listed
+  yet), leaves both replays null for that run — never a replay on prices of
+  another scale (2026-11-20: SNDK's 8:1 split had turned a +1.44 R target
+  into a −1.0 R stop).
 
 ## A/B aggregate definitions (computed on demand — by the webui/report script — never stored)
 

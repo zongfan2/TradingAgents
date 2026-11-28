@@ -170,9 +170,11 @@ Never talks to the broker itself. Sequence:
    spec.
 2. For decision records aged ≥ 1/5/20 trading days: compute close-to-close
    returns and benchmark returns (yfinance; benchmark per the existing
-   `benchmark_map`), run the plan replay per the ledger contract, emit/refresh
-   the `outcomes.jsonl` record. Trading-day age uses the ticker's own price
-   calendar (a date with a bar ⇒ it traded), sidestepping holiday tables.
+   `benchmark_map`), run the plan and execution replays per the ledger
+   contract (split-scaled), emit/refresh the `outcomes.jsonl` record.
+   Trading-day age uses the ticker's own price calendar (a date with a bar ⇒
+   it traded), sidestepping holiday tables. Each symbol's bars and splits are
+   read once per run, from the earliest start a record still settling needs.
 
 ## Status files (`~/.tradingagents/pipeline_status.<session>.json`)
 
