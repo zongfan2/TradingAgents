@@ -145,6 +145,23 @@ resolves to the full configuration that produced the run.
 - `intent` rows are appended immediately before a live broker submit; a
   recovery pass finding an `intent` without a matching `submitted`/`skip` row
   must query the broker by `client_order_id` before any resubmission.
+- **Bracket legs** (2026-11-29): the broker mints an entry's stop-loss and
+  take-profit legs, so they have no `intent`/`submitted` row. Once the entry
+  shows a fill (`filled_qty` > 0), `refresh` records each leg as a `refresh`
+  row under `<entry id>-stop` / `<entry id>-target` (the leg with a
+  `stop_price` is the stop), carrying the entry's `run_id`, `session` and
+  `ticker`, `order_kind: null`, and the leg's own `qty`, prices, status and
+  fill. "Shows a fill" also covers a `filled`/`partially_filled` status whose
+  quantity was not recorded. A row is appended only when the leg's status,
+  quantity or fill differs from its latest recorded row, and the entry stops
+  being polled once both legs are recorded terminal (`filled`, `canceled`,
+  `rejected`, `expired`). An entry the broker cannot return, or that shows no
+  legs, counts in the refresh summary's `errors` on every pass until it does
+  (the execute job's refresh shows it as `warn`; execution adapter R3).
+  A leg id appears on `refresh` rows only. Readers that join orders by
+  `run_id` must not treat leg rows as the entry: its derived *filled* state
+  is unchanged (its legs exist only after it filled), and its fill details
+  come from its own id's rows.
 
 ## positions.json (execution adapter `refresh` only — atomic snapshot, not append-only)
 
@@ -204,6 +221,22 @@ staleness around a holiday, never under-report it.
 
 - The settle step emits/refreshes one record per `run_id` as horizons become
   computable; the current record is the one with the greatest `settled_at`.
+- `paper` (2026-11-29 rule) is the realized P&L of the run's own entry
+  (`<date>-<session>-<ticker>-entry`, once its current state carries a fill —
+  any fill opened a position, whatever the order's final status): its fill
+  price against the fills that exited it — its own bracket
+  legs' fills (`<entry id>-stop` / `-target`, whenever written: the ids tie
+  them to this entry) and close fills on the ticker inside the position
+  window (at/after the entry's fill row, before the ticker's next filled
+  entry), taken in `written_at` order up to the entry's filled quantity. Its
+  own legs exiting more shares than it filled means the units changed (a
+  split while held): no paper, with a warning.
+  `closed: true` once those exits cover the filled quantity. Null when the
+  run never executed live (no live `submitted` row) or nothing has exited
+  yet. Settle stops re-reading a row whose paper can never appear: the run
+  never executed live, holds no entry of its own (a SELL's close realizes
+  its BUY run's position), or its entry ended unfilled (`canceled`,
+  `rejected` or `expired` with no filled quantity).
 - **Return anchor (no lookahead, no off-by-one)**: `d0` = the first regular-
   session close **at or after `decided_at`** in the ticker's own price
   calendar (a cn run finishing after the 09:30 open anchors to that same

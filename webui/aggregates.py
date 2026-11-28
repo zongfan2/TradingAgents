@@ -29,6 +29,7 @@ Row semantics implemented here, straight from the contract:
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
@@ -37,6 +38,10 @@ ARMS = ("brief", "feeds")
 
 #: Broker states that make a submitted order count as a fill (contract join rule).
 FILL_STATUSES = frozenset({"filled", "partially_filled"})
+
+#: Contract "Bracket legs" ids (``<entry id>-stop`` / ``-target``) — the
+#: contract module's pattern, kept local so this module stays stdlib-only.
+BRACKET_LEG_CID_RE = re.compile(r"-entry-(?:stop|target)$")
 
 #: Contract "Statistical caveats" — rendered WITH the numbers, never buried.
 CAVEATS = (
@@ -172,8 +177,11 @@ def derive_execution_states(order_rows: Iterable[Mapping]) -> dict[str, dict]:
         else:
             state = "none"
 
+        # The run's own orders: an entry's bracket-leg rows carry its run_id
+        # but describe the exit, never the entry's fill.
         refreshes = sorted(
-            (r for r in rows if r.get("kind") == "refresh"),
+            (r for r in rows if r.get("kind") == "refresh"
+             and not BRACKET_LEG_CID_RE.search(str(r.get("client_order_id") or ""))),
             key=lambda r: _instant_key(r.get("written_at")),
         )
         latest_refresh = refreshes[-1] if refreshes else {}

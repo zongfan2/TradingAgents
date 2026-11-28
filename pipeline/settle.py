@@ -49,8 +49,9 @@ Outcome rules implemented here (ledger contract, verbatim):
   SNDK 10-26, does). The replays run on split-only
   OHLC, the returns on the dividend-adjusted close.
 - **Paper block** from the ``orders.jsonl`` join (latest ``written_at`` per
-  ``client_order_id``, live rows only): realized paper P&L over filled closes
-  matched against the RECORD's own filled entry — the contract entry id is
+  ``client_order_id``, live rows only): realized paper P&L over the fills of
+  the entry's own bracket legs and filled closes, matched against the
+  RECORD's own filled entry — the contract entry id is
   ``<date>-<session>-<ticker>-entry`` (entries are never re-submitted; a
   re-entry is a new date), so a later round trip on the same ticker never
   rewrites an older run's P&L, and the close window is bounded by the
@@ -91,6 +92,7 @@ from pipeline.common import (
 )
 from pipeline.config import PipelineConfig, load_config
 from pipeline.contracts.ledger import (
+    BRACKET_LEGS,
     DecisionRecord,
     ExecutionReplay,
     HorizonReturns,
@@ -104,6 +106,8 @@ from pipeline.contracts.ledger import (
 # constructs no broker client; alpaca-py stays a lazy import over there).
 from pipeline.execution_adapter import (
     ENTRY_ZONE_GAP_TOLERANCE,
+    TERMINAL_STATUSES,
+    bracket_leg_client_id,
     latest_live_states,
     load_decision_records,
     read_order_rows,
@@ -119,7 +123,6 @@ SETTLE_LOG_NAME = "settle.log"
 REFRESH_TIMEOUT_S = 600.0
 
 _HORIZONS = (("d1", 1), ("d5", 5), ("d20", 20))
-_FILLEDISH = ("filled", "partially_filled")
 #: The split-scaled entry mid more than this share off the last close before
 #: the decision ⇒ the plan and the bars are on different price scales (a
 #: split the history does not list yet) and neither replay is computed. The
@@ -739,6 +742,10 @@ def _run_executed_live(record: DecisionRecord, order_rows: list[dict]) -> bool:
     )
 
 
+def _own_entry_cid(record: DecisionRecord) -> str:
+    return f"{record.date.isoformat()}-{record.session}-{record.ticker}-entry"
+
+
 def compute_paper(record: DecisionRecord, order_rows: list[dict]) -> PaperOutcome | None:
     """Realized paper P&L for the run's position, or ``None``.
 
@@ -750,22 +757,33 @@ def compute_paper(record: DecisionRecord, order_rows: list[dict]) -> PaperOutcom
     is deterministic — ``<date>-<session>-<ticker>-entry``, entries are never
     re-submitted and a re-entry is a new date — so a later round trip on the
     same ticker can never rewrite this run's realized P&L (nor is one
-    position's P&L ever attributed to a second run_id). Closes are still
-    matched at the ticker level (the close of a BUY run's position may have
-    been submitted under a later SELL run's id, or a refresh re-submission),
-    but only fills inside this entry's position window: at/after its fill and
-    before the ticker's next filled entry.
+    position's P&L ever attributed to a second run_id). Its bracket legs'
+    fills (``<entry id>-stop`` / ``-target`` refresh rows — the broker mints
+    the legs) exit it whenever recorded: the ids tie them to this entry.
+    Closes are still matched at the ticker level (the close of a BUY run's
+    position may have been submitted under a later SELL run's id, or a
+    refresh re-submission), but only fills inside this entry's position
+    window: at/after its fill and before the ticker's next filled entry.
     """
     if not _run_executed_live(record, order_rows):
         return None
     states = latest_live_states(order_rows)
-    own_entry_cid = f"{record.date.isoformat()}-{record.session}-{record.ticker}-entry"
+    own_entry_cid = _own_entry_cid(record)
+    own_legs = {bracket_leg_client_id(own_entry_cid, leg) for leg in BRACKET_LEGS}
     entry_time: datetime | None = None
     entry_price: float | None = None
     entry_qty: float | None = None
     other_entry_times: list[datetime] = []
     closes: list[tuple[datetime, float, float]] = []
+    leg_exits: list[tuple[datetime, float, float]] = []
     for cid, info in states.items():
+        if cid in own_legs:
+            leg = info["latest"]
+            if leg is not None and leg.get("ticker") == record.ticker:
+                price, qty = leg.get("filled_avg_price"), leg.get("filled_qty")
+                if price is not None and qty:  # a canceled leg may still carry a partial fill
+                    leg_exits.append((_row_instant(leg), float(price), float(qty)))
+            continue
         sub = info["submitted"]
         if sub is None or sub.get("ticker") != record.ticker:
             continue
@@ -775,8 +793,7 @@ def compute_paper(record: DecisionRecord, order_rows: list[dict]) -> PaperOutcom
         if price is None or not qty:
             continue
         moment = _row_instant(latest)
-        status = str(latest.get("broker_status") or "").lower()
-        if cid.endswith("-entry") and status in _FILLEDISH:
+        if cid.endswith("-entry"):  # any fill opened a position, whatever the order's final status
             if cid == own_entry_cid:
                 entry_time, entry_price, entry_qty = moment, float(price), float(qty)
             else:
@@ -787,14 +804,19 @@ def compute_paper(record: DecisionRecord, order_rows: list[dict]) -> PaperOutcom
             closes.append((moment, float(price), float(qty)))
     if entry_time is None or entry_price is None or not entry_qty:
         return None
+    if sum(qty for _moment, _price, qty in leg_exits) > entry_qty + _EPS:
+        # The entry's own legs never sell more than it bought — unless the
+        # units changed (a split while held): no P&L from mixed units.
+        logger.warning("%s: bracket legs exited more shares than the entry filled — no paper P&L",
+                       record.run_id)
+        return None
     # Closes at/after the NEXT round trip's entry belong to that position.
     window_end = min((t for t in other_entry_times if t > entry_time), default=None)
     fills = sorted(
-        (
-            c
-            for c in closes
-            if c[0] >= entry_time and (window_end is None or c[0] < window_end)
-        ),
+        [
+            *leg_exits,
+            *(c for c in closes if c[0] >= entry_time and (window_end is None or c[0] < window_end)),
+        ],
         key=lambda c: c[0],
     )
     remaining = entry_qty
@@ -909,8 +931,8 @@ def _fully_settled(record: DecisionRecord, payload: dict, order_rows: list[dict]
     order unfilled or its session unread — rank 0 — or no replay wanted; a
     ``session_unread`` one only once :data:`UNREAD_RECHECK_WEEKDAYS` have
     passed since ``settled_at``, which a caller passing no ``settled_at`` /
-    ``now`` skips), and the paper block final (closed, or impossible
-    because the run never executed live; an open position keeps settling).
+    ``now`` skips), and the paper block final (closed, or impossible —
+    :func:`_paper_impossible`; an open position keeps settling).
     Such records skip the bars fetch entirely — without this cutoff every
     historical decision row would refetch its ticker AND benchmark daily
     series on every slot, growing settle's yfinance call volume without bound
@@ -937,7 +959,22 @@ def _fully_settled(record: DecisionRecord, payload: dict, order_rows: list[dict]
     paper = payload["paper"]
     if paper is not None:
         return bool(paper["closed"])
-    return not _run_executed_live(record, order_rows)
+    return _paper_impossible(record, order_rows)
+
+
+def _paper_impossible(record: DecisionRecord, order_rows: list[dict]) -> bool:
+    """No paper P&L can ever be attributed to the run: it never executed
+    live, it holds no entry of its own (a SELL's close realizes the BUY run's
+    position), or its own entry ended without a fill."""
+    if not _run_executed_live(record, order_rows):
+        return True
+    own = latest_live_states(order_rows).get(_own_entry_cid(record))
+    if own is None or own["submitted"] is None:
+        return True
+    latest = own["latest"] or own["submitted"]
+    status = str(latest.get("broker_status") or "").lower()
+    # Ended unfilled; a ``filled`` status without a recorded quantity is a fill.
+    return status in TERMINAL_STATUSES - {"filled"} and not latest.get("filled_qty")
 
 
 def _describe(payload: dict) -> str:

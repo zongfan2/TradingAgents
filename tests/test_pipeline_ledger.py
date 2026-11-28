@@ -494,6 +494,20 @@ def test_decision_record_rejects_impossible_run_id_date():
 
 
 @pytest.mark.unit
+def test_order_record_bracket_leg_ids_only_on_refresh_rows():
+    # Contract "Bracket legs": the broker mints them; only refresh records them.
+    leg = "2026-08-03-us-NVDA-entry-stop"
+    for kind, extra in (("submitted", {}), ("intent", {}), ("cancel", {}),
+                        ("skip", {"reason": "x", "order_kind": None})):
+        with pytest.raises(ValidationError, match="bracket leg id"):
+            ledger.OrderRecord.model_validate(order_dict(kind=kind, client_order_id=leg, **extra))
+    for name in ("stop", "target"):
+        record = ledger.OrderRecord.model_validate(
+            order_dict(kind="refresh", order_kind=None, client_order_id=f"2026-08-03-us-NVDA-entry-{name}"))
+        assert record.client_order_id.endswith(name)
+
+
+@pytest.mark.unit
 def test_order_record_order_kind_null_for_skip_and_refresh():
     # Contract: order_kind is 'bracket | close ; null for skip/refresh'.
     with pytest.raises(ValidationError, match="order_kind"):

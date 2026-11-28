@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import sys
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -260,6 +261,7 @@ class FakeBroker:
         self.submit_hook = None
         self.calls: list[str] = []
         self.client_queries: list[str] = []
+        self.leg_queries: list[str] = []
         self.submitted: list[ea.OrderSpec] = []
         self.canceled: list[str] = []
 
@@ -306,6 +308,15 @@ class FakeBroker:
         self._touch("get_order_by_client_id")
         self.client_queries.append(client_order_id)
         return self.broker_orders.get(client_order_id)
+
+    def get_order_legs(self, order_id):
+        """The nested parent's legs (``broker_order(..., legs=...)``)."""
+        self._touch("get_order_legs")
+        self.leg_queries.append(order_id)
+        for order in self.broker_orders.values():
+            if order.order_id == order_id:
+                return order.legs
+        return ()
 
     def submit_order(self, spec):
         self._touch("submit_order")
@@ -1487,6 +1498,12 @@ def test_refresh_appends_rows_for_non_terminal_orders_only(tmp_path):
         run_id="2026-08-05-us-MSFT-brief-1", written_at="2026-08-05T14:00:00Z",
         broker_status="filled", filled_qty=10, filled_avg_price=99.0,
     )
+    for leg, status, filled in (("target", "filled", 10), ("stop", "canceled", 0)):  # its exits, recorded
+        append_order_row(
+            config, ticker="MSFT", client_order_id=f"{done_cid}-{leg}", kind="refresh", order_kind=None,
+            run_id="2026-08-05-us-MSFT-brief-1", written_at="2026-08-06T15:00:00Z",
+            broker_status=status, filled_qty=filled, filled_avg_price=109.0 if filled else None,
+        )
     broker = FakeBroker(
         broker_orders={
             live_cid: broker_order(
@@ -1505,6 +1522,249 @@ def test_refresh_appends_rows_for_non_terminal_orders_only(tmp_path):
     )
     assert summary["refreshed"] == 1
     assert broker.submitted == []  # refresh never submits new entries
+
+
+def leg_order(oid, *, leg, status, filled=0.0, favg=None, qty=10.0):
+    """A bracket leg as the nested parent shows it (the broker mints its id)."""
+    return broker_order(
+        f"broker-{oid}", side="sell", qty=qty, limit=None if leg == "stop" else 120.0,
+        stop=90.0 if leg == "stop" else None, status=status, filled=filled, favg=favg, oid=oid,
+    )
+
+
+def filled_entry_broker(cid, legs, **kwargs):
+    return FakeBroker(
+        broker_orders={cid: broker_order(cid, status="filled", filled=10, favg=100.0, oid="oid-parent",
+                                         legs=legs)},
+        **kwargs,
+    )
+
+
+def leg_rows(config):
+    return [r for r in read_orders(config) if r["client_order_id"].endswith(("-stop", "-target"))]
+
+
+@pytest.mark.unit
+def test_refresh_records_a_filled_entrys_bracket_exit_once(tmp_path):
+    """The take-profit leg filled at the broker: refresh records both legs
+    under the entry's leg ids, and an entry whose legs are all terminal is
+    never queried again."""
+    config = make_config(tmp_path)
+    seed_entry_fill(config, "NVDA", "2026-08-05", 100.0, qty=10)
+    cid = "2026-08-05-us-NVDA-entry"
+    broker = filled_entry_broker(cid, [
+        leg_order("oid-tp", leg="target", status="filled", filled=10, favg=120.05),
+        leg_order("oid-sl", leg="stop", status="canceled"),
+    ])
+    summary = refresh(config, broker)
+    rows = leg_rows(config)
+    assert [(r["client_order_id"], r["broker_status"], r["filled_qty"], r["filled_avg_price"]) for r in rows] == [
+        (f"{cid}-stop", "canceled", 0.0, None),
+        (f"{cid}-target", "filled", 10.0, 120.05),
+    ]
+    assert {(r["kind"], r["run_id"], r["ticker"], r["order_kind"], r["dry_run"]) for r in rows} == {
+        ("refresh", "2026-08-05-us-NVDA-brief-1", "NVDA", None, False)}
+    assert (rows[0]["stop_price"], rows[1]["limit_price"]) == (90.0, 120.0)
+    assert broker.client_queries == [cid] and broker.leg_queries == ["oid-parent"]
+    assert summary["refreshed"] == 2 and summary["errors"] == 0
+    again = filled_entry_broker(cid, [])
+    refresh(config, again)
+    assert again.client_queries == [] and again.leg_queries == []  # settled: not queried
+    assert len(leg_rows(config)) == 2
+
+
+@pytest.mark.unit
+def test_refresh_appends_a_leg_row_only_when_the_leg_changes(tmp_path):
+    config = make_config(tmp_path)
+    seed_entry_fill(config, "NVDA", "2026-08-05", 100.0, qty=10)
+    cid = "2026-08-05-us-NVDA-entry"
+    open_legs = [leg_order("oid-tp", leg="target", status="new"), leg_order("oid-sl", leg="stop", status="held")]
+    refresh(config, filled_entry_broker(cid, open_legs))
+    assert [r["broker_status"] for r in leg_rows(config)] == ["held", "new"]
+    unchanged = filled_entry_broker(cid, open_legs)
+    summary = refresh(config, unchanged)
+    assert unchanged.leg_queries == ["oid-parent"]  # still open: polled
+    assert len(leg_rows(config)) == 2 and summary["refreshed"] == 0
+    stopped = [leg_order("oid-tp", leg="target", status="canceled"),
+               leg_order("oid-sl", leg="stop", status="filled", filled=10, favg=89.9)]
+    refresh(config, filled_entry_broker(cid, stopped))
+    assert [(r["client_order_id"], r["broker_status"]) for r in leg_rows(config)[2:]] == [
+        (f"{cid}-stop", "filled"), (f"{cid}-target", "canceled")]
+    done = filled_entry_broker(cid, stopped)
+    refresh(config, done)
+    assert done.leg_queries == []
+
+
+@pytest.mark.unit
+def test_refresh_never_polls_legs_of_an_unfilled_or_dry_run_entry(tmp_path):
+    config = make_config(tmp_path)
+    live_cid = f"{DATE_ISO}-us-NVDA-entry"
+    append_order_row(config, client_order_id=live_cid)  # accepted, no fill
+    append_order_row(config, ticker="MSFT", client_order_id=f"{DATE_ISO}-us-MSFT-entry",
+                     run_id=f"{DATE_ISO}-us-MSFT-brief-1", dry_run=True)
+    broker = FakeBroker(broker_orders={live_cid: broker_order(live_cid, status="new", legs=[
+        leg_order("oid-sl", leg="stop", status="held")])})
+    refresh(config, broker)
+    assert broker.leg_queries == [] and leg_rows(config) == []
+
+
+@pytest.mark.unit
+def test_refresh_leg_read_failure_is_an_error_and_the_pass_goes_on(tmp_path):
+    config = make_config(tmp_path)
+    seed_entry_fill(config, "NVDA", "2026-08-05", 100.0, qty=10)
+    seed_entry_fill(config, "AAPL", "2026-08-05", 50.0, qty=10)
+    nvda, aapl = "2026-08-05-us-NVDA-entry", "2026-08-05-us-AAPL-entry"
+    broker = FakeBroker(broker_orders={
+        nvda: broker_order(nvda, status="filled", filled=10, favg=100.0, oid="oid-nvda",
+                           legs=[leg_order("oid-n-sl", leg="stop", status="held")]),
+        aapl: broker_order(aapl, ticker="AAPL", status="filled", filled=10, favg=50.0, oid="oid-aapl",
+                           legs=[leg_order("oid-a-tp", leg="target", status="filled", filled=10, favg=60.0)]),
+    })
+    real = broker.get_order_legs
+
+    def flaky(order_id):
+        if order_id == "oid-aapl":  # sorted: AAPL first — its failure must not stop NVDA
+            raise RuntimeError("legs unavailable")
+        return real(order_id)
+
+    broker.get_order_legs = flaky
+    summary = refresh(config, broker)
+    assert summary["errors"] == 1
+    assert [r["client_order_id"] for r in leg_rows(config)] == [f"{nvda}-stop"]  # NVDA after AAPL failed
+    assert broker.client_queries == [aapl, nvda]
+    assert (config.ledger_dir / "positions.json").exists()
+
+
+@pytest.mark.unit
+def test_refresh_keeps_polling_until_both_legs_are_recorded(tmp_path):
+    """Review round 1 F1: a pass that ended after the stop's row (or whose
+    target row failed) must not leave the target's fill unrecorded for good."""
+    config = make_config(tmp_path)
+    seed_entry_fill(config, "NVDA", "2026-08-05", 100.0, qty=10)
+    cid = "2026-08-05-us-NVDA-entry"
+    append_order_row(config, client_order_id=f"{cid}-stop", kind="refresh", order_kind=None,
+                     run_id="2026-08-05-us-NVDA-brief-1", written_at="2026-08-06T15:00:00Z",
+                     broker_status="canceled", filled_qty=0.0, limit_price=None, stop_price=90.0,
+                     target_price=None, qty=10.0)
+    broker = filled_entry_broker(cid, [
+        leg_order("oid-tp", leg="target", status="filled", filled=10, favg=120.0),
+        leg_order("oid-sl", leg="stop", status="canceled"),
+    ])
+    refresh(config, broker)
+    assert broker.leg_queries == ["oid-parent"]
+    assert [(r["client_order_id"], r["broker_status"]) for r in leg_rows(config)] == [
+        (f"{cid}-stop", "canceled"), (f"{cid}-target", "filled")]  # the stop row was unchanged
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ledger_qty", [None, 10.0])
+def test_refresh_polls_legs_of_an_entry_whose_fill_shows_only_in_its_status(tmp_path, ledger_qty):
+    """Review round 1 F2: a submit answered ``filled`` leaves no quantity."""
+    config = make_config(tmp_path)
+    cid = "2026-08-05-us-NVDA-entry"
+    append_order_row(config, client_order_id=cid, run_id="2026-08-05-us-NVDA-brief-1",
+                     written_at="2026-08-05T13:00:00Z", broker_status="filled", filled_qty=ledger_qty)
+    broker = filled_entry_broker(cid, [leg_order("oid-sl", leg="stop", status="held")])
+    refresh(config, broker)
+    assert broker.leg_queries == ["oid-parent"] and len(leg_rows(config)) == 1
+
+
+@pytest.mark.unit
+def test_refresh_records_the_fill_of_an_entry_answered_filled_at_submit(tmp_path):
+    """Review round 2 F1: the submitted row of a submit answered ``filled``
+    carries no fill; refresh re-reads it once, so its price reaches the
+    ledger with its legs, and then leaves it alone."""
+    config = make_config(tmp_path)
+    cid = "2026-08-05-us-NVDA-entry"
+    append_order_row(config, client_order_id=cid, run_id="2026-08-05-us-NVDA-brief-1",
+                     written_at="2026-08-05T13:00:00Z", broker_status="filled")
+    legs = [leg_order("oid-tp", leg="target", status="filled", filled=10, favg=110.0),
+            leg_order("oid-sl", leg="stop", status="canceled")]
+    broker = filled_entry_broker(cid, legs)
+    refresh(config, broker)
+    rows = read_orders(config)
+    assert [(r["client_order_id"], r["broker_status"], r["filled_qty"], r["filled_avg_price"]) for r in rows[1:]] == [
+        (cid, "filled", 10.0, 100.0), (f"{cid}-stop", "canceled", 0.0, None), (f"{cid}-target", "filled", 10.0, 110.0)]
+    assert broker.client_queries == [cid]  # one read serves the fill and the legs
+    again = filled_entry_broker(cid, legs)
+    refresh(config, again)
+    assert again.client_queries == [] and again.leg_queries == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("case", ["unknown", "no-legs"])
+def test_refresh_counts_an_entry_whose_exits_cannot_be_read_as_an_error(tmp_path, case):
+    """Review round 1 F3: never a silent skip on every pass."""
+    config = make_config(tmp_path)
+    seed_entry_fill(config, "NVDA", "2026-08-05", 100.0, qty=10)
+    cid = "2026-08-05-us-NVDA-entry"
+    for _ in range(2):
+        broker = FakeBroker() if case == "unknown" else filled_entry_broker(cid, [])
+        summary = refresh(config, broker)
+        assert summary["errors"] == 1 and broker.client_queries == [cid]
+    assert leg_rows(config) == []
+
+
+@pytest.mark.unit
+def test_refresh_records_legs_of_an_entry_filling_in_this_pass(tmp_path):
+    """Review round 1 F5a: the fill is seen on this pass's own refresh of the
+    entry — its legs are read from that order, not queried by id again."""
+    config = make_config(tmp_path)
+    cid = f"{DATE_ISO}-us-NVDA-entry"
+    append_order_row(config, client_order_id=cid)  # accepted in the ledger
+    broker = FakeBroker(broker_orders={cid: broker_order(
+        cid, status="filled", filled=10, favg=99.5, oid="oid-parent",
+        legs=[leg_order("oid-tp", leg="target", status="new"), leg_order("oid-sl", leg="stop", status="held")])})
+    summary = refresh(config, broker)
+    rows = read_orders(config)
+    assert [(r["client_order_id"], r["broker_status"]) for r in rows[1:]] == [
+        (cid, "filled"), (f"{cid}-stop", "held"), (f"{cid}-target", "new")]
+    assert broker.client_queries == [cid] and broker.leg_queries == ["oid-parent"]
+    assert summary["refreshed"] == 3
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("order", ["replaced-first", "replaced-last"])
+def test_refresh_records_a_replaced_legs_replacement(tmp_path, order):
+    """Review round 1 F5b: after a qty adjustment the broker lists the old
+    leg as ``replaced`` beside its replacement."""
+    config = make_config(tmp_path)
+    seed_entry_fill(config, "NVDA", "2026-08-05", 100.0, qty=10)
+    cid = "2026-08-05-us-NVDA-entry"
+    old = replace(leg_order("oid-sl-1", leg="stop", status="replaced"), stop_price=89.0)
+    new = leg_order("oid-sl-2", leg="stop", status="held")
+    stops = [old, new] if order == "replaced-first" else [new, old]
+    refresh(config, filled_entry_broker(cid, [*stops, leg_order("oid-tp", leg="target", status="new")]))
+    stop = next(r for r in leg_rows(config) if r["client_order_id"] == f"{cid}-stop")
+    assert (stop["broker_status"], stop["stop_price"]) == ("held", 90.0)
+
+
+@pytest.mark.unit
+def test_alpaca_broker_reads_legs_from_the_nested_order():
+    """Review round 1 F5c: the seam asks Alpaca for the nested parent."""
+    from types import SimpleNamespace
+
+    def order_obj(oid, *, legs=None, stop=None, limit=None, status="filled"):
+        return SimpleNamespace(id=oid, client_order_id=f"c-{oid}", symbol="NVDA", side="sell", qty="10",
+                               limit_price=limit, stop_price=stop, status=status, time_in_force="gtc",
+                               filled_qty="10" if status == "filled" else "0",
+                               filled_avg_price="120.5" if status == "filled" else None,
+                               submitted_at=None, legs=legs)
+
+    seen = {}
+
+    class Trading:
+        def get_order_by_id(self, order_id, filter=None):
+            seen["args"] = (order_id, filter)
+            return order_obj(order_id, limit="100", legs=[order_obj("tp", limit="120"),
+                                                         order_obj("sl", stop="90", status="canceled")])
+
+    broker = object.__new__(ea.AlpacaPaperBroker)
+    broker._trading = Trading()
+    legs = broker.get_order_legs("oid-parent")
+    assert seen["args"][0] == "oid-parent" and seen["args"][1].nested is True
+    assert [(ea._leg_name(leg), leg.status, leg.filled_qty, leg.filled_avg_price) for leg in legs] == [
+        ("target", "filled", 10.0, 120.5), ("stop", "canceled", 0.0, None)]
 
 
 @pytest.mark.unit
