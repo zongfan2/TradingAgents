@@ -50,6 +50,17 @@ The robust version below replaces this one-liner.
   a forced call is worse than honest uncertainty; an all-`mixed` brief with
   no reason given is a `minor` coverage flag for the evaluator,
   specs/macro-brief-evaluator.md.)
+  Source-conflict rule (2026-11-28, after the us briefs of 11-25 and 11-27
+  failed eval for holding NVIDIA's board's ~11-17 "no plans to reinstate
+  Huang" against its confirmed 11-23 reinstatement and the +31 % day, and
+  11-27's dated a September Dell article as a 11-24 report): when sources
+  disagree the latest dated primary source wins; a past event dated to a
+  day needs a source published on or after it, and older context keeps its
+  own date; a statement a later event reversed is reported as superseded,
+  with both dates, never used to dismiss the later event; before calling a
+  market-moving report unreliable the writer checks the issuer's own
+  newsroom or filings and the price move. The ticker prompt carries the
+  same rule (specs/ticker-brief-collector.md R2).
 - **R2 — Generate**: invoke the deep-search backend. The primary backend is
   selectable via config `collect_backend` (env `TRADINGAGENTS_COLLECT_BACKEND`),
   default `claude` per D20 — a hermetic web-only `claude -p` (`--safe-mode`,

@@ -689,3 +689,26 @@ def test_the_coverage_rules_are_in_both_session_prompts(brief_dir):
                        "Sections 1–6 each end with `**Impact**: bullish|bearish|neutral|mixed"):
             assert clause in prompt, (session, clause)
         assert "{{" not in prompt
+
+
+#: The source-conflict rule both collectors carry (2026-11-28): on 11-25 and
+#: 11-27 the macro brief, and on 11-24..27 NVDA's, failed eval for using the
+#: board's ~11-17 "will not reinstate Huang" against the 11-23 reinstatement
+#: (NVDA +31 %), and briefs dated September articles as November news.
+SOURCE_CONFLICT_CLAUSES = (
+    "When sources disagree, the latest dated primary source wins.",
+    "a past event you date to a day needs a source published on or after that day",
+    "older context you still use carries its own date",
+    "is reported as superseded, with both dates — never used to dismiss the later event",
+    "check the issuer's own newsroom or filings for its latest release, and the price move itself",
+)
+
+
+@pytest.mark.unit
+def test_the_source_conflict_rule_is_in_both_session_prompts(brief_dir):
+    for session in ("cn", "us"):
+        runner = FakeRunner([make_brief(session=session)])
+        collect(session, as_of=AS_OF, runner=runner)
+        prompt = " ".join(runner.calls[0][1].split())
+        for clause in SOURCE_CONFLICT_CLAUSES:
+            assert clause in prompt, (session, clause)

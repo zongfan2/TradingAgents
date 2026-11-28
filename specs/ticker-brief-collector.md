@@ -23,7 +23,11 @@ state is created or deleted anywhere.
   `{{TICKER}}`, `{{SESSION}}`, `{{GENERATOR}}`, and the pool entry's
   `catalyst_type`/`rationale` as the investigation seed. The prompt instructs
   the model to score `catalyst_score` per the contract's scale and to prefer
-  primary sources / major wires, mirroring the macro prompt's rules.
+  primary sources / major wires, mirroring the macro prompt's rules —
+  its source-conflict rule included (specs/macro-brief-collector.md R1,
+  2026-11-28: NVDA's brief failed eval 11-24..11-27 on the superseded
+  "will not reinstate Huang" statement, AMD's and INTC's once each, and
+  briefs cited months-old articles as current).
 - **R3 — Generate**: subscription CLI backend, selectable like the macro
   collector. **Concurrency-capped fan-out** (config
   `ticker_collect_concurrency`, default 3) — subscription rate limits are the
