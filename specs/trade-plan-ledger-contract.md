@@ -230,7 +230,8 @@ staleness around a holiday, never under-report it.
   to 2026-11-28) is never replayed on the next session — nor is a run
   dated on a day neither series shows, whenever it was decided. A run
   decided after its date's open is replayed on the first session opening
-  at/after `decided_at` that either series shows — a counterfactual for a
+  at/after `decided_at` that either series shows, once the benchmark shows
+  one (a failed or stale benchmark read waits) — a counterfactual for a
   same-day submission (inline step 7, a manual `submit --execute`), which a
   daily bar cannot replay. The ticker's bar for the session proves it
   traded. Without it: a stored execution replay is never rewritten (a gap

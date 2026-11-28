@@ -563,12 +563,17 @@ def order_session(record: DecisionRecord, bars: Sequence[DailyBar], bench_bars: 
     runs then. A run decided after that open is replayed on the first
     session opening at/after ``decided_at`` that either series shows (a
     counterfactual: a same-day submission cannot be replayed from a daily
-    bar). ``None`` while that session has not printed."""
+    bar). ``None`` while the benchmark — the calendar — shows no session
+    after the decision yet (a failed or stale read never lets a gap in the
+    ticker's series move the order)."""
     if record.decided_at < open_instant(record.date, hours) or not (
             _has(bars, record.date) or _has(bench_bars, record.date)):
         return record.date
-    return min((bar.date for series in (bench_bars, bars) for bar in series
-                if open_instant(bar.date, hours) >= record.decided_at), default=None)
+    firsts = [next((bar.date for bar in series if open_instant(bar.date, hours) >= record.decided_at), None)
+              for series in (bench_bars, bars)]
+    if firsts[0] is None:
+        return None
+    return min(day for day in firsts if day is not None)
 
 
 def execution_outcome(

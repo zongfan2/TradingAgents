@@ -1057,6 +1057,13 @@ def test_the_order_session_after_the_open_holds_against_holes_and_late_records(t
     (record,) = read_outcomes(config)
     assert not record.execution_replay.entry_filled  # judged on Jun 2, which NVDA printed
 
+    for name, spy in (("no-calendar", []), ("stale-calendar", [bar(date(2026, 5, 29), 50.0)])):
+        config = make_config(tmp_path / name)  # post-open; NVDA lacks Jun 2, and Jun 3 would fill
+        buy_decision(config, decided_at="2026-06-01T15:00:00Z")
+        nvda = [bar(JUN1, 101.0, low=100.5), bar(date(2026, 6, 3), 100.0, low=99.0, open_=100.5)]
+        run(config, FakeBars({"NVDA": nvda, "SPY": spy}))
+        assert latest_outcome(config).execution_replay is None, name  # waits for the calendar
+
     config = make_config(tmp_path / "late-record")
     buy_decision(config, decided_at="2026-06-03T15:00:00Z")  # dated Jun 1, decided Jun 3 mid-session
     nvda = [bar(JUN1, 101.0), bar(date(2026, 6, 2), 102.0), bar(date(2026, 6, 3), 101.0),
