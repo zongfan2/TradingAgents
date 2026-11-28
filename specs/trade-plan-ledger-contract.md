@@ -260,16 +260,13 @@ staleness around a holiday, never under-report it.
   ratio only when the mid sits near the close), computes no replay that
   run; a stored one is kept — never a replay on prices of another scale
   (2026-11-20: SNDK's 8:1 split had turned a +1.44 R target into a −1.0 R
-  stop). On a row settled before split scaling (no `execution_replay`
-  yet) with a split after the decision, a stored `plan_replay` that the
-  unscaled levels gave on some prefix of today's bars and the scaled replay
-  never did was replayed on the wrong scale (every such row was replayed
-  unscaled, on however many bars it had): the verified recompute replaces
-  it at any rank, or clears it while still undetermined. Both conditions
-  are needed — an empty or gapped read matches no scaled state, and a true
-  stop-first after a forward split is also the unscaled −1 R — so a failed
-  read never clears a correct replay. Otherwise a replay never moves
-  backwards. The one-time backfill
+  stop). A replay stored unscaled before this rule is corrected by the
+  usual merge — a recompute wins when it ranks at least as high — and a
+  wrong-scale value whose correct replay ranks lower would stay. The
+  population of such rows is fixed (every replay since is split-scaled): a
+  dry run of the backfill on the 2026-11-28 ledger found exactly one, SNDK
+  10-26, whose correct target-first ranks with its wrong stop-first, so it
+  is corrected; no row needs more. A replay never moves backwards. The one-time backfill
   recomputes both replays on these bars, so a stored `plan_replay` can
   change where it was computed on another scale; it re-reads the row's
   returns too, which merge as on any settle run (computed values win), so a
