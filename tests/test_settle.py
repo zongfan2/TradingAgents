@@ -840,30 +840,53 @@ def test_a_wrong_scale_replay_is_replaced_even_by_a_less_advanced_one(tmp_path, 
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("ratio", [2.0, 1.5])
-def test_an_unlisted_small_split_is_caught_by_the_scale_check(tmp_path, ratio):
+@pytest.mark.parametrize(("ratio", "plan"), [
+    (2.0, BUY_PLAN), (1.5, BUY_PLAN), (1.25, BUY_PLAN), (0.8, BUY_PLAN),
+    # the mid 9.4 % under the 101 close — still plan-valid — and a 5:4 split
+    (1.25, {**BUY_PLAN, "entry_zone": [91.0, 92.0], "stop": 85.0, "targets": [100.0, 110.0]}),
+])
+def test_an_unlisted_small_split_is_caught_by_the_scale_check(tmp_path, ratio, plan):
     config = make_config(tmp_path)
-    write_decision(config, decision="BUY", plan=BUY_PLAN, plan_valid=True)
+    write_decision(config, decision="BUY", plan=plan, plan_valid=True)
     raw = [bar(date(2026, 5, 29), 101.0, low=100.5, high=101.5),  # the close the validator saw
            bar(JUN1, 101.0, low=99.0, high=102.0, open_=101.0), bar(date(2026, 6, 2), 112.0, high=113.0)]
     adjusted = [bar(b.date, b.close / ratio, low=b.low / ratio, high=b.high / ratio, open_=b.open / ratio)
                 for b in raw]
     _summary, record = split_run(config, [], bars=adjusted)
     assert record.plan_replay is None and record.execution_replay is None
-    config = make_config(tmp_path / "listed")
-    write_decision(config, decision="BUY", plan=BUY_PLAN, plan_valid=True)
-    _summary, record = split_run(config, [(date(2026, 6, 3), ratio)], bars=adjusted)
-    assert record.plan_replay.target_hit_first and record.execution_replay.target_hit_first
+    if plan is BUY_PLAN:
+        config = make_config(tmp_path / "listed")
+        write_decision(config, decision="BUY", plan=plan, plan_valid=True)
+        _summary, record = split_run(config, [(date(2026, 6, 3), ratio)], bars=adjusted)
+        assert record.plan_replay.target_hit_first and record.execution_replay.target_hit_first
 
 
 @pytest.mark.unit
-def test_the_execution_replay_waits_when_the_orders_session_has_no_bar(tmp_path):
-    config = make_config(tmp_path)
+def test_the_orders_session_is_never_moved_to_a_later_bar(tmp_path):
+    config = make_config(tmp_path / "suspended")
     buy_decision(config)
     late = [bar(date(2026, 6, 3), 100.0, low=99.0, open_=100.0), bar(date(2026, 6, 4), 112.0, high=113.0)]
-    record = execution_of(config, late)  # SPY traded Jun 1: that was the order's only session
-    assert record.execution_replay is None
+    record = execution_of(config, late)  # SPY traded Jun 1 and 2; NVDA printed neither
+    assert not record.execution_replay.entry_filled and not record.execution_replay.below_entry_zone
     assert record.plan_replay.target_hit_first  # the plan replay's window spans the gap
+
+    config = make_config(tmp_path / "pending")  # no NVDA bar yet at all: the session's bar may follow
+    buy_decision(config)
+    record = execution_of(config, [bar(date(2026, 5, 29), 101.0)])
+    assert record.execution_replay is None
+
+    config = make_config(tmp_path / "benchmark-gap")  # SPY's series misses Jun 1; NVDA's bar proves it
+    buy_decision(config)
+    nvda = [bar(JUN1, 103.0, low=101.0, open_=102.0), bar(date(2026, 6, 2), 99.5, low=99.0)]
+    run(config, FakeBars({"NVDA": nvda, "SPY": SPY_BARS[1:]}))
+    (record,) = read_outcomes(config)
+    assert not record.execution_replay.entry_filled  # judged on Jun 1, not filled on Jun 2
+
+    config = make_config(tmp_path / "no-calendar")  # the benchmark was not read: the session waits
+    buy_decision(config)
+    run(config, FakeBars({"NVDA": nvda, "SPY": []}))
+    (record,) = read_outcomes(config)
+    assert record.execution_replay is None and record.plan_replay is not None
 
 
 @pytest.mark.unit
@@ -877,6 +900,38 @@ def test_the_replays_use_split_only_prices_and_the_returns_the_adjusted_close(tm
     record = execution_of(config, bars)
     assert record.plan_replay.target_hit_first and record.execution_replay.target_hit_first  # high 110 = target
     assert record.returns.d1 == pytest.approx(107.9 / 99.5 - 1)
+
+
+@pytest.mark.unit
+def test_only_a_row_from_before_split_scaling_is_overridden_on_a_split(tmp_path):
+    """A wrong-scale replay can only predate split scaling (no execution
+    replay stored); a row replayed since keeps the never-backwards rule, so
+    a truncated fetch cannot demote it."""
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan=SPLIT_PLAN, plan_valid=True)
+    _summary, record = split_run(config, [(SPLIT_DAY, 8.0)])
+    assert record.plan_replay.target_hit_first and record.execution_replay.target_hit_first
+    _summary, latest = split_run(config, [(SPLIT_DAY, 8.0)], bars=SPLIT_BARS[:2])  # the exit bar dropped
+    assert latest.plan_replay.target_hit_first and latest.execution_replay.target_hit_first
+
+
+@pytest.mark.unit
+def test_a_stored_replay_is_kept_while_the_scale_is_unverified(tmp_path):
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan=SPLIT_PLAN, plan_valid=True)
+    _summary, record = split_run(config, [(SPLIT_DAY, 8.0)])
+    stored = record.plan_replay
+    _summary, latest = split_run(config, [])  # the split no longer listed: the scale check fails
+    assert latest.plan_replay == stored
+
+
+@pytest.mark.unit
+def test_a_decision_during_a_session_replays_the_next_sessions_order(tmp_path):
+    config = make_config(tmp_path)
+    buy_decision(config, decided_at="2026-06-01T15:00:00Z")  # 11:00 New York
+    record = execution_of(config, [bar(JUN1, 101.0, low=99.0, open_=101.0),
+                                   bar(date(2026, 6, 2), 103.0, low=102.0, open_=102.5)])
+    assert not record.execution_replay.entry_filled  # Jun 2 never reached 100; Jun 1's touch predates it
 
 
 @pytest.mark.unit
@@ -902,6 +957,37 @@ def test_the_default_bars_fetcher_reads_split_only_ohlc_and_the_adjusted_close(m
     bars = settle.default_bars_fetcher("MSFT", date(2026, 11, 1), date(2026, 11, 28))
     assert seen["auto_adjust"] is False
     assert bars == [settle.DailyBar(date(2026, 11, 18), 1.0, 2.0, 0.5, 1.5, adj_close=1.4)]
+
+
+@pytest.mark.unit
+def test_a_bar_without_an_adjusted_close_is_kept_on_its_close(monkeypatch, caplog):
+    import logging
+    import sys
+    import types
+
+    import pandas as pd
+
+    caplog.set_level(logging.WARNING, logger="pipeline.settle")
+    index = pd.to_datetime(["2026-11-18", "2026-11-19"]).tz_localize("America/New_York")
+    frames = {
+        "GAP": pd.DataFrame({"Open": [1.0, 1.1], "High": [2.0, 2.0], "Low": [0.5, 0.5], "Close": [1.5, 1.6],
+                             "Adj Close": [1.4, float("nan")]}, index=index),
+        "NOCOL": pd.DataFrame({"Open": [1.0], "High": [2.0], "Low": [0.5], "Close": [1.5]}, index=index[:1]),
+    }
+
+    class FakeTicker:
+        def __init__(self, symbol):
+            self.symbol = symbol
+
+        def history(self, **kwargs):
+            return frames[self.symbol]
+
+    monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(Ticker=FakeTicker))
+    gap = settle.default_bars_fetcher("GAP", date(2026, 11, 1), date(2026, 11, 28))
+    assert [b.adj_close for b in gap] == [1.4, None] and gap[1].return_close == 1.6
+    nocol = settle.default_bars_fetcher("NOCOL", date(2026, 11, 1), date(2026, 11, 28))
+    assert nocol == [settle.DailyBar(date(2026, 11, 18), 1.0, 2.0, 0.5, 1.5)]
+    assert "carry no Adj Close" in caplog.text
 
 
 @pytest.mark.unit

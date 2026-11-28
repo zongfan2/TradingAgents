@@ -222,10 +222,15 @@ staleness around a holiday, never under-report it.
 - `execution_replay` (added 2026-11-28; absent on older rows until settle
   backfills them — one read per symbol) replays the order the execution
   adapter places: a limit at `entry_zone[1]` for **one session only** —
-  the first session of the market's calendar (the benchmark's bars) opening
-  at/after `decided_at`; the stale-entry cancel takes it after one trading
-  day, so while the ticker has no bar for that session the replay stays
-  null, never moved to a later day. That session opening more than S8a's tolerance
+  the first session opening at/after `decided_at` that either the
+  benchmark's bars (the market calendar) or the ticker's own show; the
+  stale-entry cancel takes it after one trading day, so it is never moved
+  to a later day: while neither series has that session (or the benchmark
+  was not read) the replay stays null, and a ticker that printed later
+  sessions but not that one (a suspension) is unfilled. A run decided
+  during a session is replayed on the next one — a counterfactual for a
+  same-day submission (inline step 7, a manual `submit --execute`), which
+  a daily bar cannot replay. That session opening more than S8a's tolerance
   (1 %) below `entry_zone[0]` ⇒ `below_entry_zone: true`, unfilled. Else
   open ≤ `entry_zone[1]` ⇒ filled at the open; low ≤ `entry_zone[1]` ⇒
   filled at the limit; else unfilled. The bracket is live from the fill: on
@@ -248,14 +253,17 @@ staleness around a holiday, never under-report it.
   target into a stop on a re-settle), and the levels are divided by the
   ratio of every split taking effect at a session open after `decided_at`
   (as the bars' own history lists it); `returns` stay on the dividend-
-  adjusted close. An unreadable split history, or a scaled entry mid more
-  than 20 % off the last close before `decided_at` (the plan validator held
-  it within 10 %; a split not listed yet), leaves both replays null for
-  that run — never a replay on prices of another scale (2026-11-20: SNDK's
-  8:1 split had turned a +1.44 R target into a −1.0 R stop). For a record a
-  split took effect after, a replay computed on the verified scale replaces
-  the stored one at any rank, since the stored one may predate the split's
-  listing; otherwise a replay never moves backwards. The one-time backfill
+  adjusted close (a bar without one falls back to its close). An
+  unreadable split history, or a scaled entry mid more than 12 % off the
+  last close before `decided_at` (the plan validator held it within 10 %:
+  a split not listed yet — sure to be caught from 5:4 or 4:5 on, a smaller
+  ratio only when the mid sits near the close), computes no replay that
+  run; a stored one is kept — never a replay on prices of another scale
+  (2026-11-20: SNDK's 8:1 split had turned a +1.44 R target into a −1.0 R
+  stop). On a row settled before the execution replay existed, a split
+  after the decision lets a replay computed on the verified scale replace
+  the stored one at any rank (it predates split scaling); otherwise a
+  replay never moves backwards. The one-time backfill
   recomputes both replays on these bars, so a stored `plan_replay` can
   change where it was computed on another scale; it re-reads the row's
   returns too, which merge as on any settle run (computed values win), so a

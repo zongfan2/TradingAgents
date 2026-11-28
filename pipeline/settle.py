@@ -42,11 +42,12 @@ Outcome rules implemented here (ledger contract, verbatim):
   ratio of every split taking effect after the decision (2026-11-20: SNDK's
   8:1 split turned a +1.44 R target into a −1.0 R stop). An unreadable split
   history, or an entry mid still more than :data:`SCALE_TOLERANCE` off the
-  last close before the decision, leaves both replays null — never a replay
-  on prices of another scale. For a record a split took effect after, a
-  replay computed on the verified scale replaces the stored one at any rank
-  (the stored one may predate the split's listing). The replays run on
-  split-only OHLC, the returns on the dividend-adjusted close.
+  last close before the decision, computes no replay that run (a stored one
+  is kept) — never a replay on prices of another scale. On a row settled
+  before split scaling existed (no execution replay yet), a split after the
+  decision lets the verified recompute replace the stored replay at any
+  rank. The replays run on split-only OHLC, the returns on the dividend-
+  adjusted close.
 - **Paper block** from the ``orders.jsonl`` join (latest ``written_at`` per
   ``client_order_id``, live rows only): realized paper P&L over filled closes
   matched against the RECORD's own filled entry — the contract entry id is
@@ -115,10 +116,12 @@ _FILLEDISH = ("filled", "partially_filled")
 #: The split-scaled entry mid more than this share off the last close before
 #: the decision ⇒ the plan and the bars are on different price scales (a
 #: split the history does not list yet) and neither replay is computed. The
-#: plan validator already held the mid within ±10 % of that close, so 20 %
-#: leaves room for vendor revisions yet catches an unlisted split of 4:3 or
-#: more (a 2× limit let a 2:1 split through).
-SCALE_TOLERANCE = 0.20
+#: plan validator held the mid within ±10 % of that close (the ledger's 239
+#: BUY plans to 2026-11-28: at most 8.9 %), so 12 % leaves room for a vendor
+#: revision and is sure to catch an unlisted ratio of 5:4 or more (4:5 or
+#: less); a smaller one only when the mid sits near the close — no guard can
+#: tell an unlisted 11:10 from a plan 9 % under the close.
+SCALE_TOLERANCE = 0.12
 _CLOSE_CID_RE = re.compile(r"-close-[1-9][0-9]*$")
 _EPS = 1e-9
 
@@ -268,12 +271,17 @@ def default_bars_fetcher(symbol: str, start: date, end: date) -> list[DailyBar]:
         )
         if history is None or history.empty:
             return []
+        if "Adj Close" not in history.columns:
+            logger.warning("daily bars for %s carry no Adj Close — returns use the close", symbol)
         bars: list[DailyBar] = []
         for idx, row in history.iterrows():
-            values = [row.get(field) for field in ("Open", "High", "Low", "Close", "Adj Close")]
+            values = [row.get(field) for field in ("Open", "High", "Low", "Close")]
             if any(value is None or not math.isfinite(float(value)) for value in values):
                 continue
-            bars.append(DailyBar(idx.date(), *(float(value) for value in values)))
+            adjusted = row.get("Adj Close")
+            usable = adjusted is not None and math.isfinite(float(adjusted)) and float(adjusted) > 0
+            bars.append(DailyBar(idx.date(), *(float(value) for value in values),
+                                 adj_close=float(adjusted) if usable else None))
         return bars
     except Exception as exc:
         logger.warning("daily bars fetch failed for %s: %s", symbol, _one_line(exc))
@@ -488,7 +496,12 @@ def replay_execution(
         return None
     first = next((i for i, bar in enumerate(bars) if bar.date == session_day), None)
     if first is None:
-        return None
+        if any(bar.date > session_day for bar in bars):
+            # The ticker printed later sessions but not the order's own (a
+            # suspension or halt): the one-session order could not have filled.
+            return ExecutionReplay(entry_filled=False, below_entry_zone=False, stop_hit_first=False,
+                                   target_hit_first=False, ambiguous=False)
+        return None  # that session's bar may still be on its way
     day = bars[first]
     if day.open < low * (1 - ENTRY_ZONE_GAP_TOLERANCE):
         return ExecutionReplay(entry_filled=False, below_entry_zone=True, stop_hit_first=False,
@@ -720,8 +733,11 @@ def _merge_payloads(computed: dict, existing: dict | None, *, rescaled: bool = F
     value, and a replay never moves backwards — a transient/partial bars
     fetch must not regress a settled horizon or demote a resolved replay.
     ``rescaled`` (a split took effect after the decision and the computed
-    replays passed the scale check): a computed replay wins at any rank —
-    the stored one may have been replayed before the split was listed."""
+    replays passed the scale check) on a row settled before the execution
+    replay existed — before replays were split-scaled at all: a computed
+    replay wins at any rank, the stored one may be on another scale. A row
+    replayed since was scale-checked when it was stored, so it keeps the
+    never-backwards rule (a truncated fetch must not demote it)."""
     if existing is None:
         return computed
     merged: dict = {}
@@ -730,13 +746,13 @@ def _merge_payloads(computed: dict, existing: dict | None, *, rescaled: bool = F
             label: computed[key][label] if computed[key][label] is not None else existing[key][label]
             for label, _ in _HORIZONS
         }
+    rescale = rescaled and existing["execution_replay"] is None
     replay = computed["plan_replay"]
-    if _replay_rank(replay) < _replay_rank(existing["plan_replay"]) and not (rescaled and replay is not None):
+    if _replay_rank(replay) < _replay_rank(existing["plan_replay"]) and not (rescale and replay is not None):
         replay = existing["plan_replay"]
     merged["plan_replay"] = replay
     execution = computed["execution_replay"]
-    if (_execution_rank(execution) < _execution_rank(existing["execution_replay"])
-            and not (rescaled and execution is not None)):
+    if _execution_rank(execution) < _execution_rank(existing["execution_replay"]):
         execution = existing["execution_replay"]
     merged["execution_replay"] = execution
     merged["paper"] = computed["paper"] if computed["paper"] is not None else existing["paper"]
@@ -972,10 +988,14 @@ def run_settle(
             else:
                 rescaled = factor != 1.0
                 replay = replay_plan(record.plan, bars, record.decided_at, hours, factor)
-                # The order's session is the market calendar's (its benchmark's
-                # bars), so a ticker missing that day's bar waits, never shifts.
-                session_day = next((bar.date for bar in bench_bars
-                                    if open_instant(bar.date, hours) >= record.decided_at), None)
+                # The order's session: the first one either series shows (the
+                # benchmark's bars are the market calendar; the ticker's own
+                # bar proves a day the benchmark's series misses), so a gap in
+                # one series never moves the one-session order to a later day.
+                firsts = [next((bar.date for bar in series if open_instant(bar.date, hours) >= record.decided_at),
+                               None) for series in (bench_bars, bars)]
+                session_day = (min((day for day in firsts if day is not None), default=None)
+                               if bench_bars else None)  # no calendar read: the order's session waits
                 execution = replay_execution(record.plan, bars, record.decided_at, hours, factor, session_day)
         paper = compute_paper(record, order_rows)
         computed = {
