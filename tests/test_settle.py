@@ -1025,7 +1025,7 @@ def test_a_run_on_a_market_holiday_places_no_order(tmp_path, caplog):
     config = make_config(tmp_path / "settled")
     buy_decision(config, date_iso="2026-05-30", decided_at="2026-05-30T12:00:00Z")
     record = execution_of(config, [bar(JUN1, 99.5, low=99.0, open_=99.8)] + NVDA_BARS[1:])
-    assert not record.execution_replay.entry_filled and not record.execution_replay.below_entry_zone
+    assert record.execution_replay.session_closed and not record.execution_replay.entry_filled
     assert "2026-05-30-us-NVDA-brief-1: no market session on 2026-05-30 after 5 sessions" in caplog.text
 
 
@@ -1197,6 +1197,28 @@ def test_a_friday_unread_verdict_is_rechecked_on_the_next_slots_whatever_the_jit
         final = FakeBars({ticker: holed, bench: spy})
         run(config, final, now=friday + timedelta(days=5, seconds=seconds))  # Wednesday
         assert final.calls == [], ticker
+
+
+@pytest.mark.unit
+def test_a_closed_day_verdict_on_a_backfill_is_rechecked_too(tmp_path):
+    """Review round 21: a date-wide vendor hole in the one backfill read must
+    not record a real session as closed for good."""
+    config = make_config(tmp_path)
+    buy_decision(config)
+    nvda = weekday_bars(JUN1, [101.0 + i for i in range(25)])
+    nvda[0] = bar(JUN1, 100.5, low=99.5, open_=100.2)  # the session fills at the 100 limit
+    spy = weekday_bars(JUN1, [50.0 + i for i in range(26)])
+    legacy = {"run_id": "2026-06-01-us-NVDA-brief-1", "settled_at": "2026-07-01T00:00:00Z",
+              "returns": {"d1": None, "d5": None, "d20": None},
+              "benchmark_returns": {"d1": None, "d5": None, "d20": None},
+              "plan_replay": None, "paper": None}
+    (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+    friday = datetime(2026, 7, 10, 9, 30, tzinfo=timezone.utc)
+    run(config, FakeBars({"NVDA": nvda[1:], "SPY": spy[1:]}), now=friday)  # Jun 1 missing everywhere
+    assert latest_outcome(config).execution_replay.session_closed
+    healed = FakeBars({"NVDA": nvda, "SPY": spy})
+    run(config, healed, now=friday + timedelta(days=3))  # Monday
+    assert healed.calls and latest_outcome(config).execution_replay.fill_price == pytest.approx(100.0)
 
 
 @pytest.mark.unit
@@ -1372,10 +1394,10 @@ def test_a_bar_without_an_adjusted_close_is_kept_on_its_close(monkeypatch, caplo
 
     monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(Ticker=FakeTicker))
     gap = settle.default_bars_fetcher("GAP", date(2026, 11, 1), date(2026, 11, 28))
-    assert [b.adj_close for b in gap] == [None, None]  # one basis per series: the close throughout
-    assert [b.return_close for b in gap] == [1.5, 1.6]
+    assert [b.adj_close for b in gap] == [None, None] and all(b.no_returns for b in gap)
+    assert settle.horizon_returns(gap, 0) == settle.HorizonReturns()  # never re-based: no returns this read
     nocol = settle.default_bars_fetcher("NOCOL", date(2026, 11, 1), date(2026, 11, 28))
-    assert nocol == [settle.DailyBar(date(2026, 11, 18), 1.0, 2.0, 0.5, 1.5)]
+    assert nocol == [settle.DailyBar(date(2026, 11, 18), 1.0, 2.0, 0.5, 1.5, no_returns=True)]
     assert "lack an Adj Close on some row" in caplog.text
 
 
@@ -1399,6 +1421,8 @@ def test_an_open_fill_at_or_below_the_stop_exits_at_the_fill(tmp_path):
     {"entry_filled": True, "below_entry_zone": False, "fill_price": 100.0, "stop_hit_first": True,
      "ambiguous": True, "realized_rr": -1.0},
     {"entry_filled": False, "below_entry_zone": True, "session_unread": True},
+    {"entry_filled": True, "below_entry_zone": False, "fill_price": 100.0, "session_closed": True},
+    {"entry_filled": False, "below_entry_zone": False, "session_unread": True, "session_closed": True},
 ])
 def test_the_execution_replay_contract_rejects_inconsistent_rows(fields):
     from pydantic import ValidationError

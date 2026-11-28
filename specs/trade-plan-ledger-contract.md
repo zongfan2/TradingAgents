@@ -195,7 +195,7 @@ staleness around a holiday, never under-report it.
   },
   "execution_replay": {                                        // same rows as plan_replay; optional
     "session_date": "2026-08-03", "entry_filled": true, "below_entry_zone": false,
-    "session_unread": false, "fill_price": 99.6,
+    "session_unread": false, "session_closed": false, "fill_price": 99.6,
     "stop_hit_first": false, "target_hit_first": true, "ambiguous": false, "realized_rr": 1.04
   },
   "paper": {"realized_pnl": 214.7, "closed": true}             // null when run never executed
@@ -238,10 +238,11 @@ staleness around a holiday, never under-report it.
   traded. Without it: a stored execution replay is never rewritten (a gap
   in a later read is not news), and the verdict waits — a missing bar may
   be a vendor hole — until the benchmark (the calendar) has printed 5
-  sessions past the order's; then no benchmark bar for it either ⇒ a closed
-  day, the order placed nothing (unfilled); else ⇒ `session_unread: true`
-  (a suspension, a delisting or a vendor hole) — unknown (unfilled, no S8a
-  verdict), and final once 3 weekdays have passed since it was written
+  sessions past the order's; then no benchmark bar for it either ⇒
+  `session_closed: true` — a closed day, the order placed nothing (so a
+  fill rate can leave it out); else ⇒ `session_unread: true` (a suspension,
+  a delisting or a vendor hole) — unknown. Both are unfilled with no S8a
+  verdict, and final once 3 weekdays have passed since written
   with nothing changing — counted in the session's local dates, as the
   slots run on its weekdays,
   so every verdict is re-read on at least two slots: the one-time backfill
@@ -276,8 +277,8 @@ staleness around a holiday, never under-report it.
   target into a stop on a re-settle), and the levels are divided by the
   ratio of every split taking effect at a session open after `decided_at`
   (as the bars' own history lists it); `returns` stay on the dividend-
-  adjusted close (a series with a row lacking one uses the close
-  throughout — one basis per ratio). An
+  adjusted close (a read with a row lacking one computes no returns that
+  run — the stored ones stand, never re-based onto the raw close). An
   unreadable split history, or a scaled entry mid more than 12 % off the
   last close before `decided_at` (the plan validator held it within 10 %:
   a split not listed yet — sure to be caught from 5:4 or 4:5 on, a smaller

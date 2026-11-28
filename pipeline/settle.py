@@ -135,12 +135,12 @@ SCALE_TOLERANCE = 0.12
 #: nothing) or the ticker did not trade it (``session_unread``). Fewer, and
 #: the replay waits — a vendor hole may still be repaired.
 EXECUTION_GAP_SESSIONS = 5
-#: A ``session_unread`` verdict keeps its row open until this many weekdays
-#: have passed since it was written — counted in the session's local dates,
-#: as the slots run on its weekdays, so a Friday verdict is re-read Monday and Tuesday whatever the
-#: slot clock's jitter: the one-time backfill draws it on its first read
-#: (every legacy row is weeks old), and that read may be the one with the
-#: vendor hole.
+#: An inferred verdict (``session_unread`` or ``session_closed``) keeps its
+#: row open until this many weekdays have passed since it was written —
+#: counted in the session's local dates, as the slots run on its weekdays, so
+#: a Friday verdict is re-read Monday and Tuesday whatever the slot clock's
+#: jitter: the one-time backfill draws it on its first read (every legacy row
+#: is weeks old), and that read may be the one with the vendor hole.
 UNREAD_RECHECK_WEEKDAYS = 3
 
 
@@ -263,6 +263,9 @@ class DailyBar:
     low: float
     close: float
     adj_close: float | None = None
+    #: The read's adjusted closes were incomplete: no returns from this
+    #: series this run (a stored return is kept, never re-based).
+    no_returns: bool = False
 
     @property
     def return_close(self) -> float:
@@ -303,10 +306,10 @@ def _bars_from(history, symbol: str) -> list[DailyBar]:
         bars.append(DailyBar(idx.date(), *(float(value) for value in values),
                              adj_close=float(adjusted) if usable else None))
     if any(bar.adj_close is None for bar in bars):
-        # One basis per series: a return never divides an adjusted close by
-        # an unadjusted one.
-        logger.warning("daily bars for %s lack an Adj Close on some row — returns use the close", symbol)
-        bars = [DailyBar(bar.date, bar.open, bar.high, bar.low, bar.close) for bar in bars]
+        # One basis per series, and never a silent re-basing: a read with an
+        # incomplete adjusted close computes no returns (the stored ones stand).
+        logger.warning("daily bars for %s lack an Adj Close on some row — no returns from this read", symbol)
+        bars = [DailyBar(bar.date, bar.open, bar.high, bar.low, bar.close, no_returns=True) for bar in bars]
     return bars
 
 
@@ -415,8 +418,9 @@ def anchor_index(
 
 
 def horizon_returns(bars: Sequence[DailyBar], i0: int | None) -> HorizonReturns:
-    """close(d0 + h) / close(d0) − 1 per horizon; null until computable."""
-    if i0 is None:
+    """close(d0 + h) / close(d0) − 1 per horizon; null until computable, and
+    null for a series whose adjusted closes the read left incomplete."""
+    if i0 is None or any(bar.no_returns for bar in bars):
         return HorizonReturns()
     base = bars[i0].return_close
     values: dict[str, float | None] = {}
@@ -672,7 +676,8 @@ def execution_outcome(
         logger.warning("%s: no market session on %s after %d sessions — the order placed nothing",
                        record.run_id, day, EXECUTION_GAP_SESSIONS)
         return ExecutionReplay(session_date=session_day, entry_filled=False, below_entry_zone=False,
-                               stop_hit_first=False, target_hit_first=False, ambiguous=False)
+                               session_closed=True, stop_hit_first=False, target_hit_first=False,
+                               ambiguous=False)
     logger.warning("%s: no market session on %s yet — the execution replay waits", record.run_id, day)
     return None
 
@@ -916,7 +921,8 @@ def _fully_settled(record: DecisionRecord, payload: dict, order_rows: list[dict]
         # retried; an unknowable one is stored as ``session_unread``.
         return False
     execution = payload["execution_replay"]
-    if execution is not None and execution.get("session_unread") and settled_at is not None and now is not None:
+    inferred = execution is not None and (execution.get("session_unread") or execution.get("session_closed"))
+    if inferred and settled_at is not None and now is not None:
         # Dates in the session's zone, where the slots' weekday gate counts
         # (a .AX name settles in the us session): no slot time crosses a day.
         zone = ZoneInfo(SESSION_TZ[record.session])
@@ -953,6 +959,8 @@ def _describe(payload: dict) -> str:
         execution_text = "below-entry-zone"
     elif execution.get("session_unread"):
         execution_text = "session-unread"
+    elif execution.get("session_closed"):
+        execution_text = "session-closed"
     elif not execution["entry_filled"]:
         execution_text = "no-fill"
     elif execution["ambiguous"]:
