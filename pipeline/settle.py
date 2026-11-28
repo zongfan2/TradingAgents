@@ -43,10 +43,11 @@ Outcome rules implemented here (ledger contract, verbatim):
   8:1 split turned a +1.44 R target into a −1.0 R stop). An unreadable split
   history, or an entry mid still more than :data:`SCALE_TOLERANCE` off the
   last close before the decision, computes no replay that run (a stored one
-  is kept) — never a replay on prices of another scale. A stored plan
-  replay the unscaled levels reproduce on today's bars after a split is on
-  the wrong scale and is replaced by the verified recompute at any rank
-  (cleared while that is undetermined). The replays run on split-only
+  is kept) — never a replay on prices of another scale. On a row settled
+  before split scaling (no execution replay yet), a stored plan replay the
+  unscaled levels reproduce on today's bars after a split is on the wrong
+  scale and is replaced by the verified recompute at any rank (cleared
+  while that is undetermined). The replays run on split-only
   OHLC, the returns on the dividend-adjusted close.
 - **Paper block** from the ``orders.jsonl`` join (latest ``written_at`` per
   ``client_order_id``, live rows only): realized paper P&L over filled closes
@@ -563,10 +564,13 @@ def _scale_ok(mid: float, bars: Sequence[DailyBar], decided_at: datetime, hours:
 
 def _on_wrong_scale(stored: Mapping | None, plan: TradePlan, bars: Sequence[DailyBar], decided_at: datetime,
                     hours: MarketHours, factor: float) -> bool:
-    """A stored plan replay replayed on unscaled levels after a split (as
-    every replay was before split scaling, 2026-11-28): the unscaled levels
-    reproduce it exactly on these bars. A replay stored on the right scale
-    differs from that — a split moves every level by its ratio."""
+    """Is ``stored`` — the plan replay of a row settled before split scaling
+    (2026-11-28; it carries no execution replay yet) — the one the plan's
+    unscaled levels give on these bars after a split? Every such row was
+    replayed unscaled. A right-scale replay can coincide with it (a true
+    stop-first after a forward split is the same −1 R), which only matters
+    when this one backfill run also has a truncated fetch, and heals: the
+    demoted replay is not terminal, so a later full fetch advances it."""
     if stored is None or factor == 1.0:
         return False
     unscaled = replay_plan(plan, bars, decided_at, hours, 1.0)
@@ -996,8 +1000,11 @@ def run_settle(
                 logger.warning("%s: plan levels and bars are on different price scales — no replay",
                                record.run_id)
             else:
-                wrong_scale = _on_wrong_scale(prior_payload["plan_replay"] if prior_payload else None,
-                                              record.plan, bars, record.decided_at, hours, factor)
+                # Only a row settled before split scaling can hold a wrong-scale
+                # replay: one stored since was scale-checked when it was written.
+                wrong_scale = (prior_payload is not None and prior_payload["execution_replay"] is None
+                               and _on_wrong_scale(prior_payload["plan_replay"], record.plan, bars,
+                                                   record.decided_at, hours, factor))
                 replay = replay_plan(record.plan, bars, record.decided_at, hours, factor)
                 # The order's session: the first one either series shows (the
                 # benchmark's bars are the market calendar; the ticker's own

@@ -947,6 +947,22 @@ def test_a_wrong_scale_replay_is_cleared_while_the_true_one_is_undetermined(tmp_
 
 
 @pytest.mark.unit
+def test_a_true_stop_first_stored_since_split_scaling_survives_a_truncated_fetch(tmp_path):
+    """Review round 4: a right-scale stop-first after a forward split equals
+    the unscaled reproduction (−1 R); a row replayed since split scaling is
+    never tested for the wrong scale, so the never-backwards rule holds."""
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan=SPLIT_PLAN, plan_valid=True)
+    stopped = [bar(JUN1, 156.0, low=154.0, high=158.0, open_=157.0),  # fills at the 155 limit
+               bar(date(2026, 6, 2), 150.0, low=148.0, high=156.0, open_=155.0),
+               bar(date(2026, 6, 3), 140.0, low=139.0, high=149.0, open_=146.0)]  # stop 143.1 touched
+    _summary, record = split_run(config, [(SPLIT_DAY, 8.0)], bars=stopped)
+    assert record.plan_replay.stop_hit_first and record.plan_replay.realized_rr == pytest.approx(-1.0)
+    _summary, latest = split_run(config, [(SPLIT_DAY, 8.0)], bars=stopped[:2])  # the stop bar dropped
+    assert latest.plan_replay.stop_hit_first and latest.plan_replay.realized_rr == pytest.approx(-1.0)
+
+
+@pytest.mark.unit
 def test_a_stored_replay_is_kept_while_the_scale_is_unverified(tmp_path):
     config = make_config(tmp_path)
     write_decision(config, decision="BUY", plan=SPLIT_PLAN, plan_valid=True)
