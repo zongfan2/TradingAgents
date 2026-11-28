@@ -225,8 +225,8 @@ staleness around a holiday, never under-report it.
   the first session opening at/after `decided_at` that either the
   benchmark's bars (the market calendar) or the ticker's own show; the
   stale-entry cancel takes it after one trading day, so it is never moved
-  to a later day: while neither series has that session (or the benchmark
-  was not read) the replay stays null, and a ticker that printed later
+  to a later day: while the benchmark shows no session at/after the
+  decision yet, or neither series has that session, the replay stays null, and a ticker that printed later
   sessions but not that one (a suspension) is unfilled. A run decided
   during a session is replayed on the next one — a counterfactual for a
   same-day submission (inline step 7, a manual `submit --execute`), which
@@ -260,10 +260,11 @@ staleness around a holiday, never under-report it.
   ratio only when the mid sits near the close), computes no replay that
   run; a stored one is kept — never a replay on prices of another scale
   (2026-11-20: SNDK's 8:1 split had turned a +1.44 R target into a −1.0 R
-  stop). On a row settled before the execution replay existed, a split
-  after the decision lets a replay computed on the verified scale replace
-  the stored one at any rank (it predates split scaling); otherwise a
-  replay never moves backwards. The one-time backfill
+  stop). A stored `plan_replay` that the plan's unscaled levels reproduce
+  exactly on today's bars, after a split, is on the wrong scale (every
+  replay before split scaling was): the verified recompute replaces it at
+  any rank, or clears it while still undetermined; otherwise a replay never
+  moves backwards. The one-time backfill
   recomputes both replays on these bars, so a stored `plan_replay` can
   change where it was computed on another scale; it re-reads the row's
   returns too, which merge as on any settle run (computed values win), so a

@@ -888,6 +888,13 @@ def test_the_orders_session_is_never_moved_to_a_later_bar(tmp_path):
     (record,) = read_outcomes(config)
     assert record.execution_replay is None and record.plan_replay is not None
 
+    config = make_config(tmp_path / "stale-calendar")  # SPY's series ends before the decision
+    buy_decision(config)
+    stale = [bar(date(2026, 5, 28), 49.0), bar(date(2026, 5, 29), 50.0)]
+    run(config, FakeBars({"NVDA": late, "SPY": stale}))
+    (record,) = read_outcomes(config)
+    assert record.execution_replay is None  # never filled on NVDA's Jun 3 bar
+
 
 @pytest.mark.unit
 def test_the_replays_use_split_only_prices_and_the_returns_the_adjusted_close(tmp_path):
@@ -903,16 +910,40 @@ def test_the_replays_use_split_only_prices_and_the_returns_the_adjusted_close(tm
 
 
 @pytest.mark.unit
-def test_only_a_row_from_before_split_scaling_is_overridden_on_a_split(tmp_path):
-    """A wrong-scale replay can only predate split scaling (no execution
-    replay stored); a row replayed since keeps the never-backwards rule, so
-    a truncated fetch cannot demote it."""
+def test_a_replay_stored_on_the_right_scale_is_never_demoted_on_a_split(tmp_path):
+    """Only a stored replay the unscaled levels reproduce is on the wrong
+    scale; one stored on the right scale keeps the never-backwards rule, so a
+    truncated fetch cannot demote it."""
     config = make_config(tmp_path)
     write_decision(config, decision="BUY", plan=SPLIT_PLAN, plan_valid=True)
     _summary, record = split_run(config, [(SPLIT_DAY, 8.0)])
     assert record.plan_replay.target_hit_first and record.execution_replay.target_hit_first
     _summary, latest = split_run(config, [(SPLIT_DAY, 8.0)], bars=SPLIT_BARS[:2])  # the exit bar dropped
     assert latest.plan_replay.target_hit_first and latest.execution_replay.target_hit_first
+
+
+@pytest.mark.unit
+def test_a_wrong_scale_replay_is_cleared_while_the_true_one_is_undetermined(tmp_path):
+    """Review round 3: the first backfill run stores the execution replay
+    while the plan's entry window is still open; the wrong stored replay
+    must not survive that run, nor any later one."""
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan=SPLIT_PLAN, plan_valid=True)
+    wrong = {"run_id": "2026-06-01-us-NVDA-brief-1", "settled_at": "2026-06-02T00:00:00Z",
+             "returns": {"d1": None, "d5": None, "d20": None},
+             "benchmark_returns": {"d1": None, "d5": None, "d20": None},
+             "plan_replay": {"entry_hit": True, "stop_hit_first": True, "target_hit_first": False,
+                             "ambiguous": False, "realized_rr": -1.0},
+             "paper": None}
+    (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(wrong) + "\n", encoding="utf-8")
+    above = [bar(b.date, 160.0, low=158.0, high=161.0, open_=159.0) for b in weekday_bars(JUN1, [0.0] * 12)]
+    splits = [(date(2026, 6, 19), 8.0)]
+    inside = datetime(2026, 6, 5, tzinfo=timezone.utc)  # 4 sessions into the plan's 10-session window
+    _summary, record = split_run(config, splits, bars=above, now=inside)
+    assert record.plan_replay is None  # cleared, not kept: the true replay is still undetermined
+    assert not record.execution_replay.entry_filled
+    _summary, record = split_run(config, splits, bars=above, now=datetime(2026, 6, 20, tzinfo=timezone.utc))
+    assert record.plan_replay.entry_hit is False and record.plan_replay.stop_hit_first is False
 
 
 @pytest.mark.unit

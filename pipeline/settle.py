@@ -43,11 +43,11 @@ Outcome rules implemented here (ledger contract, verbatim):
   8:1 split turned a +1.44 R target into a −1.0 R stop). An unreadable split
   history, or an entry mid still more than :data:`SCALE_TOLERANCE` off the
   last close before the decision, computes no replay that run (a stored one
-  is kept) — never a replay on prices of another scale. On a row settled
-  before split scaling existed (no execution replay yet), a split after the
-  decision lets the verified recompute replace the stored replay at any
-  rank. The replays run on split-only OHLC, the returns on the dividend-
-  adjusted close.
+  is kept) — never a replay on prices of another scale. A stored plan
+  replay the unscaled levels reproduce on today's bars after a split is on
+  the wrong scale and is replaced by the verified recompute at any rank
+  (cleared while that is undetermined). The replays run on split-only
+  OHLC, the returns on the dividend-adjusted close.
 - **Paper block** from the ``orders.jsonl`` join (latest ``written_at`` per
   ``client_order_id``, live rows only): realized paper P&L over filled closes
   matched against the RECORD's own filled entry — the contract entry id is
@@ -561,6 +561,18 @@ def _scale_ok(mid: float, bars: Sequence[DailyBar], decided_at: datetime, hours:
     return abs(mid / reference.close - 1.0) <= SCALE_TOLERANCE
 
 
+def _on_wrong_scale(stored: Mapping | None, plan: TradePlan, bars: Sequence[DailyBar], decided_at: datetime,
+                    hours: MarketHours, factor: float) -> bool:
+    """A stored plan replay replayed on unscaled levels after a split (as
+    every replay was before split scaling, 2026-11-28): the unscaled levels
+    reproduce it exactly on these bars. A replay stored on the right scale
+    differs from that — a split moves every level by its ratio."""
+    if stored is None or factor == 1.0:
+        return False
+    unscaled = replay_plan(plan, bars, decided_at, hours, 1.0)
+    return unscaled is not None and unscaled.model_dump(mode="json") == dict(stored)
+
+
 def _wants_replay(record: DecisionRecord) -> bool:
     return (
         record.decision == "BUY"
@@ -728,16 +740,15 @@ def _execution_rank(replay: Mapping | None) -> int:
     return 1 if replay["entry_filled"] else 0
 
 
-def _merge_payloads(computed: dict, existing: dict | None, *, rescaled: bool = False) -> dict:
+def _merge_payloads(computed: dict, existing: dict | None, *, wrong_scale: bool = False) -> dict:
     """Computed values win where present; a null never overwrites a stored
     value, and a replay never moves backwards — a transient/partial bars
     fetch must not regress a settled horizon or demote a resolved replay.
-    ``rescaled`` (a split took effect after the decision and the computed
-    replays passed the scale check) on a row settled before the execution
-    replay existed — before replays were split-scaled at all: a computed
-    replay wins at any rank, the stored one may be on another scale. A row
-    replayed since was scale-checked when it was stored, so it keeps the
-    never-backwards rule (a truncated fetch must not demote it)."""
+    ``wrong_scale``: the stored plan replay is what the plan's unscaled
+    levels give on these bars after a split (:func:`_on_wrong_scale`), so it
+    is replaced by the verified recompute at any rank — cleared while that
+    is still undetermined. Any other stored replay keeps the never-backwards
+    rule (a truncated fetch must not demote it)."""
     if existing is None:
         return computed
     merged: dict = {}
@@ -746,9 +757,8 @@ def _merge_payloads(computed: dict, existing: dict | None, *, rescaled: bool = F
             label: computed[key][label] if computed[key][label] is not None else existing[key][label]
             for label, _ in _HORIZONS
         }
-    rescale = rescaled and existing["execution_replay"] is None
     replay = computed["plan_replay"]
-    if _replay_rank(replay) < _replay_rank(existing["plan_replay"]) and not (rescale and replay is not None):
+    if _replay_rank(replay) < _replay_rank(existing["plan_replay"]) and not wrong_scale:
         replay = existing["plan_replay"]
     merged["plan_replay"] = replay
     execution = computed["execution_replay"]
@@ -976,7 +986,7 @@ def run_settle(
         bench_bars = bars_for(resolve_benchmark(record.ticker), hours)
         benchmark_returns = horizon_returns(bench_bars, anchor_index(bench_bars, record.decided_at, hours))
         replay = execution = None
-        rescaled = False
+        wrong_scale = False
         if _wants_replay(record) and _levels(record.plan, 1.0) is not None:
             splits = splits_for(record.ticker)
             factor = split_factor(splits, record.decided_at, hours) if splits is not None else None
@@ -986,7 +996,8 @@ def run_settle(
                 logger.warning("%s: plan levels and bars are on different price scales — no replay",
                                record.run_id)
             else:
-                rescaled = factor != 1.0
+                wrong_scale = _on_wrong_scale(prior_payload["plan_replay"] if prior_payload else None,
+                                              record.plan, bars, record.decided_at, hours, factor)
                 replay = replay_plan(record.plan, bars, record.decided_at, hours, factor)
                 # The order's session: the first one either series shows (the
                 # benchmark's bars are the market calendar; the ticker's own
@@ -994,8 +1005,8 @@ def run_settle(
                 # one series never moves the one-session order to a later day.
                 firsts = [next((bar.date for bar in series if open_instant(bar.date, hours) >= record.decided_at),
                                None) for series in (bench_bars, bars)]
-                session_day = (min((day for day in firsts if day is not None), default=None)
-                               if bench_bars else None)  # no calendar read: the order's session waits
+                session_day = (min(day for day in firsts if day is not None)
+                               if firsts[0] is not None else None)  # no calendar yet: the order's session waits
                 execution = replay_execution(record.plan, bars, record.decided_at, hours, factor, session_day)
         paper = compute_paper(record, order_rows)
         computed = {
@@ -1005,7 +1016,7 @@ def run_settle(
             "execution_replay": execution.model_dump(mode="json") if execution is not None else None,
             "paper": paper.model_dump(mode="json") if paper is not None else None,
         }
-        merged = _merge_payloads(computed, prior_payload, rescaled=rescaled)
+        merged = _merge_payloads(computed, prior_payload, wrong_scale=wrong_scale)
         if merged == prior_payload or (prior_payload is None and not _has_content(merged)):
             skipped += 1  # nothing newly computable — idempotent re-run appends nothing
             continue
