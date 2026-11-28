@@ -1,6 +1,5 @@
 """Tests for TradingMemoryLog — storage, deferred reflection, PM injection, legacy removal."""
 
-import fcntl
 import threading
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
@@ -10,12 +9,18 @@ import pytest
 
 from tradingagents.agents.managers.portfolio_manager import create_portfolio_manager
 from tradingagents.agents.schemas import PortfolioDecision, PortfolioRating
+from tradingagents.agents.utils import memory as memory_module
 from tradingagents.agents.utils.memory import TradingMemoryLog
 from tradingagents.graph.propagation import Propagator
 from tradingagents.graph.reflection import Reflector
 from tradingagents.graph.trading_graph import TradingAgentsGraph
 
 _SEP = TradingMemoryLog._SEPARATOR
+
+try:
+    import fcntl
+except ImportError:  # a host without fcntl: memory-log writes run unlocked
+    fcntl = None
 
 DECISION_BUY = "Rating: Buy\nEnter at $189-192, 6% portfolio cap."
 DECISION_OVERWEIGHT = (
@@ -387,6 +392,21 @@ class TestTradingMemoryLogCore:
 # Deferred reflection: update_with_outcome, Reflector, _fetch_returns
 # ---------------------------------------------------------------------------
 
+@pytest.mark.unit
+def test_writes_run_unlocked_without_fcntl(tmp_path, monkeypatch):
+    """specs/analysis-runner.md: a host without fcntl writes as before."""
+    monkeypatch.setattr(memory_module, "fcntl", None)
+    log = make_log(tmp_path)
+    log.store_decision("NVDA", "2026-01-05", DECISION_BUY)
+    log.store_decision("AAPL", "2026-01-05", DECISION_BUY)
+    log.update_with_outcome("NVDA", "2026-01-05", 0.05, 0.01, 5, "Lesson.")
+    log.batch_update_with_outcomes([{"ticker": "AAPL", "trade_date": "2026-01-05", "raw_return": 0.02,
+                                     "alpha_return": 0.0, "holding_days": 5, "reflection": "Other."}])
+    assert [e["pending"] for e in log.load_entries()] == [False, False]
+    assert not (tmp_path / "trading_memory.md.lock").exists()
+
+
+@pytest.mark.skipif(fcntl is None, reason="needs fcntl")
 class TestWriteLock:
     """specs/analysis-runner.md "Memory-log writes": concurrent ticker jobs of
     one arm share its log; every write path holds an exclusive flock on the
@@ -438,24 +458,36 @@ class TestWriteLock:
             assert not reader.is_alive() and "NVDA" in result["ctx"]
 
     @pytest.mark.unit
-    def test_concurrent_writers_lose_nothing_and_never_duplicate(self, tmp_path):
+    @pytest.mark.parametrize("cap", [None, 5])
+    def test_concurrent_writers_lose_nothing_and_never_duplicate(self, tmp_path, cap):
         """The lost update: a replace written from a read taken before another
         job's append dropped that entry; two jobs could also both pass the
-        pending check and append one entry twice."""
-        seed = make_log(tmp_path)
+        pending check and append one entry twice. Half the resolutions go
+        through the batch path (the one propagate calls); with a rotation cap
+        the oldest resolved entries go, never a pending one."""
+        config = {"memory_log_path": str(tmp_path / "trading_memory.md"), "memory_log_max_entries": cap}
+        seed = TradingMemoryLog(config)
         resolved = [f"R{i}" for i in range(12)]
         for ticker in resolved:
             seed.store_decision(ticker, "2026-01-05", DECISION_BUY)
         appended = [f"A{i}" for i in range(12)]
-        logs = [make_log(tmp_path) for _ in range(4)]  # one per job, as in separate processes
+        logs = [TradingMemoryLog(config) for _ in range(4)]  # one per job, as in separate processes
         start = threading.Barrier(len(resolved) + len(appended) + 4)
 
         def run(call):
             start.wait()
             call()
 
-        jobs = [lambda t=t, i=i: logs[i % 4].update_with_outcome(t, "2026-01-05", 0.01, 0.0, 5, f"lesson {t}")
-                for i, t in enumerate(resolved)]
+        def resolve(i, ticker):
+            log = logs[i % 4]
+            if i % 2:
+                log.batch_update_with_outcomes([{"ticker": ticker, "trade_date": "2026-01-05", "raw_return": 0.01,
+                                                 "alpha_return": 0.0, "holding_days": 5,
+                                                 "reflection": f"lesson {ticker}"}])
+            else:
+                log.update_with_outcome(ticker, "2026-01-05", 0.01, 0.0, 5, f"lesson {ticker}")
+
+        jobs = [lambda t=t, i=i: resolve(i, t) for i, t in enumerate(resolved)]
         jobs += [lambda t=t, i=i: logs[i % 4].store_decision(t, "2026-01-06", DECISION_SELL)
                  for i, t in enumerate(appended)]
         jobs += [lambda i=i: logs[i].store_decision("DUP", "2026-01-07", DECISION_BUY) for i in range(4)]
@@ -464,12 +496,17 @@ class TestWriteLock:
             thread.start()
         for thread in threads:
             thread.join(30)
+        assert not any(thread.is_alive() for thread in threads)
         entries = seed.load_entries()
         by_ticker = {}
         for entry in entries:
             by_ticker.setdefault(entry["ticker"], []).append(entry)
-        assert all(not by_ticker[t][0]["pending"] for t in resolved)
-        assert all(len(by_ticker.get(t, [])) == 1 for t in appended)
+        kept = len(resolved) if cap is None else cap
+        assert len(entries) == kept + len(appended) + 1
+        survivors = [t for t in resolved if t in by_ticker]
+        assert len(survivors) == kept
+        assert all(len(by_ticker[t]) == 1 and not by_ticker[t][0]["pending"] for t in survivors)
+        assert all(len(by_ticker.get(t, [])) == 1 and by_ticker[t][0]["pending"] for t in appended)
         assert len(by_ticker["DUP"]) == 1
 
 
