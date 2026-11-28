@@ -624,6 +624,8 @@ def execution_outcome(
     run."""
     # A stored replay names its session: a recompute keeps it, so a later
     # read missing that day can never move the order.
+    if not bars:
+        return None  # an empty read (a failed or unparsable fetch) is no evidence of anything
     session_day = (date.fromisoformat(str(stored["session_date"])) if stored is not None
                    else order_session(record, bars, bench_bars, hours))
     if session_day is None:
@@ -638,10 +640,10 @@ def execution_outcome(
     # is drawn and the row can become final.
     settled_calendar = sum(1 for bar in bench_bars if bar.date > session_day) >= EXECUTION_GAP_SESSIONS
     if _has(bench_bars, session_day):
-        if not any(bar.date > session_day for bar in bars) and not settled_calendar:
+        if not settled_calendar:
             logger.warning("%s: no %s bar on %s yet — the execution replay waits", record.run_id,
                            record.ticker, day)
-            return None  # the ticker's series has not reached that session yet
+            return None  # the bar may be on its way, or a vendor hole may be repaired
         logger.warning("%s: no %s bar on %s (a suspension, a delisting or a vendor hole) — execution "
                        "replay unknown", record.run_id, record.ticker, day)
         return ExecutionReplay(session_date=session_day, entry_filled=False, below_entry_zone=False,

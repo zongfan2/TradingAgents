@@ -858,6 +858,11 @@ def test_the_orders_session_is_never_moved_to_a_later_bar(tmp_path):
     record = execution_of(config, healed, now=datetime(2026, 6, 12, tzinfo=timezone.utc))
     assert record.execution_replay.entry_filled and record.execution_replay.fill_price == pytest.approx(100.0)
 
+    config = make_config(tmp_path / "early")  # review round 16: a hole with SPY only 2 sessions on waits
+    buy_decision(config)
+    run(config, FakeBars({"NVDA": late, "SPY": SPY_BARS[:3]}), now=datetime(2026, 6, 4, tzinfo=timezone.utc))
+    assert latest_outcome(config).execution_replay is None
+
     config = make_config(tmp_path / "suspended")  # SPY traded Jun 1, NVDA did not: unread
     buy_decision(config)
     later = weekday_bars(date(2026, 6, 2), [104.0, 105.0, 106.0, 107.0, 108.0])
@@ -1240,6 +1245,46 @@ def test_a_malformed_history_costs_one_symbol_never_the_run(tmp_path, monkeypatc
     buy_decision(config, ticker="AAPL")
     summary = settle.run_settle(config=config, session="us", refresh_runner=FakeRefresh(), clock=lambda: NOW_LATE)
     assert summary["settled"] == 2  # both rows settle; NVDA's replays wait for a readable split history
+
+
+@pytest.mark.unit
+def test_an_unparsable_bars_frame_never_becomes_an_unread_session(tmp_path, monkeypatch):
+    """Review round 16: NVDA's prices fail to parse while its splits read
+    fine; the empty series is no evidence, so a legacy row that is final on
+    everything else gets no execution replay and stays open for a good read."""
+    import sys
+    import types
+
+    import pandas as pd
+
+    later = weekday_bars(JUN1, [100.0 + i for i in range(26)])
+    days = pd.to_datetime([b.date for b in later]).tz_localize("America/New_York")
+    closes = [b.close for b in later]
+
+    class FakeTicker:
+        def __init__(self, symbol):
+            self.symbol = symbol
+
+        def history(self, **kwargs):
+            opens = ["bad"] * len(closes) if self.symbol == "NVDA" else closes
+            return pd.DataFrame({"Open": opens, "High": closes, "Low": closes, "Close": closes,
+                                 "Adj Close": closes, "Stock Splits": [0.0] * len(closes)}, index=days)
+
+    monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(Ticker=FakeTicker))
+    config = make_config(tmp_path)
+    buy_decision(config)
+    legacy = {"run_id": "2026-06-01-us-NVDA-brief-1", "settled_at": "2026-07-01T00:00:00Z",
+              "returns": {"d1": 0.01, "d5": 0.02, "d20": 0.03},
+              "benchmark_returns": {"d1": 0.0, "d5": 0.0, "d20": 0.0},
+              "plan_replay": {"entry_hit": False, "stop_hit_first": False, "target_hit_first": False,
+                              "ambiguous": False, "realized_rr": None},
+              "paper": None}
+    (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+    late = datetime(2026, 7, 10, tzinfo=timezone.utc)
+    settle.run_settle(config=config, session="us", refresh_runner=FakeRefresh(), clock=lambda: late)
+    assert latest_outcome(config).execution_replay is None
+    payload = settle._outcome_payload(latest_outcome(config))
+    assert not settle._fully_settled(settle.load_decision_records(config.ledger_dir)[0], payload, [])
 
 
 @pytest.mark.unit

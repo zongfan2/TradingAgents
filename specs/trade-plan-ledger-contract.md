@@ -241,8 +241,9 @@ staleness around a holiday, never under-report it.
   sessions past the order's; then no benchmark bar for it either ⇒ a closed
   day, the order placed nothing (unfilled); else ⇒ `session_unread: true`
   (a suspension, a delisting or a vendor hole) — unknown, and final
-  (unfilled, no S8a verdict). Each is logged with the run.
-  `session_date` records the session the replay modelled; every later
+  (unfilled, no S8a verdict). Each is logged with the run. An empty
+  ticker read (a failed or unparsable fetch) is no evidence: no execution
+  replay that run. `session_date` records the session the replay modelled; every later
   recompute keeps it, so no later read can move the order to another day.
   The first inference is final: a post-open run whose first replayable
   read misses the true next session in both series (one vendor hole across
