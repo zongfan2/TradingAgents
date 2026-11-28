@@ -165,7 +165,12 @@ included — constructs a broker client.
 - **R3**: `refresh` appends `refresh` rows with current broker status/fills
   for every non-terminal order (partial fills record `filled_qty` — protective
   legs follow the broker's own bracket qty adjustment; a `rejected`/`canceled`
-  status triggers a notification), performs the two hygiene duties above
+  status triggers a notification), records a filled entry's bracket legs
+  (ledger contract "Bracket legs": a `refresh` row under `<entry id>-stop` /
+  `<entry id>-target` whenever a leg's status or fill changes, polled through
+  the nested parent order until every recorded leg is terminal; leg rows
+  count in `refreshed`, a failed leg read in `errors`), performs the two
+  hygiene duties above
   (stale entry cancels, close re-submission), rewrites the `positions.json`
   snapshot from live broker state (ledger contract), and never submits new
   entries. The broker is the source of truth for positions and order states;
@@ -208,7 +213,10 @@ included — constructs a broker client.
    skips, sizing math incl. cap reduction and qty-0 skip.
 2. Order-mapping tests: GTC bracket construction; refresh cancels a 2-day-old
    unfilled entry but not a filled position's legs; SELL cancels legs before
-   closing and re-submits an unfilled close exactly once.
+   closing and re-submits an unfilled close exactly once; refresh records a
+   filled entry's legs under the leg ids (an unchanged leg writes no row; an
+   entry whose recorded legs are all terminal is not queried again; a failed
+   leg read is an error that never stops the pass).
 3. A fixture slot of mixed plans produces the exact expected `orders.jsonl`
    (dry-run) with reasons on every skip.
 4. Grep-level check: the paper URL literal appears exactly once (the pin) and

@@ -372,6 +372,67 @@ def test_fully_settled_records_skip_the_bars_fetch(tmp_path):
     assert fetcher.calls  # exit still pending ⇒ bars fetched again
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("case", ["unfilled-entry", "sell-close", "open-legs", "partial-canceled"])
+def test_a_live_run_whose_paper_can_never_appear_is_final(tmp_path, case):
+    """A live run whose entry was canceled unfilled, or a SELL run whose only
+    live order is the close (its P&L is the BUY run's), can never carry paper:
+    the row is final once everything else is, never re-read on every slot.
+    An open position, or a canceled entry that did fill in part, keeps
+    settling."""
+    config = make_config(tmp_path)
+    write_decision(config)  # HOLD-shaped record: only the paper rule is in play
+    if case == "unfilled-entry":
+        write_order(config, broker_status="accepted")
+        write_order(config, kind="refresh", order_kind=None, written_at="2026-06-02T14:00:00Z",
+                    broker_status="canceled", filled_qty=0.0)
+    elif case == "sell-close":
+        write_order(config, client_order_id="2026-06-01-us-NVDA-close-1", order_kind="close", tif="day",
+                    broker_status="accepted")
+    elif case == "open-legs":
+        cid, run_id = _write_entry(config, date_iso="2026-06-01", entry_at="2026-06-01T18:00:00Z",
+                                   entry_price=100.0, entry_qty=10.0)
+        _write_leg(config, cid, run_id, "stop", written_at="2026-06-02T13:00:00Z", status="held")
+    else:
+        write_order(config, broker_status="accepted")
+        write_order(config, kind="refresh", order_kind=None, written_at="2026-06-02T14:00:00Z",
+                    broker_status="canceled", filled_qty=4.0, filled_avg_price=100.0)
+    outcome = {
+        "run_id": "2026-06-01-us-NVDA-brief-1",
+        "settled_at": "2026-07-01T00:00:00Z",
+        "returns": {"d1": 0.01, "d5": 0.02, "d20": 0.03},
+        "benchmark_returns": {"d1": 0.0, "d5": 0.0, "d20": 0.0},
+        "plan_replay": None,
+        "paper": None,
+    }
+    with open(config.ledger_dir / "outcomes.jsonl", "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(outcome) + "\n")
+    fetcher = FakeBars({"NVDA": NVDA_BARS, "SPY": SPY_BARS})
+    run(config, fetcher, now=datetime(2026, 7, 10, tzinfo=timezone.utc))
+    if case in ("unfilled-entry", "sell-close"):
+        assert fetcher.calls == []
+    else:
+        assert fetcher.calls  # a position exists: its exit is still to come
+
+
+@pytest.mark.unit
+def test_paper_counts_a_canceled_entrys_partial_fill(tmp_path):
+    """A SELL canceled a partly filled entry: the filled shares are a position
+    and its close realizes them."""
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan=BUY_PLAN, plan_valid=True)
+    write_order(config, broker_status="accepted")
+    write_order(config, kind="refresh", order_kind=None, written_at="2026-06-01T18:00:00Z",
+                broker_status="canceled", filled_qty=4.0, filled_avg_price=100.0)
+    close = {"run_id": "2026-06-02-us-NVDA-brief-1", "client_order_id": "2026-06-02-us-NVDA-close-1"}
+    write_order(config, order_kind="close", tif="day", written_at="2026-06-02T15:00:00Z", **close)
+    write_order(config, kind="refresh", order_kind=None, written_at="2026-06-02T20:30:00Z", broker_status="filled",
+                filled_avg_price=105.0, filled_qty=4.0, **close)
+    run(config, FakeBars({"NVDA": NVDA_BARS, "SPY": SPY_BARS}))
+    (record,) = read_outcomes(config)
+    assert record.paper.realized_pnl == pytest.approx(20.0) and record.paper.closed is True
+
+
 # ---------------------------------------------------------------------------
 # Plan replay matrix (BUY + plan_valid only; bars strictly after decided_at)
 # ---------------------------------------------------------------------------
@@ -829,6 +890,98 @@ def test_paper_not_duplicated_onto_the_closing_sell_run(tmp_path):
     assert buy.paper.realized_pnl == pytest.approx(100.0)
     sell = by_run["2026-06-05-us-NVDA-brief-1"]
     assert sell.paper is None  # its own date's entry never filled
+
+
+def _write_entry(config, *, date_iso, entry_at, entry_price, entry_qty):
+    entry_cid = f"{date_iso}-us-NVDA-entry"
+    run_id = f"{date_iso}-us-NVDA-brief-1"
+    write_order(config, run_id=run_id, client_order_id=entry_cid,
+                written_at=f"{date_iso}T14:00:00Z", broker_status="accepted")
+    write_order(config, run_id=run_id, client_order_id=entry_cid, kind="refresh", order_kind=None,
+                written_at=entry_at, broker_status="filled", filled_avg_price=entry_price,
+                filled_qty=entry_qty)
+    return entry_cid, run_id
+
+
+def _write_leg(config, entry_cid, run_id, leg, *, written_at, status, price=None, qty=0.0):
+    write_order(config, run_id=run_id, client_order_id=f"{entry_cid}-{leg}", kind="refresh",
+                order_kind=None, written_at=written_at, broker_status=status,
+                limit_price=None if leg == "stop" else 110.0, stop_price=90.0 if leg == "stop" else None,
+                target_price=None, filled_avg_price=price, filled_qty=qty)
+
+
+@pytest.mark.unit
+def test_paper_realizes_a_bracket_target_exit(tmp_path):
+    """The broker's own take-profit leg closed the position: no close row
+    exists, and the leg's fill alone realizes the run's P&L and closes it."""
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan=BUY_PLAN, plan_valid=True)
+    cid, run_id = _write_entry(config, date_iso="2026-06-01", entry_at="2026-06-01T18:00:00Z",
+                               entry_price=100.0, entry_qty=10.0)
+    _write_leg(config, cid, run_id, "target", written_at="2026-06-03T13:00:00Z", status="filled",
+               price=110.2, qty=10.0)
+    _write_leg(config, cid, run_id, "stop", written_at="2026-06-03T13:00:00Z", status="canceled")
+    run(config, FakeBars({"NVDA": NVDA_BARS, "SPY": SPY_BARS}))
+    (record,) = read_outcomes(config)
+    assert record.paper.realized_pnl == pytest.approx((110.2 - 100.0) * 10.0)
+    assert record.paper.closed is True
+
+
+@pytest.mark.unit
+def test_paper_adds_a_partial_stop_fill_to_a_close(tmp_path):
+    """A stop leg partly filled before a SELL close canceled it: both fills
+    exit the position, never more than its filled quantity."""
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan=BUY_PLAN, plan_valid=True)
+    _write_round_trip(config, date_iso="2026-06-01",
+                      entry_at="2026-06-01T18:00:00Z", entry_price=100.0, entry_qty=10.0,
+                      close_date="2026-06-05", close_at="2026-06-05T20:30:00Z",
+                      close_price=95.0, close_qty=6.0)
+    cid, run_id = "2026-06-01-us-NVDA-entry", "2026-06-01-us-NVDA-brief-1"
+    _write_leg(config, cid, run_id, "stop", written_at="2026-06-05T15:30:00Z", status="canceled",
+               price=90.0, qty=4.0)
+    _write_leg(config, cid, run_id, "target", written_at="2026-06-05T15:30:00Z", status="canceled")
+    run(config, FakeBars({"NVDA": NVDA_BARS, "SPY": SPY_BARS}))
+    (record,) = read_outcomes(config)
+    assert record.paper.realized_pnl == pytest.approx((90.0 - 100.0) * 4.0 + (95.0 - 100.0) * 6.0)
+    assert record.paper.closed is True
+
+
+@pytest.mark.unit
+def test_paper_ties_each_leg_to_its_own_entry(tmp_path):
+    """Legs are tied to their entry by id, not by time: run A's stop leg
+    recorded after run B's entry still exits A, and B's target exits B only."""
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan=BUY_PLAN, plan_valid=True)
+    write_decision(config, date_iso="2026-06-10", decided_at="2026-06-10T12:00:00Z",
+                   decision="BUY", plan=BUY_PLAN, plan_valid=True)
+    a_cid, a_run = _write_entry(config, date_iso="2026-06-01", entry_at="2026-06-01T18:00:00Z",
+                                entry_price=100.0, entry_qty=10.0)
+    b_cid, b_run = _write_entry(config, date_iso="2026-06-10", entry_at="2026-06-10T18:00:00Z",
+                                entry_price=120.0, entry_qty=5.0)
+    _write_leg(config, a_cid, a_run, "stop", written_at="2026-06-11T13:00:00Z", status="filled",
+               price=90.0, qty=10.0)  # first recorded after B's entry (a refresh backfill)
+    _write_leg(config, b_cid, b_run, "target", written_at="2026-06-12T13:00:00Z", status="filled",
+               price=130.0, qty=5.0)
+    run(config, FakeBars({"NVDA": NVDA_BARS, "SPY": SPY_BARS}), now=datetime(2026, 6, 20, tzinfo=timezone.utc))
+    by_run = {record.run_id: record for record in read_outcomes(config)}
+    assert by_run[a_run].paper.realized_pnl == pytest.approx((90.0 - 100.0) * 10.0)
+    assert by_run[a_run].paper.closed is True
+    assert by_run[b_run].paper.realized_pnl == pytest.approx((130.0 - 120.0) * 5.0)
+    assert by_run[b_run].paper.closed is True
+
+
+@pytest.mark.unit
+def test_paper_stays_null_while_the_legs_are_open(tmp_path):
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan=BUY_PLAN, plan_valid=True)
+    cid, run_id = _write_entry(config, date_iso="2026-06-01", entry_at="2026-06-01T18:00:00Z",
+                               entry_price=100.0, entry_qty=10.0)
+    _write_leg(config, cid, run_id, "target", written_at="2026-06-02T13:00:00Z", status="new")
+    _write_leg(config, cid, run_id, "stop", written_at="2026-06-02T13:00:00Z", status="held")
+    run(config, FakeBars({"NVDA": NVDA_BARS, "SPY": SPY_BARS}))
+    (record,) = read_outcomes(config)
+    assert record.paper is None
 
 
 @pytest.mark.unit

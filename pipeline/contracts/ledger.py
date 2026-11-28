@@ -57,6 +57,10 @@ Trigger = Literal["core", "catalyst", "manual"]
 GateVerdict = Literal["pass", "warn", "fail", "missing"]
 OrderRowKind = Literal["intent", "submitted", "skip", "cancel", "refresh"]
 OrderKind = Literal["bracket", "close"]
+#: An entry's protective legs: the broker mints them, the adapter's refresh
+#: records them under ``<entry id>-stop`` / ``<entry id>-target``.
+BRACKET_LEGS = ("stop", "target")
+BRACKET_LEG_CID_RE = re.compile(r"-entry-(?:stop|target)$")
 
 # ---------------------------------------------------------------------------
 # TradePlan
@@ -320,6 +324,9 @@ class OrderRecord(ContractModel):
                 f"kind={self.kind!r} rows must carry order_kind=null, "
                 f"not {self.order_kind!r}"
             )
+        # Contract "Bracket legs": the broker mints them — only refresh records them.
+        if BRACKET_LEG_CID_RE.search(self.client_order_id) and self.kind != "refresh":
+            errors.append(f"bracket leg id {self.client_order_id!r} on a kind={self.kind!r} row")
         if errors:
             raise ValueError("; ".join(errors))
         return self

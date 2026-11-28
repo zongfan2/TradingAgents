@@ -88,6 +88,7 @@ from pipeline.common import (
 )
 from pipeline.config import PipelineConfig, load_config
 from pipeline.contracts.ledger import (
+    BRACKET_LEGS,
     NEXT_SESSION_MAX_DAYS,
     DecisionRecord,
     OpenOrderLeg,
@@ -290,6 +291,8 @@ class AlpacaBroker(Protocol):
 
     def get_order_by_client_id(self, client_order_id: str) -> BrokerOrder | None: ...
 
+    def get_order_legs(self, order_id: str) -> tuple[BrokerOrder, ...]: ...
+
     def submit_order(self, spec: OrderSpec) -> BrokerOrder: ...
 
     def cancel_order(self, order_id: str) -> None: ...
@@ -405,6 +408,14 @@ class AlpacaPaperBroker:
                 return None
             raise
         return self._convert_order(order)
+
+    def get_order_legs(self, order_id: str) -> tuple[BrokerOrder, ...]:
+        """A bracket parent's legs, from the nested order (the by-client-id
+        lookup does not promise them)."""
+        from alpaca.trading.requests import GetOrderByIdRequest
+
+        order = self._trading.get_order_by_id(order_id, GetOrderByIdRequest(nested=True))
+        return self._convert_order(order).legs
 
     def submit_order(self, spec: OrderSpec) -> BrokerOrder:
         from alpaca.trading.enums import OrderClass, OrderSide, TimeInForce
@@ -605,6 +616,28 @@ def entry_client_id(date_iso: str, session: str, ticker: str) -> str:
 def close_client_id(date_iso: str, session: str, ticker: str, attempt: int) -> str:
     """Contract-verbatim close id: ``<date>-<session>-<ticker>-close-<attempt>``."""
     return f"{date_iso}-{session}-{ticker}-close-{attempt}"
+
+
+def bracket_leg_client_id(entry_cid: str, leg: str) -> str:
+    """Ledger id of an entry's protective leg: ``<entry id>-stop`` /
+    ``<entry id>-target`` (contract "Bracket legs")."""
+    return f"{entry_cid}-{leg}"
+
+
+def _leg_name(leg: BrokerOrder) -> str:
+    return "stop" if leg.stop_price is not None else "target"
+
+
+def _legs_settled(states: Mapping[str, dict], entry_cid: str) -> bool:
+    """Every leg the ledger records for the entry is terminal (and one is)."""
+    recorded = [
+        states[cid]["latest"]
+        for cid in (bracket_leg_client_id(entry_cid, leg) for leg in BRACKET_LEGS)
+        if cid in states and states[cid]["latest"] is not None
+    ]
+    return bool(recorded) and all(
+        str(row.get("broker_status") or "").lower() in TERMINAL_STATUSES for row in recorded
+    )
 
 
 def _append_order_row(config: PipelineConfig, fields: Mapping[str, object], clock: Clock) -> dict:
@@ -1644,7 +1677,9 @@ def run_refresh(
     close_resubmit: bool = True,
 ) -> dict:
     """The ``refresh`` entrypoint (R3): refresh rows for every non-terminal
-    order, stale-entry cancels, once-only close re-submission, and the
+    order and for a filled entry's bracket legs until they are all terminal
+    (the broker mints the legs — the ledger records them under the entry's
+    leg ids), stale-entry cancels, once-only close re-submission, and the
     ``positions.json`` atomic rewrite from live broker state. Never submits
     new entries.
 
@@ -1743,6 +1778,72 @@ def run_refresh(
             alerts.append(
                 {"kind": status, "ticker": sub.get("ticker"), "client_order_id": cid}
             )
+
+    # -- bracket legs: a filled entry's exits (contract "Bracket legs") -----
+    for cid in sorted(states):
+        sub = states[cid]["submitted"]
+        if sub is None or sub.get("order_kind") != "bracket":
+            continue
+        parent = fresh.get(cid)
+        filled = parent.filled_qty if parent is not None else (states[cid]["latest"] or sub).get("filled_qty")
+        if not filled or _legs_settled(states, cid):
+            continue  # no position yet, or its exits are all recorded
+        try:
+            if parent is None:
+                parent = broker.get_order_by_client_id(cid)
+            legs = broker.get_order_legs(parent.order_id) if parent is not None else ()
+        except Exception as exc:  # R4: one order never aborts the pass
+            logger.warning("bracket legs unavailable for %s: %s", cid, _one_line(exc))
+            counters["errors"] += 1
+            continue
+        by_name: dict[str, BrokerOrder] = {}
+        for leg in legs:
+            name = _leg_name(leg)
+            current = by_name.get(name)
+            if current is None or (current.status or "").lower() == "replaced":
+                by_name[name] = leg  # a replaced leg yields to its replacement
+        if not by_name:
+            logger.warning("filled entry %s shows no bracket legs at the broker", cid)
+            continue
+        for name, leg in sorted(by_name.items()):
+            leg_cid = bracket_leg_client_id(cid, name)
+            status = str(leg.status or "").lower()
+            prior = states.get(leg_cid, {}).get("latest")
+            if prior is not None and (
+                str(prior.get("broker_status") or "").lower(),
+                prior.get("qty"),
+                prior.get("filled_qty"),
+                prior.get("filled_avg_price"),
+            ) == (status, leg.qty, leg.filled_qty, leg.filled_avg_price):
+                continue  # unchanged since its last row
+            try:
+                _append_order_row(
+                    config,
+                    {
+                        "run_id": sub.get("run_id"),
+                        "session": sub.get("session"),
+                        "ticker": sub.get("ticker"),
+                        "kind": "refresh",
+                        "dry_run": False,
+                        "reason": None,
+                        "client_order_id": leg_cid,
+                        "order_kind": None,
+                        "tif": leg.tif or None,
+                        "qty": leg.qty,
+                        "limit_price": leg.limit_price,
+                        "stop_price": leg.stop_price,
+                        "target_price": None,
+                        "broker_status": status or None,
+                        "filled_qty": leg.filled_qty,
+                        "filled_avg_price": leg.filled_avg_price,
+                    },
+                    clock,
+                )
+            except Exception as exc:
+                logger.warning("leg row rejected by contract for %s: %s", leg_cid, _one_line(exc))
+                counters["errors"] += 1
+                continue
+            counters["refreshed"] += 1
 
     # -- hygiene 1: cancel stale unfilled entries (never a filled entry) ----
     for cid, order in fresh.items():
