@@ -44,10 +44,10 @@ Outcome rules implemented here (ledger contract, verbatim):
   history, or an entry mid still more than :data:`SCALE_TOLERANCE` off the
   last close before the decision, computes no replay that run (a stored one
   is kept) — never a replay on prices of another scale. On a row settled
-  before split scaling (no execution replay yet), a stored plan replay that
-  matches the scaled replay on no prefix of today's bars after a split is
-  on the wrong scale and is replaced by the verified recompute at any rank
-  (cleared while that is undetermined). The replays run on split-only
+  before split scaling (no execution replay yet), a stored plan replay the
+  unscaled levels gave on some prefix of today's bars, and the scaled
+  replay never did, is on the wrong scale after a split and is replaced by
+  the verified recompute at any rank (cleared while that is undetermined). The replays run on split-only
   OHLC, the returns on the dividend-adjusted close.
 - **Paper block** from the ``orders.jsonl`` join (latest ``written_at`` per
   ``client_order_id``, live rows only): realized paper P&L over filled closes
@@ -562,23 +562,34 @@ def _scale_ok(mid: float, bars: Sequence[DailyBar], decided_at: datetime, hours:
     return abs(mid / reference.close - 1.0) <= SCALE_TOLERANCE
 
 
+def _prefix_states(plan: TradePlan, bars: Sequence[DailyBar], decided_at: datetime, hours: MarketHours,
+                   factor: float) -> set[str | None]:
+    """Every value the plan replay took as the bars grew: the replay on each
+    prefix of ``bars`` (``None`` while undetermined), as canonical JSON."""
+    states: set[str | None] = set()
+    for k in range(1, len(bars) + 1):
+        state = replay_plan(plan, bars[:k], decided_at, hours, factor)
+        states.add(None if state is None else json.dumps(state.model_dump(mode="json"), sort_keys=True))
+    return states
+
+
 def _on_wrong_scale(stored: Mapping | None, plan: TradePlan, bars: Sequence[DailyBar], decided_at: datetime,
                     hours: MarketHours, factor: float) -> bool:
-    """Is ``stored`` — the plan replay of a row settled before split scaling
-    (2026-11-28; it carries no execution replay yet) — off the right scale
-    after a split? A replay stored on the right scale is one state of the
-    scaled replay as the bars grew: it equals the scaled replay on some
-    prefix of today's bars. One that matches no prefix was replayed on other
-    prices — unscaled, as every such row was, on however many bars it had.
-    A truncated fetch on this one backfill run can make a right one look
-    wrong; the demoted replay is not terminal, so a later full fetch heals
-    it."""
+    """Is ``stored`` — the plan replay of a row with no execution replay yet,
+    i.e. settled before split scaling (2026-11-28) — off the right scale
+    after a split? Both must hold: the unscaled levels gave it on some prefix
+    of today's bars (it was replayed unscaled, on however many bars it had),
+    and the scaled replay never took that value (a right-scale replay is one
+    of its states). Either alone is not enough: an empty or gapped read
+    matches no scaled state, and a true stop-first after a forward split is
+    also the unscaled −1 R. Requiring the unscaled match keeps a correct
+    replay on a failed read; a coincidence is left to the never-backwards
+    rule."""
     if stored is None or factor == 1.0:
         return False
-    states = {None if (state := replay_plan(plan, bars[:k], decided_at, hours, factor)) is None
-              else json.dumps(state.model_dump(mode="json"), sort_keys=True)
-              for k in range(1, len(bars) + 1)}
-    return json.dumps(dict(stored), sort_keys=True) not in states
+    key = json.dumps(dict(stored), sort_keys=True)
+    return (key in _prefix_states(plan, bars, decided_at, hours, 1.0)
+            and key not in _prefix_states(plan, bars, decided_at, hours, factor))
 
 
 def _wants_replay(record: DecisionRecord) -> bool:
@@ -752,11 +763,11 @@ def _merge_payloads(computed: dict, existing: dict | None, *, wrong_scale: bool 
     """Computed values win where present; a null never overwrites a stored
     value, and a replay never moves backwards — a transient/partial bars
     fetch must not regress a settled horizon or demote a resolved replay.
-    ``wrong_scale``: the stored plan replay is what the plan's unscaled
-    levels give on these bars after a split (:func:`_on_wrong_scale`), so it
-    is replaced by the verified recompute at any rank — cleared while that
-    is still undetermined. Any other stored replay keeps the never-backwards
-    rule (a truncated fetch must not demote it)."""
+    ``wrong_scale``: the stored plan replay was replayed unscaled after a
+    split and is no state of the scaled replay (:func:`_on_wrong_scale`), so
+    it is replaced by the verified recompute at any rank — cleared while
+    that is still undetermined. Any other stored replay keeps the
+    never-backwards rule (a truncated fetch must not demote it)."""
     if existing is None:
         return computed
     merged: dict = {}
@@ -1004,8 +1015,9 @@ def run_settle(
                 logger.warning("%s: plan levels and bars are on different price scales — no replay",
                                record.run_id)
             else:
-                # Only a row settled before split scaling can hold a wrong-scale
-                # replay: one stored since was scale-checked when it was written.
+                # A row with no execution replay stored is one settled before
+                # split scaling (or one whose order session was not yet
+                # replayable, which the unscaled-match test leaves alone).
                 wrong_scale = (prior_payload is not None and prior_payload["execution_replay"] is None
                                and _on_wrong_scale(prior_payload["plan_replay"], record.plan, bars,
                                                    record.decided_at, hours, factor))

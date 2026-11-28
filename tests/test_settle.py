@@ -911,9 +911,9 @@ def test_the_replays_use_split_only_prices_and_the_returns_the_adjusted_close(tm
 
 @pytest.mark.unit
 def test_a_replay_stored_on_the_right_scale_is_never_demoted_on_a_split(tmp_path):
-    """Only a stored replay the unscaled levels reproduce is on the wrong
-    scale; one stored on the right scale keeps the never-backwards rule, so a
-    truncated fetch cannot demote it."""
+    """A replay stored on the right scale is a state of the scaled replay
+    and keeps the never-backwards rule, so a truncated fetch cannot demote
+    it."""
     config = make_config(tmp_path)
     write_decision(config, decision="BUY", plan=SPLIT_PLAN, plan_valid=True)
     _summary, record = split_run(config, [(SPLIT_DAY, 8.0)])
@@ -983,6 +983,27 @@ def test_a_legacy_replay_on_the_right_scale_survives_its_backfill(tmp_path):
     (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(right) + "\n", encoding="utf-8")
     _summary, record = split_run(config, [(SPLIT_DAY, 8.0)], bars=SPLIT_BARS[:2])  # a truncated fetch
     assert record.plan_replay.entry_hit is True and record.plan_replay.stop_hit_first is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bars", [
+    [],  # the bars read failed while the splits read succeeded
+    [b for b in SPLIT_BARS if b.date != JUN1]  # the entry bar missing from a gapped read
+    + [bar(d.date, 170.0, low=168.0, high=171.0, open_=169.0) for d in weekday_bars(date(2026, 6, 4), [0.0] * 10)],
+])
+def test_a_failed_or_gapped_read_never_clears_a_right_legacy_replay(tmp_path, bars):
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan=SPLIT_PLAN, plan_valid=True)
+    right = {"run_id": "2026-06-01-us-NVDA-brief-1", "settled_at": "2026-06-04T00:00:00Z",
+             "returns": {"d1": 0.039, "d5": None, "d20": None},
+             "benchmark_returns": {"d1": 0.02, "d5": None, "d20": None},
+             "plan_replay": {"entry_hit": True, "stop_hit_first": False, "target_hit_first": True,
+                             "ambiguous": False, "realized_rr": (1377.1 - 1240.0) / (1240.0 - 1145.0)},
+             "paper": None}
+    (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(right) + "\n", encoding="utf-8")
+    later = datetime(2026, 6, 20, tzinfo=timezone.utc)
+    _summary, record = split_run(config, [(SPLIT_DAY, 8.0)], bars=bars, now=later)
+    assert record.plan_replay.target_hit_first is True
 
 
 @pytest.mark.unit
