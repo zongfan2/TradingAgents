@@ -1047,8 +1047,8 @@ def test_an_unknown_execution_replay_never_keeps_a_finished_row_open(tmp_path, c
     assert latest.execution_replay.session_unread and latest.returns.d20 is not None
     assert "2026-06-01-us-NVDA-brief-1: no NVDA bar on 2026-06-01" in caplog.text
     again = FakeBars({"NVDA": nvda, "SPY": spy})
-    run(config, again, now=late)
-    assert again.calls == []  # final: never re-read
+    run(config, again, now=late + settle.UNREAD_RECHECK + timedelta(hours=1))
+    assert again.calls == []  # final after its recheck window: never re-read
 
 
 @pytest.mark.unit
@@ -1135,8 +1135,41 @@ def test_a_legacy_row_with_an_unread_session_is_final_after_its_backfill(tmp_pat
     assert first.calls  # the backfill read
     assert latest_outcome(config).execution_replay.session_unread
     again = FakeBars({"NVDA": nvda, "SPY": spy})
-    run(config, again, now=late)
+    run(config, again, now=late + settle.UNREAD_RECHECK + timedelta(hours=1))
     assert again.calls == []
+
+
+@pytest.mark.unit
+def test_an_unread_session_on_a_backfill_is_rechecked_before_it_is_final(tmp_path):
+    """Review round 17: the backfill reads a weeks-old legacy row once; a
+    vendor hole in that read must not freeze session_unread — it is re-read
+    for UNREAD_RECHECK, healed if the bar returns, final if not."""
+    config = make_config(tmp_path)
+    buy_decision(config)
+    full = weekday_bars(JUN1, [101.0 + i for i in range(25)])
+    full[0] = bar(JUN1, 100.5, low=99.5, open_=100.2)  # the session fills at the 100 limit
+    holed = full[1:]
+    spy = weekday_bars(JUN1, [50.0 + i for i in range(26)])
+    legacy = {"run_id": "2026-06-01-us-NVDA-brief-1", "settled_at": "2026-07-01T00:00:00Z",
+              "returns": {"d1": 101.0 / 100.5 - 1, "d5": None, "d20": None},
+              "benchmark_returns": {"d1": None, "d5": None, "d20": None},
+              "plan_replay": None, "paper": None}
+    day0 = datetime(2026, 7, 10, tzinfo=timezone.utc)
+    for name, healed in (("healed", True), ("final", False)):
+        config = make_config(tmp_path / name)
+        buy_decision(config)
+        (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+        run(config, FakeBars({"NVDA": holed, "SPY": spy}), now=day0)
+        assert latest_outcome(config).execution_replay.session_unread
+        second = FakeBars({"NVDA": full if healed else holed, "SPY": spy})
+        run(config, second, now=day0 + timedelta(days=1))
+        assert second.calls  # still re-read the day after
+        if healed:
+            assert latest_outcome(config).execution_replay.fill_price == pytest.approx(100.0)
+        else:
+            third = FakeBars({"NVDA": holed, "SPY": spy})
+            run(config, third, now=day0 + settle.UNREAD_RECHECK + timedelta(hours=1))
+            assert third.calls == []  # three days on, unchanged: final
 
 
 @pytest.mark.unit

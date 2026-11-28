@@ -128,6 +128,11 @@ SCALE_TOLERANCE = 0.12
 #: nothing) or the ticker did not trade it (``session_unread``). Fewer, and
 #: the replay waits — a vendor hole may still be repaired.
 EXECUTION_GAP_SESSIONS = 5
+#: A ``session_unread`` verdict is re-read this long after it was written
+#: before the row can be final: the one-time backfill draws it on its first
+#: read (every legacy row is weeks old), and that read may be the one with
+#: the vendor hole.
+UNREAD_RECHECK = timedelta(days=3)
 _CLOSE_CID_RE = re.compile(r"-close-[1-9][0-9]*$")
 _EPS = 1e-9
 
@@ -871,7 +876,8 @@ def _has_content(payload: dict) -> bool:
     )
 
 
-def _fully_settled(record: DecisionRecord, payload: dict, order_rows: list[dict]) -> bool:
+def _fully_settled(record: DecisionRecord, payload: dict, order_rows: list[dict], *,
+                   settled_at: datetime | None = None, now: datetime | None = None) -> bool:
     """True when the stored record can never change again: every horizon
     present on both return series, the replay terminal (exit resolved or
     ambiguous — rank 2 — or the entry window elapsed without entry — rank 0 —
@@ -892,6 +898,10 @@ def _fully_settled(record: DecisionRecord, payload: dict, order_rows: list[dict]
         # before the field existed backfills it, and a failed split read is
         # retried; an unknowable one is stored as ``session_unread``, final.
         return False
+    execution = payload["execution_replay"]
+    if (execution is not None and execution.get("session_unread") and settled_at is not None
+            and now is not None and now - settled_at < UNREAD_RECHECK):
+        return False  # re-read for a few days: the read that drew it may have had the hole
     paper = payload["paper"]
     if paper is not None:
         return bool(paper["closed"])
@@ -1053,7 +1063,8 @@ def run_settle(
             continue
         prior = existing.get(record.run_id)
         prior_payload = _outcome_payload(prior) if prior is not None else None
-        if prior_payload is not None and _fully_settled(record, prior_payload, order_rows):
+        if prior_payload is not None and _fully_settled(record, prior_payload, order_rows,
+                                                        settled_at=prior.settled_at, now=now):
             skipped += 1  # terminal record — nothing can change; skip the fetches
             continue
         due.append((record, prior_payload))
