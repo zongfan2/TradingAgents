@@ -1174,14 +1174,17 @@ def test_an_unread_session_on_a_backfill_is_rechecked_before_it_is_final(tmp_pat
 
 @pytest.mark.unit
 @pytest.mark.parametrize("seconds", [-5, 5])
-def test_a_friday_unread_verdict_is_rechecked_on_the_next_slots_whatever_the_jitter(tmp_path, seconds):
-    """Review round 18: slots run on weekdays; a Friday verdict seen ~72 h
-    later on Monday must still be re-read, on Monday and Tuesday."""
+@pytest.mark.parametrize("slot", [datetime(2026, 7, 10, 9, 30, tzinfo=timezone.utc),  # 05:30 New York
+                                  datetime(2026, 7, 11, 0, 30, tzinfo=timezone.utc)])  # Fri 20:30 New York
+def test_a_friday_unread_verdict_is_rechecked_on_the_next_slots_whatever_the_jitter(tmp_path, seconds, slot):
+    """Review rounds 18 and 19: slots run on the market's weekdays; a Friday
+    verdict seen ~72 h later on Monday must still be re-read, on Monday and
+    Tuesday — for an evening slot too, which falls on the next UTC day."""
     config = make_config(tmp_path)
     buy_decision(config)
     holed = weekday_bars(date(2026, 6, 2), [101.0 + i for i in range(25)])
     spy = weekday_bars(JUN1, [50.0 + i for i in range(26)])
-    friday = datetime(2026, 7, 10, 9, 30, tzinfo=timezone.utc)
+    friday = slot
     run(config, FakeBars({"NVDA": holed, "SPY": spy}), now=friday)
     assert latest_outcome(config).execution_replay.session_unread
     for days in (3, 4):  # Monday, Tuesday
