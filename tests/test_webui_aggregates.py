@@ -286,6 +286,21 @@ def test_derived_execution_details_ignore_bracket_leg_rows():
 
 
 @pytest.mark.unit
+def test_bracket_leg_pattern_matches_the_contract_and_the_module_stays_pipeline_free():
+    """The leg-id pattern is kept local (this module is stdlib-only); it must
+    match the contract module's, and importing it loads no pipeline module."""
+    import subprocess
+    import sys
+
+    from pipeline.contracts.ledger import BRACKET_LEG_CID_RE
+
+    assert ag.BRACKET_LEG_CID_RE.pattern == BRACKET_LEG_CID_RE.pattern
+    probe = "import sys, webui.aggregates; print(sorted(m for m in sys.modules if m.split('.')[0] == 'pipeline'))"
+    out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "[]"
+
+
+@pytest.mark.unit
 def test_pair_selection_latest_complete_attempt_and_dedup():
     pairs, kept = ag.select_latest_complete_pairs(DECISIONS)
     # NVDA has attempts a1 and a2 (both complete) ⇒ a2 selected; AMD has a1;

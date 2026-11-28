@@ -1670,6 +1670,28 @@ def test_refresh_polls_legs_of_an_entry_whose_fill_shows_only_in_its_status(tmp_
 
 
 @pytest.mark.unit
+def test_refresh_records_the_fill_of_an_entry_answered_filled_at_submit(tmp_path):
+    """Review round 2 F1: the submitted row of a submit answered ``filled``
+    carries no fill; refresh re-reads it once, so its price reaches the
+    ledger with its legs, and then leaves it alone."""
+    config = make_config(tmp_path)
+    cid = "2026-08-05-us-NVDA-entry"
+    append_order_row(config, client_order_id=cid, run_id="2026-08-05-us-NVDA-brief-1",
+                     written_at="2026-08-05T13:00:00Z", broker_status="filled")
+    legs = [leg_order("oid-tp", leg="target", status="filled", filled=10, favg=110.0),
+            leg_order("oid-sl", leg="stop", status="canceled")]
+    broker = filled_entry_broker(cid, legs)
+    refresh(config, broker)
+    rows = read_orders(config)
+    assert [(r["client_order_id"], r["broker_status"], r["filled_qty"], r["filled_avg_price"]) for r in rows[1:]] == [
+        (cid, "filled", 10.0, 100.0), (f"{cid}-stop", "canceled", 0.0, None), (f"{cid}-target", "filled", 10.0, 110.0)]
+    assert broker.client_queries == [cid]  # one read serves the fill and the legs
+    again = filled_entry_broker(cid, legs)
+    refresh(config, again)
+    assert again.client_queries == [] and again.leg_queries == []
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("case", ["unknown", "no-legs"])
 def test_refresh_counts_an_entry_whose_exits_cannot_be_read_as_an_error(tmp_path, case):
     """Review round 1 F3: never a silent skip on every pass."""

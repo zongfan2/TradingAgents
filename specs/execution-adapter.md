@@ -163,14 +163,18 @@ included — constructs a broker client.
   session dates in an inclusive date range (S9 spacing, stale-entry age,
   `positions.json` `next_session`).
 - **R3**: `refresh` appends `refresh` rows with current broker status/fills
-  for every non-terminal order (partial fills record `filled_qty` — protective
+  for every non-terminal order, and for a `filled` order whose ledger row
+  carries no fill quantity or price (a submit answered `filled` records none)
+  until its fill is recorded (partial fills record `filled_qty` — protective
   legs follow the broker's own bracket qty adjustment; a `rejected`/`canceled`
   status triggers a notification), records a filled entry's bracket legs
   (ledger contract "Bracket legs": a `refresh` row under `<entry id>-stop` /
   `<entry id>-target` whenever a leg's status or fill changes, polled through
   the nested parent order until both legs are recorded terminal; leg rows
   count in `refreshed`; a failed leg read, an entry unknown at the broker or
-  one showing no legs count in `errors`), performs the two
+  one showing no legs count in the summary's `errors` — the execute job's
+  refresh maps them to `warn`, settle's pre-market refresh reads only the
+  exit code), performs the two
   hygiene duties above
   (stale entry cancels, close re-submission), rewrites the `positions.json`
   snapshot from live broker state (ledger contract), and never submits new

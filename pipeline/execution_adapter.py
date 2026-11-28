@@ -1684,7 +1684,9 @@ def run_refresh(
     close_resubmit: bool = True,
 ) -> dict:
     """The ``refresh`` entrypoint (R3): refresh rows for every non-terminal
-    order and for a filled entry's bracket legs until they are all terminal
+    order (and a ``filled`` one whose fill the ledger lacks — a submit answered
+    ``filled`` records none) and for a filled entry's bracket legs until both
+    are terminal
     (the broker mints the legs — the ledger records them under the entry's
     leg ids), stale-entry cancels, once-only close re-submission, and the
     ``positions.json`` atomic rewrite from live broker state. Never submits
@@ -1737,9 +1739,12 @@ def run_refresh(
         sub = info["submitted"]
         if sub is None:
             continue  # dangling intents are submit's recovery duty (S4)
-        last_status = str((info["latest"] or sub).get("broker_status") or "").lower()
-        if last_status in TERMINAL_STATUSES:
-            continue
+        last = info["latest"] or sub
+        last_status = str(last.get("broker_status") or "").lower()
+        if last_status in TERMINAL_STATUSES and not (
+            last_status == "filled" and (not last.get("filled_qty") or last.get("filled_avg_price") is None)
+        ):
+            continue  # final — a "filled" answer is re-read once for its fill (a submit records none)
         try:
             order = broker.get_order_by_client_id(cid)
         except Exception as exc:  # R4: one order never aborts the pass
@@ -1812,8 +1817,8 @@ def run_refresh(
             if current is None or (current.status or "").lower() == "replaced":
                 by_name[name] = leg  # a replaced leg yields to its replacement
         if parent is None or not by_name:
-            # Its exits cannot be read: an error on every pass (the slot shows
-            # it) until the broker answers — never a silent skip.
+            # Its exits cannot be read: an error on every pass until the
+            # broker answers — never a silent skip.
             logger.warning("filled entry %s: %s", cid,
                            "unknown at the broker" if parent is None else "no bracket legs at the broker")
             counters["errors"] += 1

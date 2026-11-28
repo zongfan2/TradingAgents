@@ -29,16 +29,19 @@ Row semantics implemented here, straight from the contract:
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-
-from pipeline.contracts.ledger import BRACKET_LEG_CID_RE
 
 HORIZONS = ("d1", "d5", "d20")
 ARMS = ("brief", "feeds")
 
 #: Broker states that make a submitted order count as a fill (contract join rule).
 FILL_STATUSES = frozenset({"filled", "partially_filled"})
+
+#: Contract "Bracket legs" ids (``<entry id>-stop`` / ``-target``) — the
+#: contract module's pattern, kept local so this module stays stdlib-only.
+BRACKET_LEG_CID_RE = re.compile(r"-entry-(?:stop|target)$")
 
 #: Contract "Statistical caveats" — rendered WITH the numbers, never buried.
 CAVEATS = (

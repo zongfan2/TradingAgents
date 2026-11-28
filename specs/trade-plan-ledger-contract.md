@@ -156,7 +156,8 @@ resolves to the full configuration that produced the run.
   quantity or fill differs from its latest recorded row, and the entry stops
   being polled once both legs are recorded terminal (`filled`, `canceled`,
   `rejected`, `expired`). An entry the broker cannot return, or that shows no
-  legs, counts as an error on every pass (the slot shows it) until it does.
+  legs, counts in the refresh summary's `errors` on every pass until it does
+  (the execute job's refresh shows it as `warn`; execution adapter R3).
   A leg id appears on `refresh` rows only. Readers that join orders by
   `run_id` must not treat leg rows as the entry: its derived *filled* state
   is unchanged (its legs exist only after it filled), and its fill details
