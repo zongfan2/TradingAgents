@@ -1,7 +1,13 @@
 """Append-only markdown decision log for TradingAgents."""
 
 import re
+from contextlib import contextmanager
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - a host without fcntl writes unlocked
+    fcntl = None
 
 from tradingagents.agents.utils.rating import parse_rating
 
@@ -36,17 +42,18 @@ class TradingMemoryLog:
         """Append pending entry at end of propagate(). No LLM call."""
         if not self._log_path:
             return
-        # Idempotency guard: fast raw-text scan instead of full parse
-        if self._log_path.exists():
-            raw = self._log_path.read_text(encoding="utf-8")
-            for line in raw.splitlines():
-                if line.startswith(f"[{trade_date} | {ticker} |") and line.endswith("| pending]"):
-                    return
-        rating = parse_rating(final_trade_decision)
-        tag = f"[{trade_date} | {ticker} | {rating} | pending]"
-        entry = f"{tag}\n\nDECISION:\n{final_trade_decision}{self._SEPARATOR}"
-        with open(self._log_path, "a", encoding="utf-8") as f:
-            f.write(entry)
+        with self._write_lock():
+            # Idempotency guard: fast raw-text scan instead of full parse
+            if self._log_path.exists():
+                raw = self._log_path.read_text(encoding="utf-8")
+                for line in raw.splitlines():
+                    if line.startswith(f"[{trade_date} | {ticker} |") and line.endswith("| pending]"):
+                        return
+            rating = parse_rating(final_trade_decision)
+            tag = f"[{trade_date} | {ticker} | {rating} | pending]"
+            entry = f"{tag}\n\nDECISION:\n{final_trade_decision}{self._SEPARATOR}"
+            with open(self._log_path, "a", encoding="utf-8") as f:
+                f.write(entry)
 
     # --- Read path (Phase A) ---
 
@@ -109,9 +116,26 @@ class TradingMemoryLog:
 
         Finds the first pending entry matching (trade_date, ticker), updates
         its tag with return figures, and appends a REFLECTION section.  Uses
-        a temp-file + os.replace() so a crash mid-write never corrupts the log.
+        a temp-file + os.replace() so a crash mid-write never corrupts the log,
+        under the write lock so an entry appended meanwhile is never dropped.
         """
-        if not self._log_path or not self._log_path.exists():
+        if not self._log_path:
+            return
+        with self._write_lock():
+            self._update_with_outcome_locked(
+                ticker, trade_date, raw_return, alpha_return, holding_days, reflection
+            )
+
+    def _update_with_outcome_locked(
+        self,
+        ticker: str,
+        trade_date: str,
+        raw_return: float,
+        alpha_return: float,
+        holding_days: int,
+        reflection: str,
+    ) -> None:
+        if not self._log_path.exists():
             return
 
         text = self._log_path.read_text(encoding="utf-8")
@@ -162,12 +186,19 @@ class TradingMemoryLog:
         tmp_path.replace(self._log_path)
 
     def batch_update_with_outcomes(self, updates: list[dict]) -> None:
-        """Apply multiple outcome updates in a single read + atomic write.
+        """Apply multiple outcome updates in a single read + atomic write,
+        under the write lock (see :meth:`update_with_outcome`).
 
         Each element of updates must have keys: ticker, trade_date,
         raw_return, alpha_return, holding_days, reflection.
         """
-        if not self._log_path or not self._log_path.exists() or not updates:
+        if not self._log_path or not updates:
+            return
+        with self._write_lock():
+            self._batch_update_locked(updates)
+
+    def _batch_update_locked(self, updates: list[dict]) -> None:
+        if not self._log_path.exists():
             return
 
         text = self._log_path.read_text(encoding="utf-8")
@@ -216,6 +247,22 @@ class TradingMemoryLog:
         tmp_path.replace(self._log_path)
 
     # --- Helpers ---
+
+    @contextmanager
+    def _write_lock(self):
+        """Exclusive cross-process lock for one write operation, on the
+        sidecar ``<log>.lock`` — the atomic replace swaps the log's inode, so
+        a lock on the log itself would not exclude the next writer."""
+        if fcntl is None:
+            yield
+            return
+        lock_path = self._log_path.with_name(self._log_path.name + ".lock")
+        with open(lock_path, "a", encoding="utf-8") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
     def _apply_rotation(self, blocks: list[str]) -> list[str]:
         """Drop oldest resolved blocks when their count exceeds max_entries.

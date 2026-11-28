@@ -1,5 +1,8 @@
 """Tests for TradingMemoryLog — storage, deferred reflection, PM injection, legacy removal."""
 
+import fcntl
+import threading
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -383,6 +386,92 @@ class TestTradingMemoryLogCore:
 # ---------------------------------------------------------------------------
 # Deferred reflection: update_with_outcome, Reflector, _fetch_returns
 # ---------------------------------------------------------------------------
+
+class TestWriteLock:
+    """specs/analysis-runner.md "Memory-log writes": concurrent ticker jobs of
+    one arm share its log; every write path holds an exclusive flock on the
+    sidecar ``<log>.lock``; reads take none."""
+
+    @staticmethod
+    @contextmanager
+    def _held(path):
+        with open(str(path) + ".lock", "a", encoding="utf-8") as holder:
+            fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("op", ["store", "update", "batch"])
+    def test_each_write_path_waits_for_the_lock(self, tmp_path, op):
+        log = make_log(tmp_path)
+        log.store_decision("NVDA", "2026-01-05", DECISION_BUY)
+        path = tmp_path / "trading_memory.md"
+        before = path.read_text(encoding="utf-8")
+        update = {"ticker": "NVDA", "trade_date": "2026-01-05", "raw_return": 0.05,
+                  "alpha_return": 0.01, "holding_days": 5, "reflection": "Lesson."}
+        call = {
+            "store": lambda: log.store_decision("AAPL", "2026-01-06", DECISION_SELL),
+            "update": lambda: log.update_with_outcome(**update),
+            "batch": lambda: log.batch_update_with_outcomes([update]),
+        }[op]
+        worker = threading.Thread(target=call)
+        with self._held(path):
+            worker.start()
+            worker.join(0.3)
+            assert worker.is_alive()  # blocked on the lock
+            assert path.read_text(encoding="utf-8") == before
+        worker.join(5)
+        assert not worker.is_alive()
+        assert path.read_text(encoding="utf-8") != before
+
+    @pytest.mark.unit
+    def test_reads_never_wait_for_the_lock(self, tmp_path):
+        log = make_log(tmp_path)
+        _resolve_entry(log, "NVDA", "2026-01-05", DECISION_BUY)
+        result = {}
+        reader = threading.Thread(target=lambda: result.update(ctx=log.get_past_context("NVDA")))
+        with self._held(tmp_path / "trading_memory.md"):
+            reader.start()
+            reader.join(5)
+            assert not reader.is_alive() and "NVDA" in result["ctx"]
+
+    @pytest.mark.unit
+    def test_concurrent_writers_lose_nothing_and_never_duplicate(self, tmp_path):
+        """The lost update: a replace written from a read taken before another
+        job's append dropped that entry; two jobs could also both pass the
+        pending check and append one entry twice."""
+        seed = make_log(tmp_path)
+        resolved = [f"R{i}" for i in range(12)]
+        for ticker in resolved:
+            seed.store_decision(ticker, "2026-01-05", DECISION_BUY)
+        appended = [f"A{i}" for i in range(12)]
+        logs = [make_log(tmp_path) for _ in range(4)]  # one per job, as in separate processes
+        start = threading.Barrier(len(resolved) + len(appended) + 4)
+
+        def run(call):
+            start.wait()
+            call()
+
+        jobs = [lambda t=t, i=i: logs[i % 4].update_with_outcome(t, "2026-01-05", 0.01, 0.0, 5, f"lesson {t}")
+                for i, t in enumerate(resolved)]
+        jobs += [lambda t=t, i=i: logs[i % 4].store_decision(t, "2026-01-06", DECISION_SELL)
+                 for i, t in enumerate(appended)]
+        jobs += [lambda i=i: logs[i].store_decision("DUP", "2026-01-07", DECISION_BUY) for i in range(4)]
+        threads = [threading.Thread(target=run, args=(job,)) for job in jobs]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        entries = seed.load_entries()
+        by_ticker = {}
+        for entry in entries:
+            by_ticker.setdefault(entry["ticker"], []).append(entry)
+        assert all(not by_ticker[t][0]["pending"] for t in resolved)
+        assert all(len(by_ticker.get(t, [])) == 1 for t in appended)
+        assert len(by_ticker["DUP"]) == 1
+
 
 class TestDeferredReflection:
 

@@ -129,6 +129,17 @@ so the hashes describe what the run actually saw, not what is on disk later.
   the configured limit. Every ledger row is written immediately through the
   existing flock-protected append. Child completion is reported by the
   parent thread, and the final summary is assembled in planned-job order.
+- **Memory-log writes (2026-11-29)**: concurrent ticker jobs of one arm
+  share that arm's `TradingMemoryLog` (`tradingagents/agents/utils/memory.py`,
+  an upstream file this spec changes). Its three write paths —
+  `store_decision` (idempotency check and append), `update_with_outcome` and
+  `batch_update_with_outcomes` (read, rewrite, atomic replace) — each hold an
+  exclusive `flock` on the sidecar `<log>.lock` for the whole operation, so a
+  replace can never drop an entry appended after its read, nor two jobs
+  append the same pending entry. A sidecar, because the replace swaps the
+  log's inode. Reads (`load_entries`, `get_past_context` — the prompt
+  injection) take no lock and are unchanged: the replace is atomic and an
+  append is one small write. A host without `fcntl` writes unlocked, as before.
 - **R1**: runs execute through the existing `TradingAgentsGraph` propagation
   (same code path as `compare/run.py`) with per-arm env/config injection;
   results/memory isolation per arm follows the compare-harness pattern so
