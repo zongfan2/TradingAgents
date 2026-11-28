@@ -193,6 +193,11 @@ staleness around a holiday, never under-report it.
     "entry_hit": true, "stop_hit_first": false,
     "target_hit_first": true, "ambiguous": false, "realized_rr": 0.94
   },
+  "execution_replay": {                                        // same rows as plan_replay; optional
+    "session_date": "2026-08-03", "entry_filled": true, "below_entry_zone": false,
+    "session_unread": false, "session_closed": false, "fill_price": 99.6,
+    "stop_hit_first": false, "target_hit_first": true, "ambiguous": false, "realized_rr": 1.04
+  },
   "paper": {"realized_pnl": 214.7, "closed": true}             // null when run never executed
 }
 ```
@@ -211,7 +216,101 @@ staleness around a holiday, never under-report it.
   first-touch ordering of `stop` vs `targets[0]` on subsequent bars.
   `realized_rr` = (exit − entry) / (entry − stop) with entry = `entry_zone[1]`
   and exit = the first-touched level. Both touched in one bar ⇒
-  `ambiguous: true`, excluded from R:R aggregates.
+  `ambiguous: true`, excluded from R:R aggregates. It measures the plan, not
+  the order: the adapter's order lives one session (2026-11-28: over
+  08-10..11-26, 104 of 116 US brief BUY plans entered on this window, 58 on
+  the order's), so judge execution rules on `execution_replay`.
+- `execution_replay` (added 2026-11-28; absent on older rows until settle
+  backfills them — one read per symbol) replays the order the execution
+  adapter places: a limit at `entry_zone[1]` for **one session only**,
+  never moved to another day (the stale-entry cancel takes it after one
+  trading day). For a run decided before its own date's open (147 of the
+  150 US BUY plans to 2026-11-28) that session is the run's `date`, when
+  the 09:45 submit runs; the adapter's market-day guard places nothing on a
+  closed day, so a holiday run (2026-09-07; cn 09-25, 10-01: 18 BUY rows
+  to 2026-11-28) is never replayed on the next session — nor is a run
+  dated on a day neither series shows, whenever it was decided. A run
+  decided after its date's open is replayed on the first session opening
+  at/after `decided_at` that either series shows, once the benchmark shows
+  one (a failed or stale benchmark read waits) — a counterfactual for a
+  same-day submission (inline step 7, a manual `submit --execute`), which a
+  daily bar cannot replay. The ticker's bar for the session proves it
+  traded. Without it: a stored execution replay is never rewritten (a gap
+  in a later read is not news) — except a stored `session_closed`, whose
+  session is derived afresh on each recheck (it was inferred from both
+  series missing the date: a healed read that shows the date replays a
+  post-open run on the next session, and one with only the benchmark back
+  turns it into `session_unread`) — and the verdict waits — a missing bar may
+  be a vendor hole — until the benchmark (the calendar) has printed 5
+  sessions past the order's; then no benchmark bar for it either ⇒
+  `session_closed: true` — a closed day, the order placed nothing (so a
+  fill rate can leave it out); else ⇒ `session_unread: true` (a suspension,
+  a delisting or a vendor hole) — unknown. Both are unfilled with no S8a
+  verdict, and final once 3 weekdays have passed since written
+  with nothing changing — counted in the session's local dates, as the
+  slots run on its weekdays,
+  so every verdict is re-read on at least two slots: the one-time backfill
+  draws it on its first read (every legacy row is weeks old), and a vendor
+  hole in that one read gets those slots to heal. Each is logged with the run. An empty
+  ticker read (a failed or unparsable fetch) is no evidence: no execution
+  replay that run. `session_date` records the session the replay modelled; every later
+  recompute keeps it (a `session_closed` one excepted, as above), so no
+  later read can move a traded or unread order to another day.
+  The first inference is final: a post-open run whose first replayable
+  read misses the true next session in both series (one vendor hole across
+  both) is pinned to the session after it — an accepted limit (3 of 150 US
+  BUY plans are post-open). On the order session's bar: an open more than
+  S8a's tolerance (1 %) below `entry_zone[0]` ⇒ `below_entry_zone: true`, unfilled. Else
+  open ≤ `entry_zone[1]` ⇒ filled at the open; low ≤ `entry_zone[1]` ⇒
+  filled at the limit; else unfilled. The bracket is live from the fill: on
+  the fill bar a stop touch is a stop, a target touch is a target after an
+  open fill and `ambiguous` after a limit fill (its high may precede the
+  fill), both touched is `ambiguous`, and a fill at or below the stop (an
+  open within S8a's 1 % but under a stop that close) is a stop exiting at
+  the fill (R 0); on later bars an open through a level exits at the open,
+  then first touch as in `plan_replay`. `fill_price` is
+  on the plan's price scale; `realized_rr` = (exit − fill) /
+  (`entry_zone[1]` − stop), the sizing's risk unit, null until a stop or
+  target exit. The daily bar stands in for the 09:45 New York quote the
+  adapter checks and fills at (2026-11-06 MSFT: open 524.68, filled
+  530.26), so a gap day's fill can be off by the first 15 minutes' move.
+  Rule filters on top of the order (S5 eval gates, S8c, S9 maintain) are
+  the reader's to apply.
+- **Price scale** (both replays): plan levels are the decision day's
+  prices, so the replays run on split-adjusted, **not dividend-adjusted**
+  OHLC (a later dividend lowering past highs and lows flipped a 10-16 MSFT
+  target into a stop on a re-settle), and the levels are divided by the
+  ratio of every split taking effect at a session open after `decided_at`
+  (as the bars' own history lists it); `returns` stay on the dividend-
+  adjusted close (a read with a row lacking one computes no returns that
+  run — the stored ones stand, never re-based onto the raw close). An
+  unreadable split history, or a scaled entry mid more than 12 % off the
+  last close before `decided_at` (the plan validator held it within 10 %:
+  a split not listed yet — sure to be caught from 5:4 or 4:5 on, a smaller
+  ratio only when the mid sits near the close), computes no replay that
+  run; a stored one is kept — never a replay on prices of another scale
+  (2026-11-20: SNDK's 8:1 split had turned a +1.44 R target into a −1.0 R
+  stop). A replay stored unscaled before this rule is corrected by the
+  usual merge — a recompute wins when it ranks at least as high — and a
+  wrong-scale value whose correct replay ranks lower would stay. The
+  population of such rows is fixed (every replay since is split-scaled): a
+  dry run of the backfill on the 2026-11-28 ledger found exactly one, SNDK
+  10-26, whose correct target-first ranks with its wrong stop-first, so it
+  is corrected; no row needs more. A replay never moves backwards. A row
+  is final once its returns, plan replay and paper block are, and its
+  execution replay is resolved, unfilled or `session_unread`; a null one
+  is not computed yet — a row written before the field existed backfills
+  it, a failed split read is retried. A BUY row whose replays stay
+  unverifiable (splits unreadable, or the scale check failing on every
+  run) is never final and is re-read on every run with a warning, as it
+  always was for the plan replay; the 2026-11-28 backfill left none (239 of
+  239 replayed). The one-time backfill
+  recomputes both replays on these bars, so a stored `plan_replay` can
+  change where it was computed on another scale; it re-reads the row's
+  returns too, which merge as on any settle run (computed values win), so a
+  vendor revision since the first settle lands then (a dry run on the
+  2026-11-28 ledger: 1 plan replay changed — SNDK's — and 2 cn benchmark d20
+  values; the rest float noise).
 
 ## A/B aggregate definitions (computed on demand — by the webui/report script — never stored)
 

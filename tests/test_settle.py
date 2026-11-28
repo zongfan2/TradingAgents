@@ -205,6 +205,13 @@ def run(config, fetcher, *, session="us", now=NOW_LATE, refresh=None, slot_date=
     return summary, refresh
 
 
+def latest_outcome(config):
+    """The current record: the greatest settled_at, a later row winning a
+    tie (as read_latest_outcomes reads it)."""
+    rows = read_outcomes(config)
+    return max(enumerate(rows), key=lambda item: (item[1].settled_at, item[0]))[1]
+
+
 def read_outcomes(config):
     """Every appended row, contract-validated, in physical order."""
     path = config.ledger_dir / "outcomes.jsonl"
@@ -424,7 +431,7 @@ def test_replay_entry_undetermined_until_window_elapses(tmp_path):
     # Once the whole window has elapsed, the no-entry verdict lands and the
     # merge advances the stored null replay.
     run(config, fetcher, now=NOW_LATE)
-    latest = max(read_outcomes(config), key=lambda r: r.settled_at)
+    latest = latest_outcome(config)
     assert latest.plan_replay is not None
     assert latest.plan_replay.entry_hit is False
 
@@ -552,6 +559,934 @@ def test_replay_excludes_the_bar_containing_decided_at(tmp_path):
     (record,) = read_outcomes(config)
     assert record.plan_replay.entry_hit is False
     assert record.returns.d1 == pytest.approx(102.0 / 101.0 - 1)
+
+
+# ---------------------------------------------------------------------------
+# Split scale (2026-11-20: SNDK's 8:1 split turned a +1.44 R target into a
+# −1.0 R stop once Yahoo's bars were adjusted and the plan's were not)
+# ---------------------------------------------------------------------------
+
+#: The ledger's 2026-10-26 SNDK plan, decided pre-open on JUN1 here.
+SPLIT_PLAN = {**BUY_PLAN, "entry_zone": [1210.0, 1240.0], "stop": 1145.0, "targets": [1377.1, 1441.09],
+              "horizon_days": 10}
+#: Yahoo's series after the 8:1 split: every earlier bar divided by 8 (raw ≈
+#: 1255, 1305, 1405), and no bar at all from the split day on.
+SPLIT_BARS = [
+    bar(JUN1, 156.95, low=153.62, high=160.98, open_=156.49),
+    bar(date(2026, 6, 2), 163.10, low=157.38, high=164.50, open_=158.49),
+    bar(date(2026, 6, 3), 175.60, low=167.98, high=176.06, open_=169.57),
+]
+SPLIT_DAY = date(2026, 6, 8)
+
+
+def split_run(config, splits, *, bars=SPLIT_BARS, now=NOW_LATE):
+    fetcher = FakeBars({"NVDA": bars, "SPY": SPY_BARS})
+    summary = settle.run_settle(config=config, session="us", bars_fetcher=fetcher, refresh_runner=FakeRefresh(),
+                                clock=lambda: now, splits_fetcher=lambda symbol, start, end: splits)
+    return summary, latest_outcome(config)
+
+
+@pytest.mark.unit
+def test_a_split_after_the_decision_puts_the_plan_on_the_bars_scale(tmp_path):
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan=SPLIT_PLAN, plan_valid=True)
+    _summary, record = split_run(config, [(SPLIT_DAY, 8.0)])
+    assert record.plan_replay.target_hit_first is True
+    assert record.plan_replay.realized_rr == pytest.approx((1377.1 - 1240.0) / (1240.0 - 1145.0))
+    execution = record.execution_replay
+    # It opened at 156.49 × 8 ≈ 1252, above the limit, and filled at 1240 on the way down (the live
+    # order filled at 1239.34); the target printed two sessions later.
+    assert execution.entry_filled and execution.fill_price == pytest.approx(1240.0)
+    assert execution.target_hit_first is True
+    assert execution.realized_rr == pytest.approx((1377.1 - 1240.0) / (1240.0 - 1145.0))
+    assert record.returns.d1 == pytest.approx(163.10 / 156.95 - 1)  # returns are scale-free
+
+
+@pytest.mark.unit
+def test_the_split_scale_corrects_a_stored_replay_of_the_wrong_scale(tmp_path):
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan=SPLIT_PLAN, plan_valid=True)
+    wrong = {"run_id": "2026-06-01-us-NVDA-brief-1", "settled_at": "2026-06-05T00:00:00Z",
+             "returns": {"d1": None, "d5": None, "d20": None},
+             "benchmark_returns": {"d1": None, "d5": None, "d20": None},
+             "plan_replay": {"entry_hit": True, "stop_hit_first": True, "target_hit_first": False,
+                             "ambiguous": False, "realized_rr": -1.0},
+             "paper": None}
+    (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(wrong) + "\n", encoding="utf-8")
+    _summary, record = split_run(config, [(SPLIT_DAY, 8.0)])
+    assert record.plan_replay.target_hit_first is True and record.plan_replay.realized_rr > 0
+
+
+@pytest.mark.unit
+def test_an_unreadable_split_history_or_a_scale_mismatch_computes_no_replay(tmp_path, caplog):
+    import logging
+
+    caplog.set_level(logging.WARNING, logger="pipeline.settle")
+    config = make_config(tmp_path / "unknown")
+    write_decision(config, decision="BUY", plan=SPLIT_PLAN, plan_valid=True)
+    _summary, record = split_run(config, None)  # the split history could not be read
+    assert record.plan_replay is None and record.execution_replay is None
+    assert record.returns.d1 is not None  # returns never wait on splits
+    assert "split history unreadable" in caplog.text
+
+    config = make_config(tmp_path / "unlisted")  # adjusted bars, the split not listed (yet)
+    write_decision(config, decision="BUY", plan=SPLIT_PLAN, plan_valid=True)
+    _summary, record = split_run(config, [])
+    assert record.plan_replay is None and record.execution_replay is None
+    assert "different price scales" in caplog.text
+
+
+@pytest.mark.unit
+def test_split_factor_counts_splits_effective_after_the_decision():
+    hours = settle.market_hours("NVDA")
+    pre_open = datetime(2026, 6, 8, 12, 0, tzinfo=timezone.utc)  # 08:00 New York on the split day
+    after_open = datetime(2026, 6, 8, 15, 0, tzinfo=timezone.utc)
+    splits = [(date(2026, 6, 1), 2.0), (SPLIT_DAY, 8.0), (date(2026, 6, 15), 0.5)]
+    assert settle.split_factor(splits, pre_open, hours) == pytest.approx(8.0 * 0.5)
+    assert settle.split_factor(splits, after_open, hours) == pytest.approx(0.5)
+    assert settle.split_factor([], pre_open, hours) == 1.0
+
+
+@pytest.mark.unit
+def test_the_default_splits_fetcher_reads_splits_on_priceless_rows(monkeypatch):
+    import sys
+    import types
+
+    import pandas as pd
+
+    class FakeTicker:
+        frames = {}
+
+        def __init__(self, symbol):
+            self.symbol = symbol
+
+        def history(self, **kwargs):
+            assert kwargs["actions"] is True
+            frame = self.frames[self.symbol]
+            if isinstance(frame, Exception):
+                raise frame
+            return frame
+
+    index = pd.to_datetime(["2026-11-19", "2026-11-20"]).tz_localize("America/New_York")
+    FakeTicker.frames = {
+        "SNDK": pd.DataFrame({"Open": [101.4, float("nan")], "Stock Splits": [0.0, 8.0]}, index=index),
+        "NVDA": pd.DataFrame({"Open": [1.0, 2.0], "Stock Splits": [0.0, 0.0]}, index=index),
+        "EMPTY": pd.DataFrame(),
+        "DOWN": RuntimeError("rate limited"),
+    }
+    monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(Ticker=FakeTicker))
+    window = (date(2026, 11, 1), date(2026, 11, 28))
+    assert settle.default_splits_fetcher("SNDK", *window) == [(date(2026, 11, 20), 8.0)]
+    assert settle.default_splits_fetcher("NVDA", *window) == []
+    assert settle.default_splits_fetcher("EMPTY", *window) is None
+    assert settle.default_splits_fetcher("DOWN", *window) is None
+
+
+# ---------------------------------------------------------------------------
+# Execution replay: the adapter's one-session order, S8a, fill, bracket
+# (BUY_PLAN: zone 99–100, stop 90, target 110; decided 08:00 NY on JUN1)
+# ---------------------------------------------------------------------------
+
+
+def execution_of(config, bars, *, now=NOW_LATE):
+    run(config, FakeBars({"NVDA": bars, "SPY": SPY_BARS}), now=now)
+    return latest_outcome(config)
+
+
+@pytest.mark.unit
+def test_execution_replay_skips_a_session_opening_below_the_entry_zone(tmp_path):
+    config = make_config(tmp_path)
+    buy_decision(config)
+    record = execution_of(config, [bar(JUN1, 99.0, open_=97.9, high=111.0),  # 97.9 < 99 × 0.99
+                                   bar(date(2026, 6, 2), 112.0, high=113.0)])
+    execution = record.execution_replay
+    assert execution.below_entry_zone and not execution.entry_filled and execution.realized_rr is None
+    assert record.plan_replay.entry_hit  # the plan replay has no S8a
+
+
+@pytest.mark.unit
+def test_execution_replay_orders_for_one_session_only(tmp_path):
+    config = make_config(tmp_path)
+    buy_decision(config)
+    record = execution_of(config, [bar(JUN1, 103.0, low=101.0, open_=102.0),  # never down to 100
+                                   bar(date(2026, 6, 2), 99.5, low=99.0),  # the order was canceled
+                                   bar(date(2026, 6, 3), 111.0, high=112.0)])
+    assert not record.execution_replay.entry_filled and not record.execution_replay.below_entry_zone
+    assert record.plan_replay.target_hit_first  # the plan replay waits horizon_days for its entry
+
+
+@pytest.mark.unit
+def test_execution_replay_fills_at_the_open_and_its_stop_is_live_that_day(tmp_path):
+    config = make_config(tmp_path)
+    buy_decision(config)
+    record = execution_of(config, [bar(JUN1, 92.0, low=89.0, open_=99.5)])
+    execution = record.execution_replay
+    assert execution.fill_price == pytest.approx(99.5) and execution.stop_hit_first
+    assert execution.realized_rr == pytest.approx((90.0 - 99.5) / 10.0)
+    assert record.plan_replay.stop_hit_first is False  # the plan replay never exits on its entry bar
+
+
+@pytest.mark.unit
+def test_execution_replay_limit_fill_with_a_target_touch_that_day_is_ambiguous(tmp_path):
+    config = make_config(tmp_path)
+    buy_decision(config)
+    record = execution_of(config, [bar(JUN1, 104.0, low=99.8, high=111.0, open_=105.0)])
+    execution = record.execution_replay
+    assert execution.fill_price == pytest.approx(100.0) and execution.ambiguous
+    assert execution.realized_rr is None
+
+
+@pytest.mark.unit
+def test_execution_replay_exits_a_gap_through_a_level_at_the_open(tmp_path):
+    config = make_config(tmp_path / "down")
+    buy_decision(config)
+    record = execution_of(config, [bar(JUN1, 100.0, low=99.0, open_=100.0),
+                                   bar(date(2026, 6, 2), 84.0, open_=85.0, high=86.0)])
+    assert record.execution_replay.stop_hit_first
+    assert record.execution_replay.realized_rr == pytest.approx((85.0 - 100.0) / 10.0)  # worse than −1 R
+    assert record.plan_replay.realized_rr == pytest.approx(-1.0)  # the plan replay exits at the level
+
+    config = make_config(tmp_path / "up")
+    buy_decision(config)
+    record = execution_of(config, [bar(JUN1, 100.0, low=99.0, open_=100.0),
+                                   bar(date(2026, 6, 2), 114.0, open_=113.0, low=112.0)])
+    assert record.execution_replay.target_hit_first
+    assert record.execution_replay.realized_rr == pytest.approx((113.0 - 100.0) / 10.0)
+
+
+@pytest.mark.unit
+def test_execution_replay_waits_for_its_exit_and_never_moves_backwards(tmp_path):
+    config = make_config(tmp_path)
+    buy_decision(config)
+    entered = [bar(JUN1, 101.0, low=99.0, open_=100.0)]
+    record = execution_of(config, entered, now=datetime(2026, 6, 2, 0, 0, tzinfo=timezone.utc))
+    assert record.execution_replay.entry_filled and record.execution_replay.realized_rr is None
+    resolved = entered + [bar(date(2026, 6, 2), 108.0, low=95.0, high=111.0)]
+    record = execution_of(config, resolved)
+    assert record.execution_replay.target_hit_first
+    run(config, FakeBars({"NVDA": entered, "SPY": SPY_BARS}))  # a partial fetch: no regression
+    latest = latest_outcome(config)
+    assert latest.execution_replay.target_hit_first
+
+
+@pytest.mark.unit
+def test_execution_replay_is_buy_only(tmp_path):
+    config = make_config(tmp_path)
+    write_decision(config, decision="SELL", plan=SELL_PLAN, plan_valid=True)
+    record = execution_of(config, NVDA_BARS)
+    assert record.execution_replay is None
+
+
+@pytest.mark.unit
+def test_a_record_settled_before_the_execution_replay_backfills_it_once(tmp_path):
+    config = make_config(tmp_path)
+    buy_decision(config)
+    legacy = {"run_id": "2026-06-01-us-NVDA-brief-1", "settled_at": "2026-07-01T00:00:00Z",
+              "returns": {"d1": 0.01, "d5": 0.02, "d20": 0.03},
+              "benchmark_returns": {"d1": 0.0, "d5": 0.0, "d20": 0.0},
+              "plan_replay": {"entry_hit": False, "stop_hit_first": False, "target_hit_first": False,
+                              "ambiguous": False, "realized_rr": None},
+              "paper": None}
+    (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+    later = datetime(2026, 7, 10, tzinfo=timezone.utc)
+    above = weekday_bars(JUN1, [101.0, 102.0, 103.0, 104.0, 105.0, 106.0, 107.0])  # never down to 100
+    fetcher = FakeBars({"NVDA": above, "SPY": SPY_BARS})
+    run(config, fetcher, now=later)
+    assert fetcher.calls  # fetched once for the backfill
+    latest = latest_outcome(config)
+    assert latest.execution_replay is not None and not latest.execution_replay.entry_filled
+    assert latest.returns.d20 == pytest.approx(0.03)  # the stored horizons are kept
+    again = FakeBars({"NVDA": above, "SPY": SPY_BARS})
+    run(config, again, now=later)
+    assert again.calls == []  # terminal now: never refetched
+
+
+@pytest.mark.unit
+def test_each_symbol_is_read_once_from_the_earliest_start_it_needs(tmp_path):
+    config = make_config(tmp_path)
+    buy_decision(config)
+    buy_decision(config, date_iso="2026-06-03", decided_at="2026-06-03T12:00:00Z")
+    fetcher = FakeBars({"NVDA": NVDA_BARS, "SPY": SPY_BARS})
+    run(config, fetcher)
+    assert sorted(fetcher.calls) == [("NVDA", date(2026, 5, 25), date(2026, 6, 12)),
+                                     ("SPY", date(2026, 5, 25), date(2026, 6, 12))]
+    assert len(read_outcomes(config)) == 2
+
+
+@pytest.mark.unit
+def test_a_malformed_plan_valid_buy_settles_its_returns_and_never_stops_the_run(tmp_path):
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan={**BUY_PLAN, "entry_zone": None}, plan_valid=True)
+    write_decision(config, ticker="NVDA", date_iso="2026-06-02", decided_at="2026-06-02T12:00:00Z")
+    summary, _ = run(config, FakeBars({"NVDA": NVDA_BARS, "SPY": SPY_BARS}))
+    assert summary["settled"] == 2
+    bad = next(r for r in read_outcomes(config) if r.run_id.startswith("2026-06-01"))
+    assert bad.plan_replay is None and bad.execution_replay is None and bad.returns.d1 is not None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("ratio", "plan"), [
+    (2.0, BUY_PLAN), (1.5, BUY_PLAN), (1.25, BUY_PLAN), (0.8, BUY_PLAN),
+    # the mid 9.4 % under the 101 close — still plan-valid — and a 5:4 split
+    (1.25, {**BUY_PLAN, "entry_zone": [91.0, 92.0], "stop": 85.0, "targets": [100.0, 110.0]}),
+])
+def test_an_unlisted_small_split_is_caught_by_the_scale_check(tmp_path, ratio, plan):
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan=plan, plan_valid=True)
+    raw = [bar(date(2026, 5, 29), 101.0, low=100.5, high=101.5),  # the close the validator saw
+           bar(JUN1, 101.0, low=99.0, high=102.0, open_=101.0), bar(date(2026, 6, 2), 112.0, high=113.0)]
+    adjusted = [bar(b.date, b.close / ratio, low=b.low / ratio, high=b.high / ratio, open_=b.open / ratio)
+                for b in raw]
+    _summary, record = split_run(config, [], bars=adjusted)
+    assert record.plan_replay is None and record.execution_replay is None
+    if plan is BUY_PLAN:
+        config = make_config(tmp_path / "listed")
+        write_decision(config, decision="BUY", plan=plan, plan_valid=True)
+        _summary, record = split_run(config, [(date(2026, 6, 3), ratio)], bars=adjusted)
+        assert record.plan_replay.target_hit_first and record.execution_replay.target_hit_first
+
+
+@pytest.mark.unit
+def test_the_orders_session_is_never_moved_to_a_later_bar(tmp_path):
+    config = make_config(tmp_path / "hole")  # NVDA printed Jun 3 and 4, not Jun 1: a vendor hole may heal
+    buy_decision(config)
+    late = [bar(date(2026, 6, 3), 100.0, low=99.0, open_=100.0), bar(date(2026, 6, 4), 112.0, high=113.0)]
+    record = execution_of(config, late)
+    assert record.execution_replay.session_unread  # SPY traded Jun 1: unknown, never guessed
+    assert record.plan_replay.target_hit_first  # the plan replay's window spans the gap
+    healed = [bar(JUN1, 101.0, low=99.5, open_=100.0)] + late  # the vendor repaired Jun 1
+    record = execution_of(config, healed, now=datetime(2026, 6, 12, tzinfo=timezone.utc))
+    assert record.execution_replay.entry_filled and record.execution_replay.fill_price == pytest.approx(100.0)
+
+    config = make_config(tmp_path / "early")  # review round 16: a hole with SPY only 2 sessions on waits
+    buy_decision(config)
+    run(config, FakeBars({"NVDA": late, "SPY": SPY_BARS[:3]}), now=datetime(2026, 6, 4, tzinfo=timezone.utc))
+    assert latest_outcome(config).execution_replay is None
+
+    config = make_config(tmp_path / "suspended")  # SPY traded Jun 1, NVDA did not: unread
+    buy_decision(config)
+    later = weekday_bars(date(2026, 6, 2), [104.0, 105.0, 106.0, 107.0, 108.0])
+    record = execution_of(config, later)
+    assert record.execution_replay.session_unread and not record.execution_replay.entry_filled
+
+    config = make_config(tmp_path / "pending")  # no NVDA bar yet at all: the session's bar may follow
+    buy_decision(config)
+    run(config, FakeBars({"NVDA": [bar(date(2026, 5, 29), 101.0)], "SPY": SPY_BARS[:3]}))
+    assert latest_outcome(config).execution_replay is None
+    run(config, FakeBars({"NVDA": [bar(date(2026, 5, 29), 101.0)], "SPY": SPY_BARS}),  # SPY 7 sessions on
+        now=datetime(2026, 6, 12, tzinfo=timezone.utc))
+    assert latest_outcome(config).execution_replay.session_unread  # a delisting: bounded, then final
+
+    config = make_config(tmp_path / "benchmark-gap")  # SPY's series misses Jun 1; NVDA's bar proves it
+    buy_decision(config)
+    nvda = [bar(JUN1, 103.0, low=101.0, open_=102.0), bar(date(2026, 6, 2), 99.5, low=99.0)]
+    run(config, FakeBars({"NVDA": nvda, "SPY": SPY_BARS[1:]}))
+    (record,) = read_outcomes(config)
+    assert not record.execution_replay.entry_filled  # judged on Jun 1, not filled on Jun 2
+    config = make_config(tmp_path / "benchmark-gap-fill")
+    buy_decision(config)
+    run(config, FakeBars({"NVDA": [bar(JUN1, 103.0, low=99.5, open_=102.0)], "SPY": SPY_BARS[1:]}))
+    (record,) = read_outcomes(config)
+    assert record.execution_replay.fill_price == pytest.approx(100.0)  # replayed on Jun 1 as it traded
+
+    config = make_config(tmp_path / "no-calendar")  # a pre-open run's session is its own date
+    buy_decision(config)
+    run(config, FakeBars({"NVDA": nvda, "SPY": []}))
+    (record,) = read_outcomes(config)
+    assert not record.execution_replay.entry_filled and record.plan_replay is not None
+
+    config = make_config(tmp_path / "stale-calendar")  # SPY's series ends before the decision
+    buy_decision(config)
+    stale = [bar(date(2026, 5, 28), 49.0), bar(date(2026, 5, 29), 50.0)]
+    run(config, FakeBars({"NVDA": late, "SPY": stale}))
+    (record,) = read_outcomes(config)
+    assert record.execution_replay is None  # never filled on NVDA's Jun 3 bar
+
+
+@pytest.mark.unit
+def test_the_replays_use_split_only_prices_and_the_returns_the_adjusted_close(tmp_path):
+    """A later dividend lowers every earlier adjusted price; the replays must
+    not see it (2026-11-28: a 10-16 MSFT target became a stop on re-settle)."""
+    config = make_config(tmp_path)
+    buy_decision(config)
+    bars = [settle.DailyBar(JUN1, 100.0, 101.0, 99.5, 100.5, adj_close=99.5),
+            settle.DailyBar(date(2026, 6, 2), 104.0, 110.0, 103.0, 109.0, adj_close=107.9)]
+    record = execution_of(config, bars)
+    assert record.plan_replay.target_hit_first and record.execution_replay.target_hit_first  # high 110 = target
+    assert record.returns.d1 == pytest.approx(107.9 / 99.5 - 1)
+
+
+@pytest.mark.unit
+def test_a_replay_stored_on_the_right_scale_is_never_demoted_on_a_split(tmp_path):
+    """A replay stored on the right scale keeps the never-backwards rule, so
+    a truncated fetch cannot demote it."""
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan=SPLIT_PLAN, plan_valid=True)
+    _summary, record = split_run(config, [(SPLIT_DAY, 8.0)])
+    assert record.plan_replay.target_hit_first and record.execution_replay.target_hit_first
+    _summary, latest = split_run(config, [(SPLIT_DAY, 8.0)], bars=SPLIT_BARS[:2])  # the exit bar dropped
+    assert latest.plan_replay.target_hit_first and latest.execution_replay.target_hit_first
+
+
+@pytest.mark.unit
+def test_a_legacy_replay_on_the_right_scale_survives_its_backfill(tmp_path):
+    """A row replayed before the bars were split-adjusted is on the right
+    scale already and is kept through its backfill."""
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan=SPLIT_PLAN, plan_valid=True)
+    right = {"run_id": "2026-06-01-us-NVDA-brief-1", "settled_at": "2026-06-03T00:00:00Z",
+             "returns": {"d1": None, "d5": None, "d20": None},
+             "benchmark_returns": {"d1": None, "d5": None, "d20": None},
+             "plan_replay": {"entry_hit": True, "stop_hit_first": False, "target_hit_first": False,
+                             "ambiguous": False, "realized_rr": None},  # entered, as after Jun 1–2
+             "paper": None}
+    (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(right) + "\n", encoding="utf-8")
+    _summary, record = split_run(config, [(SPLIT_DAY, 8.0)], bars=SPLIT_BARS[:2])  # a truncated fetch
+    assert record.plan_replay.entry_hit is True and record.plan_replay.stop_hit_first is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bars", [
+    [],  # the bars read failed while the splits read succeeded
+    [b for b in SPLIT_BARS if b.date != JUN1]  # the entry bar missing from a gapped read
+    + [bar(d.date, 170.0, low=168.0, high=171.0, open_=169.0) for d in weekday_bars(date(2026, 6, 4), [0.0] * 10)],
+])
+def test_a_failed_or_gapped_read_never_clears_a_right_legacy_replay(tmp_path, bars):
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan=SPLIT_PLAN, plan_valid=True)
+    right = {"run_id": "2026-06-01-us-NVDA-brief-1", "settled_at": "2026-06-04T00:00:00Z",
+             "returns": {"d1": 0.039, "d5": None, "d20": None},
+             "benchmark_returns": {"d1": 0.02, "d5": None, "d20": None},
+             "plan_replay": {"entry_hit": True, "stop_hit_first": False, "target_hit_first": True,
+                             "ambiguous": False, "realized_rr": (1377.1 - 1240.0) / (1240.0 - 1145.0)},
+             "paper": None}
+    (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(right) + "\n", encoding="utf-8")
+    later = datetime(2026, 6, 20, tzinfo=timezone.utc)
+    _summary, record = split_run(config, [(SPLIT_DAY, 8.0)], bars=bars, now=later)
+    assert record.plan_replay.target_hit_first is True
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("legacy", [False, True])
+def test_a_true_stop_first_survives_a_truncated_fetch_after_a_split(tmp_path, legacy):
+    """Review rounds 4 and 7: a right-scale stop-first after a forward split
+    equals what unscaled levels give (−1 R); nothing second-guesses a stored
+    replay, so the never-backwards rule holds for a legacy row too."""
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan=SPLIT_PLAN, plan_valid=True)
+    stopped = [bar(JUN1, 156.0, low=154.0, high=158.0, open_=157.0),  # fills at the 155 limit
+               bar(date(2026, 6, 2), 150.0, low=148.0, high=156.0, open_=155.0),
+               bar(date(2026, 6, 3), 140.0, low=139.0, high=149.0, open_=146.0)]  # stop 143.1 touched
+    if legacy:
+        row = {"run_id": "2026-06-01-us-NVDA-brief-1", "settled_at": "2026-06-04T00:00:00Z",
+               "returns": {"d1": None, "d5": None, "d20": None},
+               "benchmark_returns": {"d1": None, "d5": None, "d20": None},
+               "plan_replay": {"entry_hit": True, "stop_hit_first": True, "target_hit_first": False,
+                               "ambiguous": False, "realized_rr": -1.0},
+               "paper": None}
+        (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+    else:
+        _summary, record = split_run(config, [(SPLIT_DAY, 8.0)], bars=stopped)
+        assert record.plan_replay.stop_hit_first and record.plan_replay.realized_rr == pytest.approx(-1.0)
+    _summary, latest = split_run(config, [(SPLIT_DAY, 8.0)], bars=stopped[:2])  # the stop bar dropped
+    assert latest.plan_replay.stop_hit_first and latest.plan_replay.realized_rr == pytest.approx(-1.0)
+
+
+@pytest.mark.unit
+def test_a_stored_replay_is_kept_while_the_scale_is_unverified(tmp_path):
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan=SPLIT_PLAN, plan_valid=True)
+    _summary, record = split_run(config, [(SPLIT_DAY, 8.0)])
+    stored = record.plan_replay
+    _summary, latest = split_run(config, [])  # the split no longer listed: the scale check fails
+    assert latest.plan_replay == stored
+
+
+@pytest.mark.unit
+def test_a_run_on_a_market_holiday_places_no_order(tmp_path, caplog):
+    """2026-09-07 (Labor Day) and the cn holidays of 09-25 and 10-01 had BUY
+    runs: the adapter's market-day guard places nothing, so the order is
+    never replayed on the next session, however that session trades."""
+    import logging
+
+    caplog.set_level(logging.WARNING, logger="pipeline.settle")
+    config = make_config(tmp_path / "soon")
+    buy_decision(config, date_iso="2026-05-30", decided_at="2026-05-30T12:00:00Z")  # a Saturday
+    run(config, FakeBars({"NVDA": [bar(JUN1, 99.5, low=99.0, open_=99.8)], "SPY": SPY_BARS[:3]}))
+    record = latest_outcome(config)
+    assert record.execution_replay is None  # SPY printed fewer than 5 sessions since: waits
+    assert "2026-05-30-us-NVDA-brief-1: no market session on 2026-05-30 yet" in caplog.text
+
+    config = make_config(tmp_path / "short-ticker")  # SPY 8 sessions on, NVDA only 1: the calendar decides
+    buy_decision(config, date_iso="2026-05-30", decided_at="2026-05-30T12:00:00Z")
+    record = execution_of(config, [bar(JUN1, 99.5, low=99.0, open_=99.8)])
+    assert not record.execution_replay.entry_filled and not record.execution_replay.session_unread
+
+    config = make_config(tmp_path / "settled")
+    buy_decision(config, date_iso="2026-05-30", decided_at="2026-05-30T12:00:00Z")
+    record = execution_of(config, [bar(JUN1, 99.5, low=99.0, open_=99.8)] + NVDA_BARS[1:])
+    assert record.execution_replay.session_closed and not record.execution_replay.entry_filled
+    assert "2026-05-30-us-NVDA-brief-1: no market session on 2026-05-30 after 5 sessions" in caplog.text
+
+
+@pytest.mark.unit
+def test_an_unknown_execution_replay_never_keeps_a_finished_row_open(tmp_path, caplog):
+    """Review rounds 2, 8, 10 and 11: an execution replay that cannot be
+    known (here NVDA has no bar for its order session) is stored as
+    session_unread, which is final once returns and plan replay are."""
+    import logging
+
+    caplog.set_level(logging.WARNING, logger="pipeline.settle")
+    config = make_config(tmp_path)
+    buy_decision(config)
+    nvda = weekday_bars(date(2026, 6, 2), [101.0 + i for i in range(25)])  # never down to 100; no Jun 1 bar
+    spy = weekday_bars(JUN1, [50.0 + i for i in range(26)])
+    late = datetime(2026, 7, 10, tzinfo=timezone.utc)
+    run(config, FakeBars({"NVDA": nvda, "SPY": spy}), now=late)
+    latest = latest_outcome(config)
+    assert latest.execution_replay.session_unread and latest.returns.d20 is not None
+    assert "2026-06-01-us-NVDA-brief-1: no NVDA bar on 2026-06-01" in caplog.text
+    again = FakeBars({"NVDA": nvda, "SPY": spy})
+    run(config, again, now=late + timedelta(days=5))
+    assert again.calls == []  # final after its recheck window: never re-read
+
+
+@pytest.mark.unit
+def test_the_order_session_after_the_open_holds_against_holes_and_late_records(tmp_path):
+    """Review round 10: a closed-day run decided after its nominal open
+    places nothing; a post-open run takes the first session either series
+    shows; a record decided days after its date replays the session after
+    its decision instead of nothing."""
+    config = make_config(tmp_path / "closed-day")
+    buy_decision(config, date_iso="2026-05-30", decided_at="2026-05-30T15:00:00Z")  # a Saturday, 11:00 NY
+    record = execution_of(config, [bar(JUN1, 99.5, low=99.0, open_=99.8)] + NVDA_BARS[1:])
+    assert not record.execution_replay.entry_filled  # never the Jun 1 fill
+
+    config = make_config(tmp_path / "benchmark-hole")
+    buy_decision(config, decided_at="2026-06-01T15:00:00Z")
+    nvda = [bar(JUN1, 101.0, low=99.0), bar(date(2026, 6, 2), 103.0, low=101.0, open_=102.0),
+            bar(date(2026, 6, 3), 100.0, low=99.0, open_=100.5)]
+    spy = [b for b in SPY_BARS if b.date != date(2026, 6, 2)]
+    run(config, FakeBars({"NVDA": nvda, "SPY": spy}))
+    (record,) = read_outcomes(config)
+    assert not record.execution_replay.entry_filled  # judged on Jun 2, which NVDA printed
+
+    for name, spy in (("no-calendar", []), ("stale-calendar", [bar(date(2026, 5, 29), 50.0)])):
+        config = make_config(tmp_path / name)  # post-open; NVDA lacks Jun 2, and Jun 3 would fill
+        buy_decision(config, decided_at="2026-06-01T15:00:00Z")
+        nvda = [bar(JUN1, 101.0, low=100.5), bar(date(2026, 6, 3), 100.0, low=99.0, open_=100.5)]
+        run(config, FakeBars({"NVDA": nvda, "SPY": spy}))
+        assert latest_outcome(config).execution_replay is None, name  # waits for the calendar
+
+    config = make_config(tmp_path / "pinned")  # review round 13: a re-read missing Jun 2 everywhere
+    buy_decision(config, decided_at="2026-06-01T15:00:00Z")
+    nvda = [bar(JUN1, 101.0, low=100.5), bar(date(2026, 6, 2), 103.0, low=101.0, open_=102.0),
+            bar(date(2026, 6, 3), 100.0, low=99.0, open_=100.0)]
+    run(config, FakeBars({"NVDA": nvda, "SPY": SPY_BARS}), now=datetime(2026, 6, 4, tzinfo=timezone.utc))
+    assert latest_outcome(config).execution_replay.session_date == date(2026, 6, 2)
+    holed = [b for b in nvda if b.date != date(2026, 6, 2)]
+    run(config, FakeBars({"NVDA": holed, "SPY": [b for b in SPY_BARS if b.date != date(2026, 6, 2)]}))
+    pinned = latest_outcome(config).execution_replay
+    assert pinned.session_date == date(2026, 6, 2) and not pinned.entry_filled  # never a Jun 3 fill
+
+    config = make_config(tmp_path / "late-record")
+    buy_decision(config, decided_at="2026-06-03T15:00:00Z")  # dated Jun 1, decided Jun 3 mid-session
+    nvda = [bar(JUN1, 101.0), bar(date(2026, 6, 2), 102.0), bar(date(2026, 6, 3), 101.0),
+            bar(date(2026, 6, 4), 100.0, low=99.0, open_=100.5)]
+    run(config, FakeBars({"NVDA": nvda, "SPY": SPY_BARS}))
+    (record,) = read_outcomes(config)
+    assert record.execution_replay.fill_price == pytest.approx(100.0)  # the Jun 4 session
+
+
+@pytest.mark.unit
+def test_a_failed_split_read_during_the_backfill_is_retried_not_frozen(tmp_path):
+    """Review round 11: a legacy row whose backfill read finds the splits
+    unreadable is appended (its returns moved) with no replays computed;
+    it must stay open, so the next readable run corrects its wrong-scale
+    plan replay and adds the execution replay."""
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan=SPLIT_PLAN, plan_valid=True)
+    wrong = {"run_id": "2026-06-01-us-NVDA-brief-1", "settled_at": "2026-06-05T00:00:00Z",
+             "returns": {"d1": 0.0391, "d5": None, "d20": None},  # float noise against today's 163.10/156.95
+             "benchmark_returns": {"d1": None, "d5": None, "d20": None},
+             "plan_replay": {"entry_hit": True, "stop_hit_first": True, "target_hit_first": False,
+                             "ambiguous": False, "realized_rr": -1.0},
+             "paper": None}
+    (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(wrong) + "\n", encoding="utf-8")
+    _summary, record = split_run(config, None)
+    assert record.plan_replay.stop_hit_first and record.execution_replay is None  # kept, not computed
+    _summary, record = split_run(config, [(SPLIT_DAY, 8.0)])
+    assert record.plan_replay.target_hit_first and record.execution_replay.target_hit_first
+
+
+@pytest.mark.unit
+def test_a_legacy_row_with_an_unread_session_is_final_after_its_backfill(tmp_path):
+    config = make_config(tmp_path)
+    buy_decision(config)
+    nvda = weekday_bars(date(2026, 6, 2), [101.0 + i for i in range(25)])  # no Jun 1 bar
+    spy = weekday_bars(JUN1, [50.0 + i for i in range(26)])
+    late = datetime(2026, 7, 10, tzinfo=timezone.utc)
+    run(config, FakeBars({"NVDA": nvda, "SPY": spy}), now=late)
+    settled = latest_outcome(config).model_dump(mode="json")
+    legacy = {key: value for key, value in settled.items() if key != "execution_replay"}
+    (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+    first = FakeBars({"NVDA": nvda, "SPY": spy})
+    run(config, first, now=late)
+    assert first.calls  # the backfill read
+    assert latest_outcome(config).execution_replay.session_unread
+    again = FakeBars({"NVDA": nvda, "SPY": spy})
+    run(config, again, now=late + timedelta(days=5))
+    assert again.calls == []
+
+
+@pytest.mark.unit
+def test_an_unread_session_on_a_backfill_is_rechecked_before_it_is_final(tmp_path):
+    """Review round 17: the backfill reads a weeks-old legacy row once; a
+    vendor hole in that read must not freeze session_unread — it is re-read
+    for UNREAD_RECHECK_WEEKDAYS, healed if the bar returns, final if not."""
+    config = make_config(tmp_path)
+    buy_decision(config)
+    full = weekday_bars(JUN1, [101.0 + i for i in range(25)])
+    full[0] = bar(JUN1, 100.5, low=99.5, open_=100.2)  # the session fills at the 100 limit
+    holed = full[1:]
+    spy = weekday_bars(JUN1, [50.0 + i for i in range(26)])
+    legacy = {"run_id": "2026-06-01-us-NVDA-brief-1", "settled_at": "2026-07-01T00:00:00Z",
+              "returns": {"d1": 101.0 / 100.5 - 1, "d5": None, "d20": None},
+              "benchmark_returns": {"d1": None, "d5": None, "d20": None},
+              "plan_replay": None, "paper": None}
+    day0 = datetime(2026, 7, 10, tzinfo=timezone.utc)
+    for name, healed in (("healed", True), ("final", False)):
+        config = make_config(tmp_path / name)
+        buy_decision(config)
+        (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+        run(config, FakeBars({"NVDA": holed, "SPY": spy}), now=day0)
+        assert latest_outcome(config).execution_replay.session_unread
+        second = FakeBars({"NVDA": full if healed else holed, "SPY": spy})
+        run(config, second, now=day0 + timedelta(days=1))
+        assert second.calls  # still re-read the day after
+        if healed:
+            assert latest_outcome(config).execution_replay.fill_price == pytest.approx(100.0)
+        else:
+            third = FakeBars({"NVDA": holed, "SPY": spy})
+            run(config, third, now=day0 + timedelta(days=5))  # Friday to Wednesday: 3 weekdays
+            assert third.calls == []  # unchanged: final
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("seconds", [-5, 5])
+@pytest.mark.parametrize("slot", [datetime(2026, 7, 10, 9, 30, tzinfo=timezone.utc),  # 05:30 New York
+                                  datetime(2026, 7, 11, 0, 30, tzinfo=timezone.utc)])  # Fri 20:30 New York
+def test_a_friday_unread_verdict_is_rechecked_on_the_next_slots_whatever_the_jitter(tmp_path, seconds, slot):
+    """Review rounds 18-20: slots run on the session's weekdays; a Friday
+    verdict seen ~72 h later on Monday must still be re-read, on Monday and
+    Tuesday — for an evening slot too (the next UTC day), and for a us-session
+    name on an exchange ahead of New York (BHP.AX, Sydney's Saturday)."""
+    for ticker, bench, decided in (("NVDA", "SPY", "2026-06-01T12:00:00Z"),  # 08:00 New York
+                                   ("BHP.AX", "^AXJO", "2026-05-31T22:00:00Z")):  # 08:00 Sydney
+        config = make_config(tmp_path / ticker)
+        buy_decision(config, ticker=ticker, decided_at=decided)
+        holed = weekday_bars(date(2026, 6, 2), [101.0 + i for i in range(25)])
+        spy = weekday_bars(JUN1, [50.0 + i for i in range(26)])
+        friday = slot
+        run(config, FakeBars({ticker: holed, bench: spy}), now=friday)
+        assert latest_outcome(config).execution_replay.session_unread, ticker
+        for days in (3, 4):  # Monday, Tuesday
+            reread = FakeBars({ticker: holed, bench: spy})
+            run(config, reread, now=friday + timedelta(days=days, seconds=seconds))
+            assert reread.calls, (ticker, days)
+        final = FakeBars({ticker: holed, bench: spy})
+        run(config, final, now=friday + timedelta(days=5, seconds=seconds))  # Wednesday
+        assert final.calls == [], ticker
+
+
+@pytest.mark.unit
+def test_a_closed_day_verdict_on_a_backfill_is_rechecked_too(tmp_path):
+    """Review round 21: a date-wide vendor hole in the one backfill read must
+    not record a real session as closed for good."""
+    config = make_config(tmp_path)
+    buy_decision(config)
+    nvda = weekday_bars(JUN1, [101.0 + i for i in range(25)])
+    nvda[0] = bar(JUN1, 100.5, low=99.5, open_=100.2)  # the session fills at the 100 limit
+    spy = weekday_bars(JUN1, [50.0 + i for i in range(26)])
+    legacy = {"run_id": "2026-06-01-us-NVDA-brief-1", "settled_at": "2026-07-01T00:00:00Z",
+              "returns": {"d1": None, "d5": None, "d20": None},
+              "benchmark_returns": {"d1": None, "d5": None, "d20": None},
+              "plan_replay": None, "paper": None}
+    (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+    friday = datetime(2026, 7, 10, 9, 30, tzinfo=timezone.utc)
+    run(config, FakeBars({"NVDA": nvda[1:], "SPY": spy[1:]}), now=friday)  # Jun 1 missing everywhere
+    assert latest_outcome(config).execution_replay.session_closed
+    healed = FakeBars({"NVDA": nvda, "SPY": spy})
+    run(config, healed, now=friday + timedelta(days=3))  # Monday
+    assert healed.calls and latest_outcome(config).execution_replay.fill_price == pytest.approx(100.0)
+
+
+@pytest.mark.unit
+def test_a_closed_day_verdict_for_a_post_open_run_heals_onto_the_next_session(tmp_path):
+    """Review round 22 (case 1): a run decided after its date's open, whose
+    backfill read missed the date in both series, is recorded closed; a
+    healed recheck must replay it on the next session, not keep the closed
+    verdict because its own date cannot be replayed from a daily bar."""
+    config = make_config(tmp_path)
+    buy_decision(config, decided_at="2026-06-01T15:00:00Z")  # 11:00 New York
+    nvda = weekday_bars(JUN1, [101.0 + i for i in range(25)])
+    nvda[1] = bar(date(2026, 6, 2), 100.5, low=99.5, open_=100.2)  # Jun 2 fills at the 100 limit
+    spy = weekday_bars(JUN1, [50.0 + i for i in range(26)])
+    legacy = {"run_id": "2026-06-01-us-NVDA-brief-1", "settled_at": "2026-07-01T00:00:00Z",
+              "returns": {"d1": None, "d5": None, "d20": None},
+              "benchmark_returns": {"d1": None, "d5": None, "d20": None},
+              "plan_replay": None, "paper": None}
+    (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+    friday = datetime(2026, 7, 10, 9, 30, tzinfo=timezone.utc)
+    run(config, FakeBars({"NVDA": nvda[1:], "SPY": spy[1:]}), now=friday)  # Jun 1 missing everywhere
+    closed = latest_outcome(config).execution_replay
+    assert closed.session_closed and closed.session_date == JUN1
+    run(config, FakeBars({"NVDA": nvda, "SPY": spy}), now=friday + timedelta(days=3))  # Monday, healed
+    healed = latest_outcome(config).execution_replay
+    assert not healed.session_closed and healed.session_date == date(2026, 6, 2)
+    assert healed.fill_price == pytest.approx(100.0)
+
+
+@pytest.mark.unit
+def test_a_closed_day_verdict_becomes_unread_when_only_the_benchmark_bar_returns(tmp_path):
+    """Review round 22 (case 2): the benchmark showing the date on a recheck
+    proves the market traded it; the ticker still missing it is unread, not
+    a closed day a fill rate would leave out."""
+    config = make_config(tmp_path)
+    buy_decision(config)  # decided before Jun 1's open
+    nvda = weekday_bars(JUN1, [101.0 + i for i in range(25)])
+    spy = weekday_bars(JUN1, [50.0 + i for i in range(26)])
+    legacy = {"run_id": "2026-06-01-us-NVDA-brief-1", "settled_at": "2026-07-01T00:00:00Z",
+              "returns": {"d1": None, "d5": None, "d20": None},
+              "benchmark_returns": {"d1": None, "d5": None, "d20": None},
+              "plan_replay": None, "paper": None}
+    (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+    friday = datetime(2026, 7, 10, 9, 30, tzinfo=timezone.utc)
+    run(config, FakeBars({"NVDA": nvda[1:], "SPY": spy[1:]}), now=friday)  # Jun 1 missing everywhere
+    assert latest_outcome(config).execution_replay.session_closed
+    run(config, FakeBars({"NVDA": nvda[1:], "SPY": spy}), now=friday + timedelta(days=3))  # SPY's Jun 1 back
+    unread = latest_outcome(config).execution_replay
+    assert unread.session_unread and not unread.session_closed and unread.session_date == JUN1
+
+
+@pytest.mark.unit
+def test_a_gapped_read_never_rewrites_a_stored_execution_replay(tmp_path):
+    """Review round 9: an S8a skip stored on one read must not become a
+    gap-inferred plain unfilled on a later read that lacks the session."""
+    config = make_config(tmp_path)
+    buy_decision(config)
+    record = execution_of(config, [bar(JUN1, 99.0, open_=97.9, high=99.5)] + NVDA_BARS[1:],
+                          now=datetime(2026, 6, 5, tzinfo=timezone.utc))
+    assert record.execution_replay.below_entry_zone
+    summary, _ = run(config, FakeBars({"NVDA": NVDA_BARS[1:], "SPY": SPY_BARS}))
+    latest = latest_outcome(config)
+    assert latest.execution_replay.below_entry_zone
+
+
+@pytest.mark.unit
+def test_a_decision_during_a_session_replays_the_next_sessions_order(tmp_path):
+    config = make_config(tmp_path)
+    buy_decision(config, decided_at="2026-06-01T15:00:00Z")  # 11:00 New York
+    record = execution_of(config, [bar(JUN1, 101.0, low=99.0, open_=101.0),
+                                   bar(date(2026, 6, 2), 103.0, low=102.0, open_=102.5)])
+    assert not record.execution_replay.entry_filled  # Jun 2 never reached 100; Jun 1's touch predates it
+
+
+@pytest.mark.unit
+def test_the_default_bars_fetcher_reads_split_only_ohlc_and_the_adjusted_close(monkeypatch):
+    import sys
+    import types
+
+    import pandas as pd
+
+    seen = {}
+
+    class FakeTicker:
+        def __init__(self, symbol):
+            pass
+
+        def history(self, **kwargs):
+            seen.update(kwargs)
+            index = pd.to_datetime(["2026-11-18", "2026-11-19"]).tz_localize("America/New_York")
+            return pd.DataFrame({"Open": [1.0, float("nan")], "High": [2.0, 2.0], "Low": [0.5, 0.5],
+                                 "Close": [1.5, 1.5], "Adj Close": [1.4, 1.4]}, index=index)
+
+    monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(Ticker=FakeTicker))
+    bars = settle.default_bars_fetcher("MSFT", date(2026, 11, 1), date(2026, 11, 28))
+    assert seen["auto_adjust"] is False
+    assert bars == [settle.DailyBar(date(2026, 11, 18), 1.0, 2.0, 0.5, 1.5, adj_close=1.4)]
+
+
+@pytest.mark.unit
+def test_the_default_read_is_one_history_call_per_symbol(tmp_path, monkeypatch):
+    """Review round 14: bars and splits come from one history read per
+    symbol, so a run never pays twice nor mixes two vendor states."""
+    import sys
+    import types
+
+    import pandas as pd
+
+    calls = []
+
+    class FakeTicker:
+        def __init__(self, symbol):
+            self.symbol = symbol
+
+        def history(self, **kwargs):
+            calls.append(self.symbol)
+            assert kwargs["auto_adjust"] is False and kwargs["actions"] is True
+            days = pd.to_datetime([b.date for b in NVDA_BARS]).tz_localize("America/New_York")
+            closes = [b.close for b in NVDA_BARS]
+            return pd.DataFrame({"Open": closes, "High": closes, "Low": closes, "Close": closes,
+                                 "Adj Close": closes, "Stock Splits": [0.0] * len(closes)}, index=days)
+
+    monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(Ticker=FakeTicker))
+    config = make_config(tmp_path)
+    buy_decision(config)
+    settle.run_settle(config=config, session="us", refresh_runner=FakeRefresh(), clock=lambda: NOW_LATE)
+    assert sorted(calls) == ["NVDA", "SPY"]
+    assert latest_outcome(config).execution_replay is not None
+
+
+@pytest.mark.unit
+def test_a_malformed_history_costs_one_symbol_never_the_run(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    import pandas as pd
+
+    days = pd.to_datetime([b.date for b in NVDA_BARS]).tz_localize("America/New_York")
+    closes = [b.close for b in NVDA_BARS]
+
+    class FakeTicker:
+        def __init__(self, symbol):
+            self.symbol = symbol
+
+        def history(self, **kwargs):
+            splits = ["bad"] * len(closes) if self.symbol == "NVDA" else [0.0] * len(closes)
+            return pd.DataFrame({"Open": closes, "High": closes, "Low": closes, "Close": closes,
+                                 "Adj Close": closes, "Stock Splits": splits}, index=days)
+
+    monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(Ticker=FakeTicker))
+    bars, splits = settle.default_bars_and_splits("NVDA", JUN1, date(2026, 6, 12))
+    assert len(bars) == len(NVDA_BARS) and splits is None  # the bars survive a bad splits column
+    config = make_config(tmp_path)
+    buy_decision(config)
+    buy_decision(config, ticker="AAPL")
+    summary = settle.run_settle(config=config, session="us", refresh_runner=FakeRefresh(), clock=lambda: NOW_LATE)
+    assert summary["settled"] == 2  # both rows settle; NVDA's replays wait for a readable split history
+
+
+@pytest.mark.unit
+def test_an_unparsable_bars_frame_never_becomes_an_unread_session(tmp_path, monkeypatch):
+    """Review round 16: NVDA's prices fail to parse while its splits read
+    fine; the empty series is no evidence, so a legacy row that is final on
+    everything else gets no execution replay and stays open for a good read."""
+    import sys
+    import types
+
+    import pandas as pd
+
+    later = weekday_bars(JUN1, [100.0 + i for i in range(26)])
+    days = pd.to_datetime([b.date for b in later]).tz_localize("America/New_York")
+    closes = [b.close for b in later]
+
+    class FakeTicker:
+        def __init__(self, symbol):
+            self.symbol = symbol
+
+        def history(self, **kwargs):
+            opens = ["bad"] * len(closes) if self.symbol == "NVDA" else closes
+            return pd.DataFrame({"Open": opens, "High": closes, "Low": closes, "Close": closes,
+                                 "Adj Close": closes, "Stock Splits": [0.0] * len(closes)}, index=days)
+
+    monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(Ticker=FakeTicker))
+    config = make_config(tmp_path)
+    buy_decision(config)
+    legacy = {"run_id": "2026-06-01-us-NVDA-brief-1", "settled_at": "2026-07-01T00:00:00Z",
+              "returns": {"d1": 0.01, "d5": 0.02, "d20": 0.03},
+              "benchmark_returns": {"d1": 0.0, "d5": 0.0, "d20": 0.0},
+              "plan_replay": {"entry_hit": False, "stop_hit_first": False, "target_hit_first": False,
+                              "ambiguous": False, "realized_rr": None},
+              "paper": None}
+    (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+    late = datetime(2026, 7, 10, tzinfo=timezone.utc)
+    settle.run_settle(config=config, session="us", refresh_runner=FakeRefresh(), clock=lambda: late)
+    assert latest_outcome(config).execution_replay is None
+    payload = settle._outcome_payload(latest_outcome(config))
+    assert not settle._fully_settled(settle.load_decision_records(config.ledger_dir)[0], payload, [])
+
+
+@pytest.mark.unit
+def test_a_bar_without_an_adjusted_close_is_kept_on_its_close(monkeypatch, caplog):
+    import logging
+    import sys
+    import types
+
+    import pandas as pd
+
+    caplog.set_level(logging.WARNING, logger="pipeline.settle")
+    index = pd.to_datetime(["2026-11-18", "2026-11-19"]).tz_localize("America/New_York")
+    frames = {
+        "GAP": pd.DataFrame({"Open": [1.0, 1.1], "High": [2.0, 2.0], "Low": [0.5, 0.5], "Close": [1.5, 1.6],
+                             "Adj Close": [1.4, float("nan")]}, index=index),
+        "NOCOL": pd.DataFrame({"Open": [1.0], "High": [2.0], "Low": [0.5], "Close": [1.5]}, index=index[:1]),
+    }
+
+    class FakeTicker:
+        def __init__(self, symbol):
+            self.symbol = symbol
+
+        def history(self, **kwargs):
+            return frames[self.symbol]
+
+    monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(Ticker=FakeTicker))
+    gap = settle.default_bars_fetcher("GAP", date(2026, 11, 1), date(2026, 11, 28))
+    assert [b.adj_close for b in gap] == [None, None] and all(b.no_returns for b in gap)
+    assert settle.horizon_returns(gap, 0) == settle.HorizonReturns()  # never re-based: no returns this read
+    nocol = settle.default_bars_fetcher("NOCOL", date(2026, 11, 1), date(2026, 11, 28))
+    assert nocol == [settle.DailyBar(date(2026, 11, 18), 1.0, 2.0, 0.5, 1.5, no_returns=True)]
+    assert "lack an Adj Close on some row" in caplog.text
+
+
+@pytest.mark.unit
+def test_an_open_fill_at_or_below_the_stop_exits_at_the_fill(tmp_path):
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan={**BUY_PLAN, "stop": 98.5}, plan_valid=True)
+    record = execution_of(config, [bar(JUN1, 99.0, low=98.0, open_=98.2)])  # 98.2 ≥ 99 × 0.99
+    execution = record.execution_replay
+    assert execution.entry_filled and execution.stop_hit_first
+    assert execution.fill_price == pytest.approx(98.2) and execution.realized_rr == pytest.approx(0.0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fields", [
+    {"entry_filled": False, "below_entry_zone": False, "fill_price": 100.0},
+    {"entry_filled": True, "below_entry_zone": True, "fill_price": 100.0},
+    {"entry_filled": True, "below_entry_zone": False},
+    {"entry_filled": True, "below_entry_zone": False, "fill_price": 100.0, "stop_hit_first": True},
+    {"entry_filled": True, "below_entry_zone": False, "fill_price": 100.0, "realized_rr": 1.0},
+    {"entry_filled": True, "below_entry_zone": False, "fill_price": 100.0, "stop_hit_first": True,
+     "ambiguous": True, "realized_rr": -1.0},
+    {"entry_filled": False, "below_entry_zone": True, "session_unread": True},
+    {"entry_filled": True, "below_entry_zone": False, "fill_price": 100.0, "session_closed": True},
+    {"entry_filled": False, "below_entry_zone": False, "session_unread": True, "session_closed": True},
+])
+def test_the_execution_replay_contract_rejects_inconsistent_rows(fields):
+    from pydantic import ValidationError
+
+    from pipeline.contracts.ledger import ExecutionReplay
+
+    base = {"session_date": "2026-06-01", "stop_hit_first": False, "target_hit_first": False, "ambiguous": False}
+    ExecutionReplay.model_validate({**base, "entry_filled": False, "below_entry_zone": False})  # the base is valid
+    with pytest.raises(ValidationError):
+        ExecutionReplay.model_validate({**base, **fields})
+    with pytest.raises(ValidationError):  # the session date is required, under its own name
+        ExecutionReplay.model_validate({"stop_hit_first": False, "target_hit_first": False, "ambiguous": False,
+                                        "entry_filled": False, "below_entry_zone": False})
+    with pytest.raises(ValidationError):
+        ExecutionReplay.model_validate({**base, "session": "2026-06-01", "entry_filled": False,
+                                        "below_entry_zone": False})
 
 
 # ---------------------------------------------------------------------------

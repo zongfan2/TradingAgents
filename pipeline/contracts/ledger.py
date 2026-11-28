@@ -344,6 +344,47 @@ class PlanReplay(ContractModel):
     realized_rr: float | None = None
 
 
+class ExecutionReplay(ContractModel):
+    """The plan as the execution adapter would have placed it (ledger
+    contract): one session's day order at ``entry_zone[1]``, skipped by S8a
+    when the open is below the zone, filled at the lower of open and limit,
+    the bracket live from the fill. ``session_unread``: the ticker has no
+    bar for the order's session (a suspension, a delisting or a vendor hole)
+    — nothing is known; ``session_closed``: neither the ticker nor the
+    benchmark shows it (a holiday run) — the order placed nothing. Settle
+    re-reads either for a few weekdays before the row is final."""
+
+    session_date: date  # the order's session — every later recompute keeps it
+    entry_filled: bool
+    below_entry_zone: bool
+    session_unread: bool = False
+    session_closed: bool = False
+    fill_price: float | None = None
+    stop_hit_first: bool
+    target_hit_first: bool
+    ambiguous: bool
+    realized_rr: float | None = None
+
+    @model_validator(mode="after")
+    def _consistent(self) -> ExecutionReplay:
+        exits = (self.stop_hit_first, self.target_hit_first, self.ambiguous)
+        if sum(exits) > 1:
+            raise ValueError("at most one exit outcome")
+        if not self.entry_filled and (self.fill_price is not None or any(exits) or self.realized_rr is not None):
+            raise ValueError("an unfilled entry has no fill, exit or R")
+        if self.below_entry_zone and self.entry_filled:
+            raise ValueError("an S8a skip never fills")
+        if (self.session_unread or self.session_closed) and (self.entry_filled or self.below_entry_zone):
+            raise ValueError("an unread or closed session has no fill and no S8a verdict")
+        if self.session_unread and self.session_closed:
+            raise ValueError("a session is unread or closed, not both")
+        if self.entry_filled and self.fill_price is None:
+            raise ValueError("a filled entry carries its fill price")
+        if (self.realized_rr is not None) != (self.stop_hit_first or self.target_hit_first):
+            raise ValueError("R exists exactly when a stop or target exit resolved")
+        return self
+
+
 class PaperOutcome(ContractModel):
     realized_pnl: float
     closed: bool
@@ -355,6 +396,7 @@ class OutcomeRecord(ContractModel):
     returns: HorizonReturns
     benchmark_returns: HorizonReturns
     plan_replay: PlanReplay | None = None
+    execution_replay: ExecutionReplay | None = None
     paper: PaperOutcome | None = None
 
     @field_validator("run_id")
