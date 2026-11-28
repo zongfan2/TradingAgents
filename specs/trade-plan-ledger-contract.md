@@ -236,7 +236,11 @@ staleness around a holiday, never under-report it.
   same-day submission (inline step 7, a manual `submit --execute`), which a
   daily bar cannot replay. The ticker's bar for the session proves it
   traded. Without it: a stored execution replay is never rewritten (a gap
-  in a later read is not news), and the verdict waits — a missing bar may
+  in a later read is not news) — except a stored `session_closed`, whose
+  session is derived afresh on each recheck (it was inferred from both
+  series missing the date: a healed read that shows the date replays a
+  post-open run on the next session, and one with only the benchmark back
+  turns it into `session_unread`) — and the verdict waits — a missing bar may
   be a vendor hole — until the benchmark (the calendar) has printed 5
   sessions past the order's; then no benchmark bar for it either ⇒
   `session_closed: true` — a closed day, the order placed nothing (so a
@@ -250,7 +254,8 @@ staleness around a holiday, never under-report it.
   hole in that one read gets those slots to heal. Each is logged with the run. An empty
   ticker read (a failed or unparsable fetch) is no evidence: no execution
   replay that run. `session_date` records the session the replay modelled; every later
-  recompute keeps it, so no later read can move the order to another day.
+  recompute keeps it (a `session_closed` one excepted, as above), so no
+  later read can move a traded or unread order to another day.
   The first inference is final: a post-open run whose first replayable
   read misses the true next session in both series (one vendor hole across
   both) is pinned to the session after it — an accepted limit (3 of 150 US

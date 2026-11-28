@@ -1222,6 +1222,54 @@ def test_a_closed_day_verdict_on_a_backfill_is_rechecked_too(tmp_path):
 
 
 @pytest.mark.unit
+def test_a_closed_day_verdict_for_a_post_open_run_heals_onto_the_next_session(tmp_path):
+    """Review round 22 (case 1): a run decided after its date's open, whose
+    backfill read missed the date in both series, is recorded closed; a
+    healed recheck must replay it on the next session, not keep the closed
+    verdict because its own date cannot be replayed from a daily bar."""
+    config = make_config(tmp_path)
+    buy_decision(config, decided_at="2026-06-01T15:00:00Z")  # 11:00 New York
+    nvda = weekday_bars(JUN1, [101.0 + i for i in range(25)])
+    nvda[1] = bar(date(2026, 6, 2), 100.5, low=99.5, open_=100.2)  # Jun 2 fills at the 100 limit
+    spy = weekday_bars(JUN1, [50.0 + i for i in range(26)])
+    legacy = {"run_id": "2026-06-01-us-NVDA-brief-1", "settled_at": "2026-07-01T00:00:00Z",
+              "returns": {"d1": None, "d5": None, "d20": None},
+              "benchmark_returns": {"d1": None, "d5": None, "d20": None},
+              "plan_replay": None, "paper": None}
+    (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+    friday = datetime(2026, 7, 10, 9, 30, tzinfo=timezone.utc)
+    run(config, FakeBars({"NVDA": nvda[1:], "SPY": spy[1:]}), now=friday)  # Jun 1 missing everywhere
+    closed = latest_outcome(config).execution_replay
+    assert closed.session_closed and closed.session_date == JUN1
+    run(config, FakeBars({"NVDA": nvda, "SPY": spy}), now=friday + timedelta(days=3))  # Monday, healed
+    healed = latest_outcome(config).execution_replay
+    assert not healed.session_closed and healed.session_date == date(2026, 6, 2)
+    assert healed.fill_price == pytest.approx(100.0)
+
+
+@pytest.mark.unit
+def test_a_closed_day_verdict_becomes_unread_when_only_the_benchmark_bar_returns(tmp_path):
+    """Review round 22 (case 2): the benchmark showing the date on a recheck
+    proves the market traded it; the ticker still missing it is unread, not
+    a closed day a fill rate would leave out."""
+    config = make_config(tmp_path)
+    buy_decision(config)  # decided before Jun 1's open
+    nvda = weekday_bars(JUN1, [101.0 + i for i in range(25)])
+    spy = weekday_bars(JUN1, [50.0 + i for i in range(26)])
+    legacy = {"run_id": "2026-06-01-us-NVDA-brief-1", "settled_at": "2026-07-01T00:00:00Z",
+              "returns": {"d1": None, "d5": None, "d20": None},
+              "benchmark_returns": {"d1": None, "d5": None, "d20": None},
+              "plan_replay": None, "paper": None}
+    (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+    friday = datetime(2026, 7, 10, 9, 30, tzinfo=timezone.utc)
+    run(config, FakeBars({"NVDA": nvda[1:], "SPY": spy[1:]}), now=friday)  # Jun 1 missing everywhere
+    assert latest_outcome(config).execution_replay.session_closed
+    run(config, FakeBars({"NVDA": nvda[1:], "SPY": spy}), now=friday + timedelta(days=3))  # SPY's Jun 1 back
+    unread = latest_outcome(config).execution_replay
+    assert unread.session_unread and not unread.session_closed and unread.session_date == JUN1
+
+
+@pytest.mark.unit
 def test_a_gapped_read_never_rewrites_a_stored_execution_replay(tmp_path):
     """Review round 9: an S8a skip stored on one read must not become a
     gap-inferred plain unfilled on a later read that lacks the session."""

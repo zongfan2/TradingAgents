@@ -638,7 +638,8 @@ def execution_outcome(
     """The execution replay for ``record``, or ``None`` — not yet computed,
     the stored value (if any) standing. The ticker's bar for the order's
     session proves it traded. Without it a stored replay is never rewritten
-    (a gap in this read is not news), and the verdict waits until the
+    (a gap in this read is not news) — save a ``session_closed`` one, whose
+    session is re-derived on each recheck — and the verdict waits until the
     benchmark — the calendar — has printed :data:`EXECUTION_GAP_SESSIONS`
     sessions past the order's (a vendor hole may still be repaired): no
     benchmark bar for it either means a closed day, the order placed
@@ -646,16 +647,21 @@ def execution_outcome(
     a hole) — ``session_unread``, unknown, and final once its recheck has
     passed (:data:`UNREAD_RECHECK_WEEKDAYS`). Each is logged with the run."""
     # A stored replay names its session: a recompute keeps it, so a later
-    # read missing that day can never move the order.
+    # read missing that day can never move the order. A stored closed day
+    # is the one exception: it was inferred from both series missing the
+    # date, so a recheck derives the session afresh — a healed read may show
+    # the date open (a post-open run then replays on the next session) or
+    # only the benchmark back (``session_unread``).
     if not bars:
         return None  # an empty read (a failed or unparsable fetch) is no evidence of anything
-    session_day = (date.fromisoformat(str(stored["session_date"])) if stored is not None
+    pinned = stored is not None and not stored.get("session_closed")
+    session_day = (date.fromisoformat(str(stored["session_date"])) if pinned
                    else order_session(record, bars, bench_bars, hours))
     if session_day is None:
         return None
     if _has(bars, session_day):
         return replay_execution(record.plan, bars, record.decided_at, hours, factor, session_day)
-    if stored is not None:
+    if pinned:
         return None
     day = session_day.isoformat()
     # Every wait is bounded by the benchmark — the calendar: once it has
