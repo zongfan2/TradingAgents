@@ -226,8 +226,11 @@ staleness around a holiday, never under-report it.
   benchmark's bars (the market calendar) or the ticker's own show; the
   stale-entry cancel takes it after one trading day, so it is never moved
   to a later day: while the benchmark shows no session at/after the
-  decision yet, or neither series has that session, the replay stays null, and a ticker that printed later
-  sessions but not that one (a suspension) is unfilled. A run decided
+  decision yet, or neither series has that session, the replay stays null.
+  A ticker with no bar for that session while it printed later ones waits
+  too — a priceless vendor row is not a suspension — until 5 later sessions
+  have printed, then it is unfilled (a suspension, or a hole the vendor did
+  not repair; the 2026-11-28 ledger has no such row). A run decided
   during a session is replayed on the next one — a counterfactual for a
   same-day submission (inline step 7, a manual `submit --execute`), which
   a daily bar cannot replay. That session opening more than S8a's tolerance
@@ -266,7 +269,11 @@ staleness around a holiday, never under-report it.
   population of such rows is fixed (every replay since is split-scaled): a
   dry run of the backfill on the 2026-11-28 ledger found exactly one, SNDK
   10-26, whose correct target-first ranks with its wrong stop-first, so it
-  is corrected; no row needs more. A replay never moves backwards. The one-time backfill
+  is corrected; no row needs more. A replay never moves backwards. A BUY
+  row whose replays stay unverifiable (splits unreadable, or the scale check
+  failing on every run) is never terminal and is re-read on every run with
+  a warning, as such rows always were for the plan replay; the 2026-11-28
+  backfill left none (239 of 239 replayed). The one-time backfill
   recomputes both replays on these bars, so a stored `plan_replay` can
   change where it was computed on another scale; it re-reads the row's
   returns too, which merge as on any settle run (computed values win), so a

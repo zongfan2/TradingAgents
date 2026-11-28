@@ -122,6 +122,11 @@ _FILLEDISH = ("filled", "partially_filled")
 #: less); a smaller one only when the mid sits near the close — no guard can
 #: tell an unlisted 11:10 from a plan 9 % under the close.
 SCALE_TOLERANCE = 0.12
+#: The ticker printed this many sessions after the order's own without a bar
+#: for it ⇒ the order is unfilled (a suspension, or a vendor hole left
+#: unrepaired); fewer, and the replay waits — a priceless vendor row (as
+#: SNDK's around its 2026-11-20 split) is not a suspension.
+EXECUTION_GAP_SESSIONS = 5
 _CLOSE_CID_RE = re.compile(r"-close-[1-9][0-9]*$")
 _EPS = 1e-9
 
@@ -496,12 +501,14 @@ def replay_execution(
         return None
     first = next((i for i, bar in enumerate(bars) if bar.date == session_day), None)
     if first is None:
-        if any(bar.date > session_day for bar in bars):
-            # The ticker printed later sessions but not the order's own (a
-            # suspension or halt): the one-session order could not have filled.
+        if sum(1 for bar in bars if bar.date > session_day) >= EXECUTION_GAP_SESSIONS:
+            # Sessions on, still no bar for the order's own (a suspension or
+            # halt, or a hole the vendor left): the order could not have filled.
             return ExecutionReplay(entry_filled=False, below_entry_zone=False, stop_hit_first=False,
                                    target_hit_first=False, ambiguous=False)
-        return None  # that session's bar may still be on its way
+        logger.warning("no bar for the order session %s yet — the execution replay waits",
+                       session_day.isoformat())
+        return None  # that session's bar may still be on its way, or be repaired
     day = bars[first]
     if day.open < low * (1 - ENTRY_ZONE_GAP_TOLERANCE):
         return ExecutionReplay(entry_filled=False, below_entry_zone=True, stop_hit_first=False,

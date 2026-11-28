@@ -841,12 +841,21 @@ def test_an_unlisted_small_split_is_caught_by_the_scale_check(tmp_path, ratio, p
 
 @pytest.mark.unit
 def test_the_orders_session_is_never_moved_to_a_later_bar(tmp_path):
-    config = make_config(tmp_path / "suspended")
+    config = make_config(tmp_path / "hole")  # NVDA printed Jun 3 and 4, not Jun 1: a vendor hole may heal
     buy_decision(config)
     late = [bar(date(2026, 6, 3), 100.0, low=99.0, open_=100.0), bar(date(2026, 6, 4), 112.0, high=113.0)]
-    record = execution_of(config, late)  # SPY traded Jun 1 and 2; NVDA printed neither
-    assert not record.execution_replay.entry_filled and not record.execution_replay.below_entry_zone
+    record = execution_of(config, late)
+    assert record.execution_replay is None
     assert record.plan_replay.target_hit_first  # the plan replay's window spans the gap
+    healed = [bar(JUN1, 101.0, low=99.5, open_=100.0)] + late  # the vendor repaired Jun 1
+    record = execution_of(config, healed, now=datetime(2026, 6, 12, tzinfo=timezone.utc))
+    assert record.execution_replay.entry_filled and record.execution_replay.fill_price == pytest.approx(100.0)
+
+    config = make_config(tmp_path / "suspended")  # five sessions on, still no Jun 1 bar: unfilled
+    buy_decision(config)
+    later = weekday_bars(date(2026, 6, 2), [104.0, 105.0, 106.0, 107.0, 108.0])
+    record = execution_of(config, later)
+    assert not record.execution_replay.entry_filled and not record.execution_replay.below_entry_zone
 
     config = make_config(tmp_path / "pending")  # no NVDA bar yet at all: the session's bar may follow
     buy_decision(config)
