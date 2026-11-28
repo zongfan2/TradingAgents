@@ -541,6 +541,16 @@ def test_prompt_contains_contract_scale_verbatim_and_anti_inflation():
 
 
 @pytest.mark.unit
+def test_prompt_carries_the_macro_prompts_source_conflict_rule():
+    from tests.test_macro_collector import SOURCE_CONFLICT_CLAUSES
+
+    for session in ("us", "cn"):
+        prompt = " ".join(render_ticker_prompt(AS_OF, "NVDA", session, "claude-deep-search", NO_SEED_BLOCK).split())
+        for clause in SOURCE_CONFLICT_CLAUSES:
+            assert clause in prompt, (session, clause)
+
+
+@pytest.mark.unit
 def test_prompt_render_raises_on_unresolved_placeholder(tmp_path):
     template = tmp_path / "broken.md"
     template.write_text("hello {{TICKER}} {{BOGUS}}", encoding="utf-8")

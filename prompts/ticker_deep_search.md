@@ -63,6 +63,15 @@ dated catalyst.
   the frontmatter to the exact number of distinct URLs you cited in the body.
 - Numbers must come from your searches{{TAPE_NUMBERS_RULE}}, not memory. If you could not verify
   something important, say "unverified" rather than asserting it.
+- When sources disagree, the latest dated primary source wins. Check each
+  source's own publication date before you use it: a past event you date to a
+  day needs a source published on or after that day, never an older article
+  about an earlier event, and older context you still use carries its own
+  date. A statement that a later event reversed (a board that said it would
+  not do something, then did it) is reported as superseded, with both dates —
+  never used to dismiss the later event. Before you call a market-moving
+  report unreliable, check the issuer's own newsroom or filings for its latest
+  release, and the price move itself.
 - No forward-dated claims; nothing published after {{DATE}}. Listing a
   *scheduled* future event with its date in the catalyst calendar is not a
   forward-dated claim.

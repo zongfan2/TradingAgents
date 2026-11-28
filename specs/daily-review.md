@@ -151,7 +151,7 @@ rules without a code) and asks the model not to propose a live rule as new
 after it went live).
 
 One model call (the evaluator's model, `claude_command(..., role="eval")`,
-schema-bound JSON, 300 s timeout, usage component `daily_review`) writes, in
+schema-bound JSON, 300 s budget, usage component `daily_review`) writes, in
 Chinese: a summary, issues (each with its evidence and severity), a strategy
 verdict — `需要优化` / `继续观察` / `暂不调整` — and proposals (change, why,
 evidence with counts, risk). The prompt requires evidence from the facts
@@ -169,7 +169,13 @@ its bound (with …), never a reason to drop the review (2026-11-18 lost one
 that way); the log names the rule a rejected review failed
 (300 characters a field, at most 8 issues, 5 proposals, 6 watch items, in the
 prompt and the check — not the schema, which codex sends in OpenAI strict form; a rendered message over 6000 characters is replaced by
-the facts); a failure falls back to the facts. Every step but the send is guarded (facts, model, archive), so the
+the facts). A rejected review gets **one retry**, its prompt appended with
+that rule's fixed text, within what the first call left of the 300 s model
+budget (none with under 90 s left); a timeout, envelope or web-tool failure
+is not retried (2026-11-27 lost a review for quoting the facts' keys as
+`us.macro`, which reads as a host; a replay of that prompt failed one time
+in two). The prompt shows no dotted key path itself and tells the model to
+name a field by its own key. A failure falls back to the facts. Every step but the send is guarded (facts, model, archive), so the
 day's message is always queued.
 
 The result is rendered as one Lark message to the trades group through the
@@ -185,7 +191,7 @@ The hourly watchdog (`_hourly_trade_notifications`, guarded) calls
 funnel snapshot exists, it runs the review **inline** (its log is the watchdog's): the
 price reads share a 240 s budget, read benchmarks first, then the day's
 names, then the scoreboard window newest first (tickers left are skipped,
-counted in `price_reads`) and the model call has its own 300 s timeout, inside the watchdog
+counted in `price_reads`) and the model call (its one retry included) has its own 300 s budget, inside the watchdog
 task's 15-minute limit. Between them the influencer step adds at most about
 4 minutes: a 20 s feed read per source, extraction within a 90 s budget (no
 call starts after it; one call can run 60 s past it) and a 60 s price read. It runs whether or not a trades webhook exists. Marks
