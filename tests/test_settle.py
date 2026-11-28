@@ -373,7 +373,8 @@ def test_fully_settled_records_skip_the_bars_fetch(tmp_path):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("case", ["unfilled-entry", "sell-close", "open-legs", "partial-canceled"])
+@pytest.mark.parametrize("case", ["unfilled-entry", "sell-close", "open-legs", "partial-canceled",
+                                  "filled-without-qty"])
 def test_a_live_run_whose_paper_can_never_appear_is_final(tmp_path, case):
     """A live run whose entry was canceled unfilled, or a SELL run whose only
     live order is the close (its P&L is the BUY run's), can never carry paper:
@@ -393,10 +394,12 @@ def test_a_live_run_whose_paper_can_never_appear_is_final(tmp_path, case):
         cid, run_id = _write_entry(config, date_iso="2026-06-01", entry_at="2026-06-01T18:00:00Z",
                                    entry_price=100.0, entry_qty=10.0)
         _write_leg(config, cid, run_id, "stop", written_at="2026-06-02T13:00:00Z", status="held")
-    else:
+    elif case == "partial-canceled":
         write_order(config, broker_status="accepted")
         write_order(config, kind="refresh", order_kind=None, written_at="2026-06-02T14:00:00Z",
                     broker_status="canceled", filled_qty=4.0, filled_avg_price=100.0)
+    else:  # review round 1 F2: a submit answered "filled" records no quantity
+        write_order(config, broker_status="filled")
     outcome = {
         "run_id": "2026-06-01-us-NVDA-brief-1",
         "settled_at": "2026-07-01T00:00:00Z",
@@ -969,6 +972,21 @@ def test_paper_ties_each_leg_to_its_own_entry(tmp_path):
     assert by_run[a_run].paper.closed is True
     assert by_run[b_run].paper.realized_pnl == pytest.approx((130.0 - 120.0) * 5.0)
     assert by_run[b_run].paper.closed is True
+
+
+@pytest.mark.unit
+def test_paper_never_mixes_units_when_the_legs_outsell_the_entry(tmp_path):
+    """Review round 1 F4: an 8:1 split while held — the leg sold 80 shares at
+    a post-split price against 10 bought; no P&L is frozen from mixed units."""
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan=BUY_PLAN, plan_valid=True)
+    cid, run_id = _write_entry(config, date_iso="2026-06-01", entry_at="2026-06-01T18:00:00Z",
+                               entry_price=100.0, entry_qty=10.0)
+    _write_leg(config, cid, run_id, "target", written_at="2026-06-03T13:00:00Z", status="filled",
+               price=13.75, qty=80.0)
+    run(config, FakeBars({"NVDA": NVDA_BARS, "SPY": SPY_BARS}))
+    (record,) = read_outcomes(config)
+    assert record.paper is None
 
 
 @pytest.mark.unit

@@ -461,6 +461,12 @@ def compute_paper(record: DecisionRecord, order_rows: list[dict]) -> PaperOutcom
             closes.append((moment, float(price), float(qty)))
     if entry_time is None or entry_price is None or not entry_qty:
         return None
+    if sum(qty for _moment, _price, qty in leg_exits) > entry_qty + _EPS:
+        # The entry's own legs never sell more than it bought — unless the
+        # units changed (a split while held): no P&L from mixed units.
+        logger.warning("%s: bracket legs exited more shares than the entry filled — no paper P&L",
+                       record.run_id)
+        return None
     # Closes at/after the NEXT round trip's entry belong to that position.
     window_end = min((t for t in other_entry_times if t > entry_time), default=None)
     fills = sorted(
@@ -591,7 +597,8 @@ def _paper_impossible(record: DecisionRecord, order_rows: list[dict]) -> bool:
         return True
     latest = own["latest"] or own["submitted"]
     status = str(latest.get("broker_status") or "").lower()
-    return status in TERMINAL_STATUSES and not latest.get("filled_qty")
+    # Ended unfilled; a ``filled`` status without a recorded quantity is a fill.
+    return status in TERMINAL_STATUSES - {"filled"} and not latest.get("filled_qty")
 
 
 def _describe(payload: dict) -> str:

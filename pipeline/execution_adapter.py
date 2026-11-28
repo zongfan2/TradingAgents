@@ -629,15 +629,22 @@ def _leg_name(leg: BrokerOrder) -> str:
 
 
 def _legs_settled(states: Mapping[str, dict], entry_cid: str) -> bool:
-    """Every leg the ledger records for the entry is terminal (and one is)."""
-    recorded = [
-        states[cid]["latest"]
-        for cid in (bracket_leg_client_id(entry_cid, leg) for leg in BRACKET_LEGS)
-        if cid in states and states[cid]["latest"] is not None
+    """Both of the entry's legs are recorded, each terminal — one recorded
+    leg is not enough: its sibling's row may not have been written yet."""
+    rows = [
+        (states.get(bracket_leg_client_id(entry_cid, leg)) or {}).get("latest")
+        for leg in BRACKET_LEGS
     ]
-    return bool(recorded) and all(
-        str(row.get("broker_status") or "").lower() in TERMINAL_STATUSES for row in recorded
+    return all(
+        row is not None and str(row.get("broker_status") or "").lower() in TERMINAL_STATUSES
+        for row in rows
     )
+
+
+def _shows_fill(status: object, filled_qty: object) -> bool:
+    """An order carrying a fill: a filled quantity, or a fill status whose
+    quantity was not recorded (a submit answered ``filled``)."""
+    return bool(filled_qty) or str(status or "").lower() in ("filled", "partially_filled")
 
 
 def _append_order_row(config: PipelineConfig, fields: Mapping[str, object], clock: Clock) -> dict:
@@ -1785,9 +1792,11 @@ def run_refresh(
         if sub is None or sub.get("order_kind") != "bracket":
             continue
         parent = fresh.get(cid)
-        filled = parent.filled_qty if parent is not None else (states[cid]["latest"] or sub).get("filled_qty")
+        known = (states[cid]["latest"] or sub) if parent is None else None
+        filled = (_shows_fill(parent.status, parent.filled_qty) if parent is not None
+                  else _shows_fill(known.get("broker_status"), known.get("filled_qty")))
         if not filled or _legs_settled(states, cid):
-            continue  # no position yet, or its exits are all recorded
+            continue  # no position yet, or both its exits are recorded
         try:
             if parent is None:
                 parent = broker.get_order_by_client_id(cid)
@@ -1802,8 +1811,12 @@ def run_refresh(
             current = by_name.get(name)
             if current is None or (current.status or "").lower() == "replaced":
                 by_name[name] = leg  # a replaced leg yields to its replacement
-        if not by_name:
-            logger.warning("filled entry %s shows no bracket legs at the broker", cid)
+        if parent is None or not by_name:
+            # Its exits cannot be read: an error on every pass (the slot shows
+            # it) until the broker answers — never a silent skip.
+            logger.warning("filled entry %s: %s", cid,
+                           "unknown at the broker" if parent is None else "no bracket legs at the broker")
+            counters["errors"] += 1
             continue
         for name, leg in sorted(by_name.items()):
             leg_cid = bracket_leg_client_id(cid, name)

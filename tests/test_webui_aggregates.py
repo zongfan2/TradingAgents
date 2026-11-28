@@ -274,6 +274,18 @@ def test_derived_execution_states_submitted_vs_filled():
 
 
 @pytest.mark.unit
+def test_derived_execution_details_ignore_bracket_leg_rows():
+    """Leg rows carry the entry's run_id but describe its exit: the run's
+    fill details stay the entry's own."""
+    leg = _order("2026-08-03-us-NVDA-brief-2", "refresh", "2026-08-05T15:00:00Z",
+                 cid="2026-08-03-us-NVDA-entry-target")
+    leg.update(order_kind=None, broker_status="filled", filled_avg_price=301.0, filled_qty=12)
+    states = ag.derive_execution_states([*ORDERS, leg])
+    assert states["2026-08-03-us-NVDA-brief-2"]["state"] == "filled"
+    assert states["2026-08-03-us-NVDA-brief-2"]["filled_avg_price"] == 283.6
+
+
+@pytest.mark.unit
 def test_pair_selection_latest_complete_attempt_and_dedup():
     pairs, kept = ag.select_latest_complete_pairs(DECISIONS)
     # NVDA has attempts a1 and a2 (both complete) ⇒ a2 selected; AMD has a1;

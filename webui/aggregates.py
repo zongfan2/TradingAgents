@@ -32,6 +32,8 @@ import json
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
+from pipeline.contracts.ledger import BRACKET_LEG_CID_RE
+
 HORIZONS = ("d1", "d5", "d20")
 ARMS = ("brief", "feeds")
 
@@ -172,8 +174,11 @@ def derive_execution_states(order_rows: Iterable[Mapping]) -> dict[str, dict]:
         else:
             state = "none"
 
+        # The run's own orders: an entry's bracket-leg rows carry its run_id
+        # but describe the exit, never the entry's fill.
         refreshes = sorted(
-            (r for r in rows if r.get("kind") == "refresh"),
+            (r for r in rows if r.get("kind") == "refresh"
+             and not BRACKET_LEG_CID_RE.search(str(r.get("client_order_id") or ""))),
             key=lambda r: _instant_key(r.get("written_at")),
         )
         latest_refresh = refreshes[-1] if refreshes else {}

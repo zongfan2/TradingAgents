@@ -168,8 +168,9 @@ included — constructs a broker client.
   status triggers a notification), records a filled entry's bracket legs
   (ledger contract "Bracket legs": a `refresh` row under `<entry id>-stop` /
   `<entry id>-target` whenever a leg's status or fill changes, polled through
-  the nested parent order until every recorded leg is terminal; leg rows
-  count in `refreshed`, a failed leg read in `errors`), performs the two
+  the nested parent order until both legs are recorded terminal; leg rows
+  count in `refreshed`; a failed leg read, an entry unknown at the broker or
+  one showing no legs count in `errors`), performs the two
   hygiene duties above
   (stale entry cancels, close re-submission), rewrites the `positions.json`
   snapshot from live broker state (ledger contract), and never submits new
