@@ -194,7 +194,7 @@ staleness around a holiday, never under-report it.
     "target_hit_first": true, "ambiguous": false, "realized_rr": 0.94
   },
   "execution_replay": {                                        // same rows as plan_replay; optional
-    "entry_filled": true, "below_entry_zone": false, "fill_price": 99.6,
+    "entry_filled": true, "below_entry_zone": false, "session_unread": false, "fill_price": 99.6,
     "stop_hit_first": false, "target_hit_first": true, "ambiguous": false, "realized_rr": 1.04
   },
   "paper": {"realized_pnl": 214.7, "closed": true}             // null when run never executed
@@ -237,8 +237,10 @@ staleness around a holiday, never under-report it.
   in a later read is not news); neither series showing the session is a
   closed day, so once each has printed 5 later sessions the order placed
   nothing (unfilled) — fewer, and it waits, as a hole in both may still be
-  repaired; the ticker alone missing it (a suspension or a vendor hole) is
-  unknown (null). Each is logged with the run. That session opening more than S8a's tolerance
+  repaired; the ticker alone missing it while it printed later sessions (a
+  suspension or a vendor hole) is `session_unread: true` — unknown, and
+  final (unfilled, no S8a verdict); a ticker series that has not reached
+  the session yet waits. Each is logged with the run. That session opening more than S8a's tolerance
   (1 %) below `entry_zone[0]` ⇒ `below_entry_zone: true`, unfilled. Else
   open ≤ `entry_zone[1]` ⇒ filled at the open; low ≤ `entry_zone[1]` ⇒
   filled at the limit; else unfilled. The bracket is live from the fill: on
@@ -277,13 +279,13 @@ staleness around a holiday, never under-report it.
   10-26, whose correct target-first ranks with its wrong stop-first, so it
   is corrected; no row needs more. A replay never moves backwards. A row
   is final once its returns, plan replay and paper block are, and its
-  execution replay is resolved or unfilled — or null on a row this code
-  wrote (unknown for good; the key is present). A row written before the
-  field existed (no `execution_replay` key) is re-read once to backfill it.
-  A BUY row whose plan replay stays unverifiable (splits unreadable, or the
-  scale check failing on every run) is never final and is re-read on every
-  run with a warning, as it always was; the 2026-11-28 backfill left none
-  (239 of 239 replayed). The one-time backfill
+  execution replay is resolved, unfilled or `session_unread`; a null one
+  is not computed yet — a row written before the field existed backfills
+  it, a failed split read is retried. A BUY row whose replays stay
+  unverifiable (splits unreadable, or the scale check failing on every
+  run) is never final and is re-read on every run with a warning, as it
+  always was for the plan replay; the 2026-11-28 backfill left none (239 of
+  239 replayed). The one-time backfill
   recomputes both replays on these bars, so a stored `plan_replay` can
   change where it was computed on another scale; it re-reads the row's
   returns too, which merge as on any settle run (computed values win), so a

@@ -205,6 +205,13 @@ def run(config, fetcher, *, session="us", now=NOW_LATE, refresh=None, slot_date=
     return summary, refresh
 
 
+def latest_outcome(config):
+    """The current record: the greatest settled_at, a later row winning a
+    tie (as read_latest_outcomes reads it)."""
+    rows = read_outcomes(config)
+    return max(enumerate(rows), key=lambda item: (item[1].settled_at, item[0]))[1]
+
+
 def read_outcomes(config):
     """Every appended row, contract-validated, in physical order."""
     path = config.ledger_dir / "outcomes.jsonl"
@@ -424,7 +431,7 @@ def test_replay_entry_undetermined_until_window_elapses(tmp_path):
     # Once the whole window has elapsed, the no-entry verdict lands and the
     # merge advances the stored null replay.
     run(config, fetcher, now=NOW_LATE)
-    latest = max(read_outcomes(config), key=lambda r: r.settled_at)
+    latest = latest_outcome(config)
     assert latest.plan_replay is not None
     assert latest.plan_replay.entry_hit is False
 
@@ -576,7 +583,7 @@ def split_run(config, splits, *, bars=SPLIT_BARS, now=NOW_LATE):
     fetcher = FakeBars({"NVDA": bars, "SPY": SPY_BARS})
     summary = settle.run_settle(config=config, session="us", bars_fetcher=fetcher, refresh_runner=FakeRefresh(),
                                 clock=lambda: now, splits_fetcher=lambda symbol, start, end: splits)
-    return summary, max(read_outcomes(config), key=lambda r: r.settled_at)
+    return summary, latest_outcome(config)
 
 
 @pytest.mark.unit
@@ -683,7 +690,7 @@ def test_the_default_splits_fetcher_reads_splits_on_priceless_rows(monkeypatch):
 
 def execution_of(config, bars, *, now=NOW_LATE):
     run(config, FakeBars({"NVDA": bars, "SPY": SPY_BARS}), now=now)
-    return max(read_outcomes(config), key=lambda r: r.settled_at)
+    return latest_outcome(config)
 
 
 @pytest.mark.unit
@@ -758,7 +765,7 @@ def test_execution_replay_waits_for_its_exit_and_never_moves_backwards(tmp_path)
     record = execution_of(config, resolved)
     assert record.execution_replay.target_hit_first
     run(config, FakeBars({"NVDA": entered, "SPY": SPY_BARS}))  # a partial fetch: no regression
-    latest = max(read_outcomes(config), key=lambda r: r.settled_at)
+    latest = latest_outcome(config)
     assert latest.execution_replay.target_hit_first
 
 
@@ -786,7 +793,7 @@ def test_a_record_settled_before_the_execution_replay_backfills_it_once(tmp_path
     fetcher = FakeBars({"NVDA": above, "SPY": SPY_BARS})
     run(config, fetcher, now=later)
     assert fetcher.calls  # fetched once for the backfill
-    latest = max(read_outcomes(config), key=lambda r: r.settled_at)
+    latest = latest_outcome(config)
     assert latest.execution_replay is not None and not latest.execution_replay.entry_filled
     assert latest.returns.d20 == pytest.approx(0.03)  # the stored horizons are kept
     again = FakeBars({"NVDA": above, "SPY": SPY_BARS})
@@ -845,17 +852,17 @@ def test_the_orders_session_is_never_moved_to_a_later_bar(tmp_path):
     buy_decision(config)
     late = [bar(date(2026, 6, 3), 100.0, low=99.0, open_=100.0), bar(date(2026, 6, 4), 112.0, high=113.0)]
     record = execution_of(config, late)
-    assert record.execution_replay is None
+    assert record.execution_replay.session_unread  # SPY traded Jun 1: unknown, never guessed
     assert record.plan_replay.target_hit_first  # the plan replay's window spans the gap
     healed = [bar(JUN1, 101.0, low=99.5, open_=100.0)] + late  # the vendor repaired Jun 1
     record = execution_of(config, healed, now=datetime(2026, 6, 12, tzinfo=timezone.utc))
     assert record.execution_replay.entry_filled and record.execution_replay.fill_price == pytest.approx(100.0)
 
-    config = make_config(tmp_path / "suspended")  # SPY traded Jun 1, NVDA did not: unknown, never guessed
+    config = make_config(tmp_path / "suspended")  # SPY traded Jun 1, NVDA did not: unread
     buy_decision(config)
     later = weekday_bars(date(2026, 6, 2), [104.0, 105.0, 106.0, 107.0, 108.0])
     record = execution_of(config, later)
-    assert record.execution_replay is None
+    assert record.execution_replay.session_unread and not record.execution_replay.entry_filled
 
     config = make_config(tmp_path / "pending")  # no NVDA bar yet at all: the session's bar may follow
     buy_decision(config)
@@ -1010,10 +1017,9 @@ def test_a_run_on_a_market_holiday_places_no_order(tmp_path, caplog):
 
 @pytest.mark.unit
 def test_an_unknown_execution_replay_never_keeps_a_finished_row_open(tmp_path, caplog):
-    """Review rounds 2, 8 and 10: a row this code wrote whose execution
-    replay could not be known (here NVDA has no bar for its order session)
-    is final once its returns and plan replay are; a legacy row without the
-    field is re-read once to backfill it."""
+    """Review rounds 2, 8, 10 and 11: an execution replay that cannot be
+    known (here NVDA has no bar for its order session) is stored as
+    session_unread, which is final once returns and plan replay are."""
     import logging
 
     caplog.set_level(logging.WARNING, logger="pipeline.settle")
@@ -1023,8 +1029,8 @@ def test_an_unknown_execution_replay_never_keeps_a_finished_row_open(tmp_path, c
     spy = weekday_bars(JUN1, [50.0 + i for i in range(26)])
     late = datetime(2026, 7, 10, tzinfo=timezone.utc)
     run(config, FakeBars({"NVDA": nvda, "SPY": spy}), now=late)
-    latest = max(read_outcomes(config), key=lambda r: r.settled_at)
-    assert latest.execution_replay is None and latest.returns.d20 is not None
+    latest = latest_outcome(config)
+    assert latest.execution_replay.session_unread and latest.returns.d20 is not None
     assert "2026-06-01-us-NVDA-brief-1: no NVDA bar on 2026-06-01" in caplog.text
     again = FakeBars({"NVDA": nvda, "SPY": spy})
     run(config, again, now=late)
@@ -1061,6 +1067,47 @@ def test_the_order_session_after_the_open_holds_against_holes_and_late_records(t
 
 
 @pytest.mark.unit
+def test_a_failed_split_read_during_the_backfill_is_retried_not_frozen(tmp_path):
+    """Review round 11: a legacy row whose backfill read finds the splits
+    unreadable is appended (its returns moved) with no replays computed;
+    it must stay open, so the next readable run corrects its wrong-scale
+    plan replay and adds the execution replay."""
+    config = make_config(tmp_path)
+    write_decision(config, decision="BUY", plan=SPLIT_PLAN, plan_valid=True)
+    wrong = {"run_id": "2026-06-01-us-NVDA-brief-1", "settled_at": "2026-06-05T00:00:00Z",
+             "returns": {"d1": 0.0391, "d5": None, "d20": None},  # float noise against today's 163.10/156.95
+             "benchmark_returns": {"d1": None, "d5": None, "d20": None},
+             "plan_replay": {"entry_hit": True, "stop_hit_first": True, "target_hit_first": False,
+                             "ambiguous": False, "realized_rr": -1.0},
+             "paper": None}
+    (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(wrong) + "\n", encoding="utf-8")
+    _summary, record = split_run(config, None)
+    assert record.plan_replay.stop_hit_first and record.execution_replay is None  # kept, not computed
+    _summary, record = split_run(config, [(SPLIT_DAY, 8.0)])
+    assert record.plan_replay.target_hit_first and record.execution_replay.target_hit_first
+
+
+@pytest.mark.unit
+def test_a_legacy_row_with_an_unread_session_is_final_after_its_backfill(tmp_path):
+    config = make_config(tmp_path)
+    buy_decision(config)
+    nvda = weekday_bars(date(2026, 6, 2), [101.0 + i for i in range(25)])  # no Jun 1 bar
+    spy = weekday_bars(JUN1, [50.0 + i for i in range(26)])
+    late = datetime(2026, 7, 10, tzinfo=timezone.utc)
+    run(config, FakeBars({"NVDA": nvda, "SPY": spy}), now=late)
+    settled = latest_outcome(config).model_dump(mode="json")
+    legacy = {key: value for key, value in settled.items() if key != "execution_replay"}
+    (config.ledger_dir / "outcomes.jsonl").write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+    first = FakeBars({"NVDA": nvda, "SPY": spy})
+    run(config, first, now=late)
+    assert first.calls  # the backfill read
+    assert latest_outcome(config).execution_replay.session_unread
+    again = FakeBars({"NVDA": nvda, "SPY": spy})
+    run(config, again, now=late)
+    assert again.calls == []
+
+
+@pytest.mark.unit
 def test_a_gapped_read_never_rewrites_a_stored_execution_replay(tmp_path):
     """Review round 9: an S8a skip stored on one read must not become a
     gap-inferred plain unfilled on a later read that lacks the session."""
@@ -1070,7 +1117,7 @@ def test_a_gapped_read_never_rewrites_a_stored_execution_replay(tmp_path):
                           now=datetime(2026, 6, 5, tzinfo=timezone.utc))
     assert record.execution_replay.below_entry_zone
     summary, _ = run(config, FakeBars({"NVDA": NVDA_BARS[1:], "SPY": SPY_BARS}))
-    latest = max(read_outcomes(config), key=lambda r: r.settled_at)
+    latest = latest_outcome(config)
     assert latest.execution_replay.below_entry_zone
 
 
@@ -1159,6 +1206,7 @@ def test_an_open_fill_at_or_below_the_stop_exits_at_the_fill(tmp_path):
     {"entry_filled": True, "below_entry_zone": False, "fill_price": 100.0, "realized_rr": 1.0},
     {"entry_filled": True, "below_entry_zone": False, "fill_price": 100.0, "stop_hit_first": True,
      "ambiguous": True, "realized_rr": -1.0},
+    {"entry_filled": False, "below_entry_zone": True, "session_unread": True},
 ])
 def test_the_execution_replay_contract_rejects_inconsistent_rows(fields):
     from pydantic import ValidationError

@@ -579,14 +579,14 @@ def execution_outcome(
     factor: float,
     stored: Mapping | None,
 ) -> ExecutionReplay | None:
-    """The execution replay for ``record``, or ``None`` — unknown, the
-    stored value (if any) standing. The ticker's bar for the order's
+    """The execution replay for ``record``, or ``None`` — not yet computed,
+    the stored value (if any) standing. The ticker's bar for the order's
     session proves it traded. Without it a stored replay is never rewritten
     (a gap in this read is not news). Neither series showing the session
     means a closed day — the order placed nothing — or a hole in both, so
     that verdict waits for :data:`EXECUTION_GAP_SESSIONS` later sessions in
-    each; the ticker alone missing it (a suspension or a vendor hole) stays
-    unknown. Both are logged with the run."""
+    each; the ticker alone missing it (a suspension or a vendor hole) is
+    ``session_unread`` — unknown, and final. Both are logged with the run."""
     session_day = order_session(record, bars, bench_bars, hours)
     if session_day is None:
         return None
@@ -596,9 +596,12 @@ def execution_outcome(
         return None
     day = session_day.isoformat()
     if _has(bench_bars, session_day):
+        if not any(bar.date > session_day for bar in bars):
+            return None  # the ticker's series has not reached that session yet
         logger.warning("%s: no %s bar on %s (a suspension or a vendor hole) — execution replay unknown",
                        record.run_id, record.ticker, day)
-        return None
+        return ExecutionReplay(entry_filled=False, below_entry_zone=False, session_unread=True,
+                               stop_hit_first=False, target_hit_first=False, ambiguous=False)
     if all(sum(1 for bar in series if bar.date > session_day) >= EXECUTION_GAP_SESSIONS
            for series in (bars, bench_bars)):
         logger.warning("%s: no market session on %s after %d sessions — the order placed nothing",
@@ -780,7 +783,7 @@ def _replay_rank(replay: Mapping | None) -> int:
 
 def _execution_rank(replay: Mapping | None) -> int:
     """:func:`_replay_rank` for the execution replay: an unfilled one-session
-    order (0) is as final as a resolved exit (2)."""
+    order — or an unread session — (0) is as final as a resolved exit (2)."""
     if replay is None:
         return -1
     if replay["stop_hit_first"] or replay["target_hit_first"] or replay["ambiguous"]:
@@ -822,7 +825,7 @@ def _has_content(payload: dict) -> bool:
     )
 
 
-def _fully_settled(record: DecisionRecord, payload: dict, order_rows: list[dict], *, legacy: bool = False) -> bool:
+def _fully_settled(record: DecisionRecord, payload: dict, order_rows: list[dict]) -> bool:
     """True when the stored record can never change again: every horizon
     present on both return series, the replay terminal (exit resolved or
     ambiguous — rank 2 — or the entry window elapsed without entry — rank 0 —
@@ -835,15 +838,14 @@ def _fully_settled(record: DecisionRecord, payload: dict, order_rows: list[dict]
     for key in ("returns", "benchmark_returns"):
         if any(payload[key][label] is None for label, _ in _HORIZONS):
             return False
-    if _wants_replay(record):
-        if _replay_rank(payload["plan_replay"]) not in (0, 2):
-            return False
-        execution = _execution_rank(payload["execution_replay"])
-        # A row settled before the execution replay existed (``legacy``)
-        # backfills it once; on a row this code wrote, a null one is unknown
-        # for good once all else is final — never a reason to re-read forever.
-        if execution == 1 or (execution == -1 and legacy):
-            return False
+    if _wants_replay(record) and (
+        _replay_rank(payload["plan_replay"]) not in (0, 2)
+        or _execution_rank(payload["execution_replay"]) not in (0, 2)
+    ):
+        # A null execution replay is one not computed yet — a row settled
+        # before the field existed backfills it, and a failed split read is
+        # retried; an unknowable one is stored as ``session_unread``, final.
+        return False
     paper = payload["paper"]
     if paper is not None:
         return bool(paper["closed"])
@@ -873,6 +875,8 @@ def _describe(payload: dict) -> str:
         execution_text = "-"
     elif execution["below_entry_zone"]:
         execution_text = "below-entry-zone"
+    elif execution.get("session_unread"):
+        execution_text = "session-unread"
     elif not execution["entry_filled"]:
         execution_text = "no-fill"
     elif execution["ambiguous"]:
@@ -1002,8 +1006,7 @@ def run_settle(
             continue
         prior = existing.get(record.run_id)
         prior_payload = _outcome_payload(prior) if prior is not None else None
-        legacy = prior is not None and "execution_replay" not in prior.model_fields_set
-        if prior_payload is not None and _fully_settled(record, prior_payload, order_rows, legacy=legacy):
+        if prior_payload is not None and _fully_settled(record, prior_payload, order_rows):
             skipped += 1  # terminal record — nothing can change; skip the fetches
             continue
         due.append((record, prior_payload))

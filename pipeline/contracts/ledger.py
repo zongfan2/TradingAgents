@@ -348,10 +348,13 @@ class ExecutionReplay(ContractModel):
     """The plan as the execution adapter would have placed it (ledger
     contract): one session's day order at ``entry_zone[1]``, skipped by S8a
     when the open is below the zone, filled at the lower of open and limit,
-    the bracket live from the fill."""
+    the bracket live from the fill. ``session_unread``: the ticker has no
+    bar for the order's session (a suspension or a vendor hole) — nothing is
+    known, and that is final."""
 
     entry_filled: bool
     below_entry_zone: bool
+    session_unread: bool = False
     fill_price: float | None = None
     stop_hit_first: bool
     target_hit_first: bool
@@ -367,6 +370,8 @@ class ExecutionReplay(ContractModel):
             raise ValueError("an unfilled entry has no fill, exit or R")
         if self.below_entry_zone and self.entry_filled:
             raise ValueError("an S8a skip never fills")
+        if self.session_unread and (self.entry_filled or self.below_entry_zone):
+            raise ValueError("an unread session has no fill and no S8a verdict")
         if self.entry_filled and self.fill_price is None:
             raise ValueError("a filled entry carries its fill price")
         if (self.realized_rr is not None) != (self.stop_hit_first or self.target_hit_first):
