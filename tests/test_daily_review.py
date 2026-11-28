@@ -147,12 +147,12 @@ def test_the_review_goes_to_the_trades_group_once_and_is_archived(tmp_path, arch
     monkeypatch.setattr(dr, "closes", lambda tickers, fetch=None, **k: prices_for("NVDA", "FN"))
     sent, prompts = [], []
     text = dr.review_day(cfg, DAY, send=lambda title, t: sent.append(t),
-                         runner=lambda prompt: prompts.append(prompt) or review())
+                         runner=lambda prompt, timeout_s: prompts.append(prompt) or review())
     assert sent == [text] and text.startswith(f"🧭 每日复盘 · {DAY.isoformat()}")
     assert "策略：继续观察" in text and "• [高] 分析出错 — 4/12 ERROR" in text and "需你确认" in text
     assert SECRET_PROSE not in prompts[0] and "只提建议" in prompts[0]
     assert (archive / "reviews" / DAY.isoformat() / "review.md").read_text().startswith("🧭")
-    dr.review_day(cfg, DAY, send=lambda title, t: sent.append(t), runner=lambda prompt: review())
+    dr.review_day(cfg, DAY, send=lambda title, t: sent.append(t), runner=lambda prompt, timeout_s: review())
     assert len(sent) == 1  # key review:<day>: exactly once
 
 
@@ -163,12 +163,12 @@ def test_without_the_model_the_facts_still_go_out(tmp_path, archive, monkeypatch
     monkeypatch.setattr(dr, "closes", lambda tickers, fetch=None, **k: prices_for("NVDA", "FN", moves={"FN": 8.0}))
     sent = []
 
-    def broken(prompt):
+    def broken(prompt, timeout_s):
         raise TimeoutError("model")
 
     text = dr.review_day(cfg, DAY, send=lambda title, t: sent.append(t), runner=broken)
     assert "复盘模型不可用" in text and "FN +8.0%" in text and sent == [text]
-    bad = dr.review_day(cfg, date(2026, 11, 5), send=None, runner=lambda prompt: {**review(), "verdict": "全仓买入"})
+    bad = dr.review_day(cfg, date(2026, 11, 5), send=None, runner=lambda prompt, timeout_s: {**review(), "verdict": "全仓买入"})
     assert "复盘模型不可用" in bad  # a verdict outside the schema is no review
 
 
@@ -245,7 +245,7 @@ def test_a_broken_archive_or_macro_brief_still_sends_the_day(tmp_path, monkeypat
     monkeypatch.setattr(dr, "closes", lambda tickers, fetch=None, **k: prices_for("NVDA", "FN"))
     (cfg.macro_brief_dir / f"{DAY}.us.md").write_text("---\nas_of_date: 2026-13-45\n---\n")
     sent = []
-    text = dr.review_day(cfg, DAY, send=lambda title, t: sent.append(t), runner=lambda prompt: review())
+    text = dr.review_day(cfg, DAY, send=lambda title, t: sent.append(t), runner=lambda prompt, timeout_s: review())
     assert sent == [text] and "策略：继续观察" in text
 
 
@@ -286,7 +286,7 @@ def test_a_malformed_or_unsafe_review_falls_back_to_the_facts(tmp_path, archive,
     slot(cfg)
     monkeypatch.setattr(dr, "closes", lambda tickers, fetch=None, **k: prices_for("NVDA", "FN"))
     sent = []
-    text = dr.review_day(cfg, DAY, send=lambda title, t: sent.append(t), runner=lambda prompt: bad)
+    text = dr.review_day(cfg, DAY, send=lambda title, t: sent.append(t), runner=lambda prompt, timeout_s: bad)
     assert "复盘模型不可用" in text and sent == [text] and "evil" not in text and "<at" not in text
 
 
@@ -328,7 +328,7 @@ def test_the_usage_archive_reads_the_log_the_writer_uses_and_includes_the_review
     monkeypatch.setenv("TRADINGAGENTS_CLAUDE_USAGE_LOG", str(log))
     monkeypatch.setattr(dr, "closes", lambda tickers, fetch=None, **k: prices_for("NVDA", "FN"))
 
-    def runner(prompt):
+    def runner(prompt, timeout_s):
         log.write_text(json.dumps({"ts": "2026-11-04T22:10:00+00:00", "component": "daily_review"}) + "\n")
         return review()
 
@@ -378,7 +378,7 @@ def test_an_unwritable_archive_leaves_the_day_for_the_retry(tmp_path, monkeypatc
     blocker.write_text("x")
     monkeypatch.setenv(dr.ARCHIVE_ENV, str(blocker / "archive"))
     monkeypatch.setattr(dr, "closes", lambda tickers, fetch=None, **k: prices_for("NVDA", "FN"))
-    monkeypatch.setattr(dr, "_run_review", lambda prompt: review())
+    monkeypatch.setattr(dr, "_run_review", lambda prompt, timeout_s: review())
     monkeypatch.setattr(trade_monitor, "make_trades_sender", lambda c: None)
     assert dr.run(cfg, DAY) == 1
     assert not dr._marks(cfg, DAY)[1].exists()  # no done mark: retried after STUCK_AFTER
@@ -459,7 +459,7 @@ def test_a_truncated_price_read_is_a_fact_and_in_the_message(tmp_path, archive, 
 
     monkeypatch.setattr(dr, "closes", partial)
     prompts = []
-    text = dr.review_day(cfg, DAY, send=None, runner=lambda prompt: prompts.append(prompt) or review())
+    text = dr.review_day(cfg, DAY, send=None, runner=lambda prompt, timeout_s: prompts.append(prompt) or review())
     assert '"price_reads": {"skipped": 7, "failed": 1, "quote_filled": 0, "quote_filled_tickers": [], "failed_tickers": {}, "unfilled": {}}' in prompts[0]
     assert "行情读取不完整：跳过 7 只、失败 1 只" in text
 
@@ -473,13 +473,13 @@ def test_a_retry_after_an_archive_failure_reuses_the_queued_review(tmp_path, mon
     monkeypatch.setenv(dr.ARCHIVE_ENV, str(blocker / "archive"))
     monkeypatch.setattr(dr, "closes", lambda tickers, fetch=None, **k: prices_for("NVDA", "FN"))
     sent = []
-    first, archived = dr.review_day(cfg, DAY, send=lambda title, t: sent.append(t), runner=lambda p: review(),
+    first, archived = dr.review_day(cfg, DAY, send=lambda title, t: sent.append(t), runner=lambda p, timeout_s: review(),
                                     return_archived=True)
     assert not archived and sent == [first]
     root = tmp_path / "archive"
     monkeypatch.setenv(dr.ARCHIVE_ENV, str(root))
 
-    def again(prompt):
+    def again(prompt, timeout_s):
         raise AssertionError("no second model call")
 
     text, archived = dr.review_day(cfg, DAY, send=lambda title, t: sent.append(t), runner=again,
@@ -495,7 +495,7 @@ def test_a_past_day_run_takes_no_broker_snapshot(tmp_path, archive, monkeypatch,
     cfg = config(tmp_path)
     slot(cfg)
     monkeypatch.setattr(dr, "closes", lambda tickers, fetch=None, **k: prices_for("NVDA", "FN"))
-    monkeypatch.setattr(dr, "_run_review", lambda prompt: review())
+    monkeypatch.setattr(dr, "_run_review", lambda prompt, timeout_s: review())
     monkeypatch.setattr(trade_monitor, "make_trades_sender", lambda c: None)
     broker = FakeBroker()
     monkeypatch.setattr(trade_notify, "AlpacaReadOnly", lambda *a: broker)
@@ -516,7 +516,7 @@ def test_a_market_holiday_is_archived_not_reviewed(tmp_path, archive, monkeypatc
     monkeypatch.setattr(trade_monitor, "make_trades_sender", lambda c: lambda title, t: sent.append(t))
     monkeypatch.setattr(trade_notify, "AlpacaReadOnly", lambda *a: FakeBroker(trading=False))
 
-    def never(prompt):
+    def never(prompt, timeout_s):
         raise AssertionError("no model call on a holiday")
 
     monkeypatch.setattr(dr, "_run_review", never)
@@ -619,7 +619,7 @@ def test_an_oversized_review_is_cut_not_dropped(tmp_path, archive, monkeypatch, 
     cfg = config(tmp_path)
     slot(cfg)
     monkeypatch.setattr(dr, "closes", lambda tickers, fetch=None, **k: prices_for("NVDA", "FN"))
-    text = dr.review_day(cfg, DAY, send=None, runner=lambda prompt: big)
+    text = dr.review_day(cfg, DAY, send=None, runner=lambda prompt, timeout_s: big)
     assert "复盘模型不可用" not in text and "策略：继续观察" in text and len(text) <= dr.MAX_MESSAGE_CHARS
     checked = dr.checked_review(big)
     assert len(checked["summary"]) <= dr.MAX_FIELD_CHARS and len(checked["watch"]) <= dr.MAX_ITEMS["watch"]
@@ -633,7 +633,7 @@ def test_the_message_stays_under_its_cap(tmp_path, archive, monkeypatch):
     full = {**review(), "issues": [{"title": "t" * 290, "evidence": "e" * 290, "severity": "中"}] * 8,
             "proposals": [dict.fromkeys(("change", "why", "evidence", "risk"), "p" * 290)] * 5,
             "watch": ["w" * 290] * 6}
-    text = dr.review_day(cfg, DAY, send=None, runner=lambda prompt: full)
+    text = dr.review_day(cfg, DAY, send=None, runner=lambda prompt, timeout_s: full)
     assert len(text) <= dr.MAX_MESSAGE_CHARS and "复盘模型不可用" in text
 
 
@@ -690,7 +690,7 @@ def test_the_prompt_makes_a_proposal_hold_on_the_median_and_trimmed_mean(tmp_pat
     slot(cfg)
     monkeypatch.setattr(dr, "closes", lambda tickers, fetch=None, **k: prices_for("NVDA", "FN"))
     prompts = []
-    dr.review_day(cfg, DAY, send=None, runner=lambda prompt: prompts.append(prompt) or review())
+    dr.review_day(cfg, DAY, send=None, runner=lambda prompt, timeout_s: prompts.append(prompt) or review())
     prompt = prompts[0]
     facts = json.loads(prompt[prompt.index('{"date"'):])
     bucket = facts["scoreboard"]["horizons"]["1d"]["decision"]["BUY"]
@@ -700,6 +700,86 @@ def test_the_prompt_makes_a_proposal_hold_on_the_median_and_trimmed_mean(tmp_pat
         assert field in rules
     assert "依据还必须同时引用中位数和截尾均值" in rules
     assert "在中位数或截尾均值上方向相反或基本消失时，不得据此提出策略改动，只能列入 watch" in rules
+
+
+@pytest.mark.unit
+def test_the_prompt_itself_shows_no_dotted_path_and_forbids_one(tmp_path, archive, monkeypatch):
+    """2026-11-27: the model quoted ``us.macro`` and ``price_reads.failed``, the
+    host check dropped the review — the prompt's own ``scoreboard.horizons``
+    had shown it the form. The text around the facts shows none and says why."""
+    from pipeline.research_digest import _DOMAIN, _SYMBOL
+
+    cfg = config(tmp_path)
+    slot(cfg)
+    monkeypatch.setattr(dr, "closes", lambda tickers, fetch=None, **k: prices_for("NVDA", "FN"))
+    prompts = []
+    dr.review_day(cfg, DAY, send=None, runner=lambda prompt, timeout_s: prompts.append(prompt) or review())
+    rules = prompts[0][:prompts[0].index('{"date"')]
+    assert [t for t in _DOMAIN.findall(rules) if not _SYMBOL.fullmatch(t)] == []
+    assert "不要用点号把几个字段名连起来" in " ".join(rules.split())
+
+
+@pytest.mark.unit
+def test_a_rejected_review_is_retried_once_and_told_which_rule_failed(tmp_path, archive, monkeypatch, caplog):
+    import logging
+
+    caplog.set_level(logging.WARNING, logger="pipeline.daily_review")
+    cfg = config(tmp_path)
+    slot(cfg)
+    monkeypatch.setattr(dr, "closes", lambda tickers, fetch=None, **k: prices_for("NVDA", "FN"))
+    calls = []
+    answers = iter([{**review(), "summary": "us.macro 为 fail，所有股票只跑了 feeds 组。"}, review()])
+
+    def runner(prompt, timeout_s):
+        calls.append((prompt, timeout_s))
+        return next(answers)
+
+    text = dr.review_day(cfg, DAY, send=None, runner=runner)
+    assert "复盘模型不可用" not in text and "总结：今天一笔买入。" in text and "us.macro" not in text
+    (first, first_timeout), (second, second_timeout) = calls
+    assert first_timeout == dr.REVIEW_TIMEOUT_S
+    assert second == first + dr.REVIEW_RETRY_NOTE.format(reason="a review field carries a host")
+    assert dr.REVIEW_RETRY_MIN_S <= second_timeout <= dr.REVIEW_TIMEOUT_S
+    assert "rejected (a review field carries a host) — retrying once" in caplog.text
+
+
+@pytest.mark.unit
+def test_the_retry_shares_the_budget_and_only_a_rejection_earns_one():
+    now = [1000.0]
+
+    def clock():
+        return now[0]
+
+    def calls_to(answers, spend=0.0):
+        seen = []
+
+        def call(prompt, timeout_s):
+            seen.append(timeout_s)
+            now[0] += spend
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        return call, seen
+
+    bad = {**review(), "summary": "详见 evil.com/x"}
+    call, seen = calls_to([bad, review()], spend=40.0)  # the retry gets what is left
+    assert dr.reviewed(call, "p", clock=clock)["summary"] == "今天一笔买入。"
+    assert seen == [dr.REVIEW_TIMEOUT_S, dr.REVIEW_TIMEOUT_S - 40.0]
+    call, seen = calls_to([bad, bad])  # rejected twice: no third call
+    with pytest.raises(dr.ReviewRejected):
+        dr.reviewed(call, "p", clock=clock)
+    assert len(seen) == 2
+    spent = dr.REVIEW_TIMEOUT_S - dr.REVIEW_RETRY_MIN_S + 1
+    call, seen = calls_to([bad, review()], spend=spent)  # too little left: no retry
+    with pytest.raises(dr.ReviewRejected):
+        dr.reviewed(call, "p", clock=clock)
+    assert len(seen) == 1
+    call, seen = calls_to([TimeoutError("model"), review()])  # not a rejection: no retry
+    with pytest.raises(TimeoutError):
+        dr.reviewed(call, "p", clock=clock)
+    assert len(seen) == 1
 
 
 @pytest.mark.unit
@@ -738,7 +818,7 @@ def test_the_prompt_judges_on_multi_session_horizons(tmp_path, archive, monkeypa
     slot(cfg)
     monkeypatch.setattr(dr, "closes", lambda tickers, fetch=None, **k: prices_for("NVDA", "FN"))
     prompts = []
-    dr.review_day(cfg, DAY, send=None, runner=lambda prompt: prompts.append(prompt) or review())
+    dr.review_day(cfg, DAY, send=None, runner=lambda prompt, timeout_s: prompts.append(prompt) or review())
     assert "以 3d/5d 为准" in prompts[0] and '"horizons"' in prompts[0]
 
 
@@ -910,7 +990,7 @@ def test_the_reviews_own_quote_fills_are_named_in_the_archive(tmp_path, archive,
         return prices_for("NVDA", "FN")
 
     monkeypatch.setattr(dr, "closes", read)
-    dr.review_day(cfg, DAY, send=None, runner=lambda prompt: review())
+    dr.review_day(cfg, DAY, send=None, runner=lambda prompt, timeout_s: review())
     assert json.loads((archive / "prices" / DAY.isoformat() / "quote_filled.json").read_text()) == ["SPY"]
 
 
@@ -953,7 +1033,7 @@ def test_quote_fills_are_named_even_when_the_facts_build_fails(tmp_path, archive
 
     monkeypatch.setattr(dr, "closes", read)
     monkeypatch.setattr(dr, "build_facts", broken)
-    dr.review_day(cfg, DAY, send=None, runner=lambda prompt: review())
+    dr.review_day(cfg, DAY, send=None, runner=lambda prompt, timeout_s: review())
     assert json.loads((archive / "prices" / DAY.isoformat() / "quote_filled.json").read_text()) == ["SPY"]
 
 
@@ -1063,7 +1143,7 @@ def test_an_unsafe_review_still_falls_back_and_the_log_names_the_rule(tmp_path, 
     cfg = config(tmp_path)
     slot(cfg)
     monkeypatch.setattr(dr, "closes", lambda tickers, fetch=None, **k: prices_for("NVDA", "FN"))
-    text = dr.review_day(cfg, DAY, send=None, runner=lambda prompt: {**review(), "summary": "详见 evil.com/x"})
+    text = dr.review_day(cfg, DAY, send=None, runner=lambda prompt, timeout_s: {**review(), "summary": "详见 evil.com/x"})
     assert "复盘模型不可用" in text
     assert "model unavailable (a review field is not plain text)" in caplog.text and "evil" not in caplog.text
 
@@ -1108,7 +1188,7 @@ def test_a_failed_model_call_never_writes_its_text_to_the_log(tmp_path, archive,
     slot(cfg)
     monkeypatch.setattr(dr, "closes", lambda tickers, fetch=None, **k: prices_for("NVDA", "FN"))
 
-    def failing(prompt):
+    def failing(prompt, timeout_s):
         raise EnvelopeError("claude -p returned error result: see evil.com secret")
 
     text = dr.review_day(cfg, DAY, send=None, runner=failing)
@@ -1150,7 +1230,7 @@ def test_the_review_prompt_lists_the_rules_in_force(tmp_path, archive, monkeypat
     slot(cfg)
     monkeypatch.setattr(dr, "closes", lambda tickers, fetch=None, **k: prices_for("NVDA", "FN"))
     prompts = []
-    dr.review_day(cfg, DAY, send=None, runner=lambda prompt: prompts.append(prompt) or review())
+    dr.review_day(cfg, DAY, send=None, runner=lambda prompt, timeout_s: prompts.append(prompt) or review())
     assert "当前已生效的交易规则" in prompts[0] and "简报方向为「分歧」时不开新仓" in prompts[0]
 
 
@@ -1196,7 +1276,7 @@ def test_the_review_carries_the_influencer_shadow_and_archives_it(tmp_path, arch
                                  "published_at": "2026-11-03T20:00:00+00:00"}) + "\n")
     monkeypatch.setattr(dr, "_today_new_york", lambda: DAY)
     prompts = []
-    dr.review_day(cfg, DAY, send=None, runner=lambda prompt: prompts.append(prompt) or review())
+    dr.review_day(cfg, DAY, send=None, runner=lambda prompt, timeout_s: prompts.append(prompt) or review())
     assert '"influencer_shadow"' in prompts[0] and "影子评估" in prompts[0]
     copy = archive / "influencers" / DAY.isoformat() / "victor.jsonl"
     kept = copy.read_text()
@@ -1218,5 +1298,5 @@ def test_a_failing_influencer_step_never_costs_the_review(tmp_path, archive, mon
     slot(cfg)
     monkeypatch.setattr(dr, "closes", lambda tickers, fetch=None, **k: prices_for("NVDA", "FN"))
     monkeypatch.setattr(influencer_calls, "shadow_summary", lambda config: (_ for _ in ()).throw(ValueError("x")))
-    text = dr.review_day(cfg, DAY, send=None, runner=lambda prompt: review())
+    text = dr.review_day(cfg, DAY, send=None, runner=lambda prompt, timeout_s: review())
     assert "复盘模型不可用" not in text

@@ -44,7 +44,16 @@ STUCK_AFTER = timedelta(hours=2)
 SCOREBOARD_SESSIONS = 20
 #: A move at least this large on the day makes a non-analysed name worth naming.
 MISSED_MOVE_PCT = 5.0
+#: The model's whole budget: a rejected review's one retry gets what the
+#: first call left, so a retry never stretches the watchdog's run.
 REVIEW_TIMEOUT_S = 300.0
+#: A retry starts only with at least this much of the budget left (a review
+#: call takes 25–51 s, 2026-11).
+REVIEW_RETRY_MIN_S = 90.0
+#: Appended to a rejected review's prompt for its one retry; ``reason`` is the
+#: check's own fixed text (ReviewRejected), never the model's.
+REVIEW_RETRY_NOTE = ("\n\n上一次的输出没有通过检查（{reason}），已整条作废。请按上面的规则重新输出完整的复盘："
+                     "不要写网址、域名或标记标签，引用字段时不要用点号把字段名连起来。")
 #: cn: the CSI 300 ETF — Yahoo serves the CSI 300 index (000300.SS) as a
 #: single latest bar, so the index never had a day change (2026-11-09).
 #: hk: the Tracker Fund (2800.HK, the HSI ETF) — Yahoo lists ^HSI two
@@ -810,7 +819,7 @@ core_analysed 为 false 的市场按配置只做催化剂触发的研究，核�
 （trigger 为 core-session-off），这是有意设计，不要当作问题或遗漏报告；
 brief_used 不为空表示分析用的是那一天的旧简报（当天简报缺失时按合约沿用前一天的）；
 未分析却大幅波动的股票（missed_moves）；宏观判断；分析出错的原因分类（unrecorded 表示出错但没有留下用量记录、原因未知，常见于调用前就被拒，如认证失败）；账户、持仓与成交；
-以及最近 {sessions} 个交易日的滚动统计（scoreboard.horizons：决策后 1d/3d/5d 个交易日相对基准的超额收益，
+以及最近 {sessions} 个交易日的滚动统计（scoreboard 里的 horizons：决策后 1d/3d/5d 个交易日相对基准的超额收益，
 按分析结论 decision、简报方向 impact、PM 评级 pm_rating 分组；每组有样本数 n、平均 mean_excess_pct、
 中位数 median_excess_pct、截尾均值 trimmed_mean_excess_pct（两端各去掉 10% 的样本，不足 10 个时不去）
 和不同股票数 tickers（同一只股票连续多天的样本相互重叠）；尚未走完的区间不计入）。
@@ -830,6 +839,8 @@ brief_used 不为空表示分析用的是那一天的旧简报（当天简报缺
 
 规则：只使用下面的事实，不要搜索、不要引用外部信息、不要编造任何数字；数字写阿拉伯数字；
 不要写网址、域名或任何 HTML/标记标签（比较可以写"大于/小于"或 >、<）；
+引用事实里的字段时只写字段名本身（如 failed、horizons），不要用点号把几个字段名连起来：
+点号后面接英文字母的写法会被当成域名，整条复盘作废（A股/港股代码如 510300.SS 不受影响）；
 每段文字不超过 {max_chars} 字，问题最多 {max_issues} 条、建议最多 {max_proposals} 条、观察最多 {max_watch} 条。
 你只提建议，任何改动都由人决定。
 
@@ -844,7 +855,7 @@ influencer_shadow 是博主视频标题观点的影子评估（只记录、不�
 {facts}"""
 
 
-def _run_review(prompt: str) -> dict:
+def _run_review(prompt: str, timeout_s: float = REVIEW_TIMEOUT_S) -> dict:
     """One hermetic call on the evaluator's model, schema-bound JSON. A call
     that used a web tool is rejected: the review is the facts' alone."""
     from pipeline.claude_cli import (
@@ -863,7 +874,7 @@ def _run_review(prompt: str) -> dict:
     command = claude_command(model, effort, "--json-schema", json.dumps(REVIEW_SCHEMA), role="eval")
     try:
         proc = subprocess.run(command, input=prompt, capture_output=True, text=True,
-                              timeout=REVIEW_TIMEOUT_S, env=call_env(command))
+                              timeout=timeout_s, env=call_env(command))
     except subprocess.TimeoutExpired as exc:
         record_failed_call("daily_review", model, effort, timeout_stdout(exc))
         raise
@@ -925,6 +936,26 @@ def checked_review(review: object) -> dict:
                       for p in proposals],
         "watch": [text(w) for w in watch],
     }
+
+
+def reviewed(call, prompt: str, clock=None) -> dict:
+    """The checked review of ``call(prompt, timeout_s=…)``. A review the check
+    rejects gets one retry, its prompt told which rule failed, within what is
+    left of REVIEW_TIMEOUT_S (none under REVIEW_RETRY_MIN_S): a call's output
+    varies, and 2026-11-27's was dropped for writing ``us.macro``. Any other
+    failure (timeout, envelope, web tools) is not retried."""
+    import time as _time
+
+    clock = clock or _time.monotonic
+    deadline = clock() + REVIEW_TIMEOUT_S
+    try:
+        return checked_review(call(prompt, timeout_s=REVIEW_TIMEOUT_S))
+    except ReviewRejected as exc:
+        left = deadline - clock()
+        if left < REVIEW_RETRY_MIN_S:
+            raise
+        logger.warning("daily review: rejected (%s) — retrying once", exc)
+        return checked_review(call(prompt + REVIEW_RETRY_NOTE.format(reason=exc), timeout_s=left))
 
 
 def render(day: date, facts: dict, review: dict | None) -> str:
@@ -1019,11 +1050,11 @@ def review_day(config: PipelineConfig, day: date, *, broker=None, send=None, run
         review = None
         if "error" not in facts:
             try:
-                review = checked_review((runner or _run_review)(REVIEW_PROMPT.format(
+                review = reviewed(runner or _run_review, REVIEW_PROMPT.format(
                     date=day.isoformat(), sessions=facts["scoreboard"]["sessions"], max_chars=MAX_FIELD_CHARS,
                     max_issues=MAX_ITEMS["issues"], max_proposals=MAX_ITEMS["proposals"],
                     max_watch=MAX_ITEMS["watch"], rules=rules_text(),
-                    facts=json.dumps(facts, ensure_ascii=False, default=str))))
+                    facts=json.dumps(facts, ensure_ascii=False, default=str)))
             except Exception as exc:
                 # Only a check's own message is logged (it names the failed rule);
                 # any other error — an envelope's text included — logs its class.
