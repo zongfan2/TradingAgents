@@ -866,8 +866,11 @@ def test_the_orders_session_is_never_moved_to_a_later_bar(tmp_path):
 
     config = make_config(tmp_path / "pending")  # no NVDA bar yet at all: the session's bar may follow
     buy_decision(config)
-    record = execution_of(config, [bar(date(2026, 5, 29), 101.0)])
-    assert record.execution_replay is None
+    run(config, FakeBars({"NVDA": [bar(date(2026, 5, 29), 101.0)], "SPY": SPY_BARS[:3]}))
+    assert latest_outcome(config).execution_replay is None
+    run(config, FakeBars({"NVDA": [bar(date(2026, 5, 29), 101.0)], "SPY": SPY_BARS}),  # SPY 7 sessions on
+        now=datetime(2026, 6, 12, tzinfo=timezone.utc))
+    assert latest_outcome(config).execution_replay.session_unread  # a delisting: bounded, then final
 
     config = make_config(tmp_path / "benchmark-gap")  # SPY's series misses Jun 1; NVDA's bar proves it
     buy_decision(config)
@@ -1004,7 +1007,8 @@ def test_a_run_on_a_market_holiday_places_no_order(tmp_path, caplog):
     caplog.set_level(logging.WARNING, logger="pipeline.settle")
     config = make_config(tmp_path / "soon")
     buy_decision(config, date_iso="2026-05-30", decided_at="2026-05-30T12:00:00Z")  # a Saturday
-    record = execution_of(config, [bar(JUN1, 99.5, low=99.0, open_=99.8)])
+    run(config, FakeBars({"NVDA": [bar(JUN1, 99.5, low=99.0, open_=99.8)], "SPY": SPY_BARS[:3]}))
+    record = latest_outcome(config)
     assert record.execution_replay is None  # SPY printed fewer than 5 sessions since: waits
     assert "2026-05-30-us-NVDA-brief-1: no market session on 2026-05-30 yet" in caplog.text
 
@@ -1069,11 +1073,11 @@ def test_the_order_session_after_the_open_holds_against_holes_and_late_records(t
     nvda = [bar(JUN1, 101.0, low=100.5), bar(date(2026, 6, 2), 103.0, low=101.0, open_=102.0),
             bar(date(2026, 6, 3), 100.0, low=99.0, open_=100.0)]
     run(config, FakeBars({"NVDA": nvda, "SPY": SPY_BARS}), now=datetime(2026, 6, 4, tzinfo=timezone.utc))
-    assert latest_outcome(config).execution_replay.session == date(2026, 6, 2)
+    assert latest_outcome(config).execution_replay.session_date == date(2026, 6, 2)
     holed = [b for b in nvda if b.date != date(2026, 6, 2)]
     run(config, FakeBars({"NVDA": holed, "SPY": [b for b in SPY_BARS if b.date != date(2026, 6, 2)]}))
     pinned = latest_outcome(config).execution_replay
-    assert pinned.session == date(2026, 6, 2) and not pinned.entry_filled  # never a Jun 3 fill
+    assert pinned.session_date == date(2026, 6, 2) and not pinned.entry_filled  # never a Jun 3 fill
 
     config = make_config(tmp_path / "late-record")
     buy_decision(config, decided_at="2026-06-03T15:00:00Z")  # dated Jun 1, decided Jun 3 mid-session
@@ -1174,6 +1178,37 @@ def test_the_default_bars_fetcher_reads_split_only_ohlc_and_the_adjusted_close(m
 
 
 @pytest.mark.unit
+def test_the_default_read_is_one_history_call_per_symbol(tmp_path, monkeypatch):
+    """Review round 14: bars and splits come from one history read per
+    symbol, so a run never pays twice nor mixes two vendor states."""
+    import sys
+    import types
+
+    import pandas as pd
+
+    calls = []
+
+    class FakeTicker:
+        def __init__(self, symbol):
+            self.symbol = symbol
+
+        def history(self, **kwargs):
+            calls.append(self.symbol)
+            assert kwargs["auto_adjust"] is False and kwargs["actions"] is True
+            days = pd.to_datetime([b.date for b in NVDA_BARS]).tz_localize("America/New_York")
+            closes = [b.close for b in NVDA_BARS]
+            return pd.DataFrame({"Open": closes, "High": closes, "Low": closes, "Close": closes,
+                                 "Adj Close": closes, "Stock Splits": [0.0] * len(closes)}, index=days)
+
+    monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(Ticker=FakeTicker))
+    config = make_config(tmp_path)
+    buy_decision(config)
+    settle.run_settle(config=config, session="us", refresh_runner=FakeRefresh(), clock=lambda: NOW_LATE)
+    assert sorted(calls) == ["NVDA", "SPY"]
+    assert latest_outcome(config).execution_replay is not None
+
+
+@pytest.mark.unit
 def test_a_bar_without_an_adjusted_close_is_kept_on_its_close(monkeypatch, caplog):
     import logging
     import sys
@@ -1231,13 +1266,16 @@ def test_the_execution_replay_contract_rejects_inconsistent_rows(fields):
 
     from pipeline.contracts.ledger import ExecutionReplay
 
-    base = {"session": "2026-06-01", "stop_hit_first": False, "target_hit_first": False, "ambiguous": False}
+    base = {"session_date": "2026-06-01", "stop_hit_first": False, "target_hit_first": False, "ambiguous": False}
     ExecutionReplay.model_validate({**base, "entry_filled": False, "below_entry_zone": False})  # the base is valid
     with pytest.raises(ValidationError):
         ExecutionReplay.model_validate({**base, **fields})
-    with pytest.raises(ValidationError):  # the session is required
+    with pytest.raises(ValidationError):  # the session date is required, under its own name
         ExecutionReplay.model_validate({"stop_hit_first": False, "target_hit_first": False, "ambiguous": False,
                                         "entry_filled": False, "below_entry_zone": False})
+    with pytest.raises(ValidationError):
+        ExecutionReplay.model_validate({**base, "session": "2026-06-01", "entry_filled": False,
+                                        "below_entry_zone": False})
 
 
 # ---------------------------------------------------------------------------

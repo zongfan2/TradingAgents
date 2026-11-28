@@ -122,10 +122,11 @@ _FILLEDISH = ("filled", "partially_filled")
 #: less); a smaller one only when the mid sits near the close — no guard can
 #: tell an unlisted 11:10 from a plan 9 % under the close.
 SCALE_TOLERANCE = 0.12
-#: Neither the ticker nor the benchmark shows the order's session while each
-#: has printed this many later ones ⇒ the market was closed that day (a
-#: holiday run) and the order placed nothing; fewer, and the replay waits —
-#: a vendor hole in both series may still be repaired.
+#: The benchmark — the calendar — has printed this many sessions past the
+#: order's without the ticker's bar for it ⇒ the verdict is drawn: the market
+#: was closed that day (no benchmark bar either: a holiday run placed
+#: nothing) or the ticker did not trade it (``session_unread``). Fewer, and
+#: the replay waits — a vendor hole may still be repaired.
 EXECUTION_GAP_SESSIONS = 5
 _CLOSE_CID_RE = re.compile(r"-close-[1-9][0-9]*$")
 _EPS = 1e-9
@@ -254,6 +255,53 @@ class DailyBar:
 BarsFetcher = Callable[[str, date, date], "list[DailyBar]"]
 
 
+def _history(symbol: str, start: date, end: date):
+    """One yfinance daily history read: split-only OHLC, the adjusted close
+    and the actions columns (the bars and the splits both come from it)."""
+    import yfinance as yf
+
+    from tradingagents.dataflows.symbol_utils import normalize_symbol
+
+    return yf.Ticker(normalize_symbol(symbol)).history(
+        start=start.isoformat(),
+        end=(end + timedelta(days=1)).isoformat(),
+        interval="1d",
+        auto_adjust=False,
+        actions=True,
+    )
+
+
+def _bars_from(history, symbol: str) -> list[DailyBar]:
+    if history is None or history.empty:
+        return []
+    bars: list[DailyBar] = []
+    for idx, row in history.iterrows():
+        values = [row.get(field) for field in ("Open", "High", "Low", "Close")]
+        if any(value is None or not math.isfinite(float(value)) for value in values):
+            continue
+        adjusted = row.get("Adj Close")
+        usable = adjusted is not None and math.isfinite(float(adjusted)) and float(adjusted) > 0
+        bars.append(DailyBar(idx.date(), *(float(value) for value in values),
+                             adj_close=float(adjusted) if usable else None))
+    if any(bar.adj_close is None for bar in bars):
+        # One basis per series: a return never divides an adjusted close by
+        # an unadjusted one.
+        logger.warning("daily bars for %s lack an Adj Close on some row — returns use the close", symbol)
+        bars = [DailyBar(bar.date, bar.open, bar.high, bar.low, bar.close) for bar in bars]
+    return bars
+
+
+def _splits_from(history) -> list[tuple[date, float]] | None:
+    if history is None or history.empty or "Stock Splits" not in history.columns:
+        return None
+    splits: list[tuple[date, float]] = []
+    for idx, ratio in history["Stock Splits"].items():
+        value = float(ratio)
+        if math.isfinite(value) and value > 0 and value != 1.0:
+            splits.append((idx.date(), value))
+    return splits
+
+
 def default_bars_fetcher(symbol: str, start: date, end: date) -> list[DailyBar]:
     """Daily OHLC from the same yfinance series the rest of the pipeline uses
     (symbol normalized identically). The OHLC are split-adjusted only and
@@ -264,33 +312,7 @@ def default_bars_fetcher(symbol: str, start: date, end: date) -> list[DailyBar]:
     10-16 target-first replay into a stop on a re-settle). Any failure
     returns no bars — the caller then simply computes nothing new this run."""
     try:
-        import yfinance as yf
-
-        from tradingagents.dataflows.symbol_utils import normalize_symbol
-
-        history = yf.Ticker(normalize_symbol(symbol)).history(
-            start=start.isoformat(),
-            end=(end + timedelta(days=1)).isoformat(),
-            interval="1d",
-            auto_adjust=False,
-        )
-        if history is None or history.empty:
-            return []
-        bars: list[DailyBar] = []
-        for idx, row in history.iterrows():
-            values = [row.get(field) for field in ("Open", "High", "Low", "Close")]
-            if any(value is None or not math.isfinite(float(value)) for value in values):
-                continue
-            adjusted = row.get("Adj Close")
-            usable = adjusted is not None and math.isfinite(float(adjusted)) and float(adjusted) > 0
-            bars.append(DailyBar(idx.date(), *(float(value) for value in values),
-                                 adj_close=float(adjusted) if usable else None))
-        if any(bar.adj_close is None for bar in bars):
-            # One basis per series: a return never divides an adjusted close
-            # by an unadjusted one.
-            logger.warning("daily bars for %s lack an Adj Close on some row — returns use the close", symbol)
-            bars = [DailyBar(bar.date, bar.open, bar.high, bar.low, bar.close) for bar in bars]
-        return bars
+        return _bars_from(_history(symbol, start, end), symbol)
     except Exception as exc:
         logger.warning("daily bars fetch failed for %s: %s", symbol, _one_line(exc))
         return []
@@ -308,28 +330,23 @@ def default_splits_fetcher(symbol: str, start: date, end: date) -> list[tuple[da
     may be missing, as SNDK's were after 2026-11-20). An empty or failed read
     is ``None``: unknown, not "no splits"."""
     try:
-        import yfinance as yf
-
-        from tradingagents.dataflows.symbol_utils import normalize_symbol
-
-        history = yf.Ticker(normalize_symbol(symbol)).history(
-            start=start.isoformat(),
-            end=(end + timedelta(days=1)).isoformat(),
-            interval="1d",
-            auto_adjust=False,
-            actions=True,
-        )
-        if history is None or history.empty or "Stock Splits" not in history.columns:
-            return None
-        splits: list[tuple[date, float]] = []
-        for idx, ratio in history["Stock Splits"].items():
-            value = float(ratio)
-            if math.isfinite(value) and value > 0 and value != 1.0:
-                splits.append((idx.date(), value))
-        return splits
+        return _splits_from(_history(symbol, start, end))
     except Exception as exc:
         logger.warning("split history fetch failed for %s: %s", symbol, _one_line(exc))
         return None
+
+
+def default_bars_and_splits(symbol: str, start: date, end: date
+                            ) -> tuple[list[DailyBar], list[tuple[date, float]] | None]:
+    """Both from one history read — what settle uses with no fetcher
+    injected (one network call per symbol, and bars and splits can never
+    straddle a vendor adjustment)."""
+    try:
+        history = _history(symbol, start, end)
+    except Exception as exc:
+        logger.warning("daily bars fetch failed for %s: %s", symbol, _one_line(exc))
+        return [], None
+    return _bars_from(history, symbol), _splits_from(history)
 
 
 def _no_splits(_symbol: str, _start: date, _end: date) -> list[tuple[date, float]]:
@@ -506,20 +523,20 @@ def replay_execution(
         return None
     day = bars[first]
     if day.open < low * (1 - ENTRY_ZONE_GAP_TOLERANCE):
-        return ExecutionReplay(session=session_day, entry_filled=False, below_entry_zone=True,
+        return ExecutionReplay(session_date=session_day, entry_filled=False, below_entry_zone=True,
                                stop_hit_first=False, target_hit_first=False, ambiguous=False)
     if day.open <= entry:
         fill, at_open = day.open, True
     elif day.low <= entry:
         fill, at_open = entry, False
     else:
-        return ExecutionReplay(session=session_day, entry_filled=False, below_entry_zone=False,
+        return ExecutionReplay(session_date=session_day, entry_filled=False, below_entry_zone=False,
                                stop_hit_first=False, target_hit_first=False, ambiguous=False)
     risk = entry - stop
 
     def outcome(kind: str | None, exit_price: float | None = None) -> ExecutionReplay:
         return ExecutionReplay(
-            session=session_day,
+            session_date=session_day,
             entry_filled=True,
             below_entry_zone=False,
             fill_price=fill * factor,
@@ -595,7 +612,7 @@ def execution_outcome(
     ``session_unread`` — unknown, and final. Both are logged with the run."""
     # A stored replay names its session: a recompute keeps it, so a later
     # read missing that day can never move the order.
-    session_day = (date.fromisoformat(str(stored["session"])) if stored is not None
+    session_day = (date.fromisoformat(str(stored["session_date"])) if stored is not None
                    else order_session(record, bars, bench_bars, hours))
     if session_day is None:
         return None
@@ -604,19 +621,24 @@ def execution_outcome(
     if stored is not None:
         return None
     day = session_day.isoformat()
+    # Every wait is bounded by the benchmark — the calendar: once it has
+    # printed EXECUTION_GAP_SESSIONS sessions past the order's, the verdict
+    # is drawn and the row can become final.
+    settled_calendar = sum(1 for bar in bench_bars if bar.date > session_day) >= EXECUTION_GAP_SESSIONS
     if _has(bench_bars, session_day):
-        if not any(bar.date > session_day for bar in bars):
+        if not any(bar.date > session_day for bar in bars) and not settled_calendar:
+            logger.warning("%s: no %s bar on %s yet — the execution replay waits", record.run_id,
+                           record.ticker, day)
             return None  # the ticker's series has not reached that session yet
-        logger.warning("%s: no %s bar on %s (a suspension or a vendor hole) — execution replay unknown",
-                       record.run_id, record.ticker, day)
-        return ExecutionReplay(session=session_day, entry_filled=False, below_entry_zone=False,
+        logger.warning("%s: no %s bar on %s (a suspension, a delisting or a vendor hole) — execution "
+                       "replay unknown", record.run_id, record.ticker, day)
+        return ExecutionReplay(session_date=session_day, entry_filled=False, below_entry_zone=False,
                                session_unread=True, stop_hit_first=False, target_hit_first=False,
                                ambiguous=False)
-    if all(sum(1 for bar in series if bar.date > session_day) >= EXECUTION_GAP_SESSIONS
-           for series in (bars, bench_bars)):
+    if settled_calendar:
         logger.warning("%s: no market session on %s after %d sessions — the order placed nothing",
                        record.run_id, day, EXECUTION_GAP_SESSIONS)
-        return ExecutionReplay(session=session_day, entry_filled=False, below_entry_zone=False,
+        return ExecutionReplay(session_date=session_day, entry_filled=False, below_entry_zone=False,
                                stop_hit_first=False, target_hit_first=False, ambiguous=False)
     logger.warning("%s: no market session on %s yet — the execution replay waits", record.run_id, day)
     return None
@@ -987,6 +1009,7 @@ def run_settle(
         raise ValueError(f"unknown session {session!r} — expected one of {sorted(SESSIONS)}")
     now = clock()
     slot_date = slot_date or session_date(session, now)
+    combined = bars_fetcher is None and splits_fetcher is None  # the defaults: one read per symbol
     fetch = bars_fetcher or default_bars_fetcher
     fetch_splits = splits_fetcher or (default_splits_fetcher if bars_fetcher is None else _no_splits)
 
@@ -1026,14 +1049,23 @@ def run_settle(
     fetch_cache: dict[str, list[DailyBar]] = {}
     splits_cache: dict[str, list[tuple[date, float]] | None] = {}
 
+    def read(symbol: str) -> None:
+        if combined:
+            fetch_cache[symbol], splits_cache[symbol] = default_bars_and_splits(symbol, starts[symbol], end)
+        else:
+            fetch_cache[symbol] = fetch(symbol, starts[symbol], end)
+
     def bars_for(symbol: str, hours: MarketHours) -> list[DailyBar]:
         if symbol not in fetch_cache:
-            fetch_cache[symbol] = fetch(symbol, starts[symbol], end)
+            read(symbol)
         return usable_bars(fetch_cache[symbol], hours, now)
 
     def splits_for(symbol: str) -> list[tuple[date, float]] | None:
         if symbol not in splits_cache:
-            splits_cache[symbol] = fetch_splits(symbol, starts[symbol], end)
+            if combined and symbol not in fetch_cache:
+                read(symbol)
+            else:
+                splits_cache[symbol] = fetch_splits(symbol, starts[symbol], end)
         return splits_cache[symbol]
 
     for record, prior_payload in due:
