@@ -221,16 +221,20 @@ staleness around a holiday, never under-report it.
   the order's), so judge execution rules on `execution_replay`.
 - `execution_replay` (added 2026-11-28; absent on older rows until settle
   backfills them — one read per symbol) replays the order the execution
-  adapter places, on the same eligible bars: a limit at `entry_zone[1]` for
-  the **first eligible session only** (the stale-entry cancel takes it
-  after one trading day). That session opening more than S8a's tolerance
+  adapter places: a limit at `entry_zone[1]` for **one session only** —
+  the first session of the market's calendar (the benchmark's bars) opening
+  at/after `decided_at`; the stale-entry cancel takes it after one trading
+  day, so while the ticker has no bar for that session the replay stays
+  null, never moved to a later day. That session opening more than S8a's tolerance
   (1 %) below `entry_zone[0]` ⇒ `below_entry_zone: true`, unfilled. Else
   open ≤ `entry_zone[1]` ⇒ filled at the open; low ≤ `entry_zone[1]` ⇒
   filled at the limit; else unfilled. The bracket is live from the fill: on
   the fill bar a stop touch is a stop, a target touch is a target after an
   open fill and `ambiguous` after a limit fill (its high may precede the
-  fill), both touched is `ambiguous`; on later bars an open through a level
-  exits at the open, then first touch as in `plan_replay`. `fill_price` is
+  fill), both touched is `ambiguous`, and a fill at or below the stop (an
+  open within S8a's 1 % but under a stop that close) is a stop exiting at
+  the fill (R 0); on later bars an open through a level exits at the open,
+  then first touch as in `plan_replay`. `fill_price` is
   on the plan's price scale; `realized_rr` = (exit − fill) /
   (`entry_zone[1]` − stop), the sizing's risk unit, null until a stop or
   target exit. The daily bar stands in for the 09:45 New York quote the
@@ -238,14 +242,26 @@ staleness around a holiday, never under-report it.
   530.26), so a gap day's fill can be off by the first 15 minutes' move.
   Rule filters on top of the order (S5 eval gates, S8c, S9 maintain) are
   the reader's to apply.
-- **Split scale** (both replays): plan levels are prices of the decision
-  day and bars are split-adjusted, so the levels are divided by the ratio
-  of every split taking effect at a session open after `decided_at` (as the
-  bars' own history lists it). An unreadable split history, or a scaled
-  `entry_zone[1]` more than 2× off the anchor close (a split not listed
-  yet), leaves both replays null for that run — never a replay on prices of
-  another scale (2026-11-20: SNDK's 8:1 split had turned a +1.44 R target
-  into a −1.0 R stop).
+- **Price scale** (both replays): plan levels are the decision day's
+  prices, so the replays run on split-adjusted, **not dividend-adjusted**
+  OHLC (a later dividend lowering past highs and lows flipped a 10-16 MSFT
+  target into a stop on a re-settle), and the levels are divided by the
+  ratio of every split taking effect at a session open after `decided_at`
+  (as the bars' own history lists it); `returns` stay on the dividend-
+  adjusted close. An unreadable split history, or a scaled entry mid more
+  than 20 % off the last close before `decided_at` (the plan validator held
+  it within 10 %; a split not listed yet), leaves both replays null for
+  that run — never a replay on prices of another scale (2026-11-20: SNDK's
+  8:1 split had turned a +1.44 R target into a −1.0 R stop). For a record a
+  split took effect after, a replay computed on the verified scale replaces
+  the stored one at any rank, since the stored one may predate the split's
+  listing; otherwise a replay never moves backwards. The one-time backfill
+  recomputes both replays on these bars, so a stored `plan_replay` can
+  change where it was computed on another scale; it re-reads the row's
+  returns too, which merge as on any settle run (computed values win), so a
+  vendor revision since the first settle lands then (a dry run on the
+  2026-11-28 ledger: 1 plan replay changed — SNDK's — and 2 cn benchmark d20
+  values; the rest float noise).
 
 ## A/B aggregate definitions (computed on demand — by the webui/report script — never stored)
 
