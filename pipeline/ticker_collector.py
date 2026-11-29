@@ -51,7 +51,7 @@ from pathlib import Path
 
 import yaml
 
-from pipeline import price_tape as price_tape_module
+from pipeline import news_feed as news_feed_module, price_tape as price_tape_module
 from pipeline.claude_cli import (
     EnvelopeError,
     call_env,
@@ -333,6 +333,7 @@ def render_ticker_prompt(
     template_path: str | Path | None = None,
     max_searches: int | None = None,
     price_tape: str = price_tape_module.UNAVAILABLE,
+    news_feed: str = "",
 ) -> str:
     """Render the per-ticker deep-search prompt; any placeholder left
     unresolved raises (never send a partial render to the backend)."""
@@ -349,6 +350,8 @@ def render_ticker_prompt(
             "SEED": seed_block,
             "SEARCH_BUDGET": render_search_budget(max_searches),
             "PRICE_TAPE": price_tape,
+            # specs/us-news-feed.md: "" (off, non-us, empty) leaves the prompt unchanged.
+            "NEWS_FEED": news_feed,
             # Only a writer that has a tape may cite it or take numbers from it
             # (specs/price-tape.md P2).
             "TAPE_CITATION_RULE": "" if no_tape else (
@@ -606,6 +609,7 @@ def collect_one(
         price_tape = price_tape_module.render_tape(job.ticker, as_of)
         logger.info("price tape for %s: newest %s, sha256 %s", job.ticker,
                     price_tape_module.newest_session(price_tape), price_tape_module.tape_digest(price_tape))
+        news_feed = news_feed_module.render_feed(job.ticker, session, as_of)  # never raises
         if job_window is not None and aggregate_deadline is not None:
             job_deadline = min(aggregate_deadline, time.monotonic() + job_window)
             runner = functools.partial(
@@ -615,7 +619,7 @@ def collect_one(
         prompt = render_ticker_prompt(as_of, job.ticker, session, generator,
                                       render_seed_block(job),
                                       max_searches=max_searches,
-                                      price_tape=price_tape)
+                                      price_tape=price_tape, news_feed=news_feed)
         text, meta, attempts = _generate_validated(runner, backend, prompt, target, generator)
 
         if target.exists():  # only reachable with --force
