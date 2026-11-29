@@ -322,29 +322,50 @@ def core_analysis_sessions(env: Mapping[str, str] | None = None) -> tuple[str, .
 
 
 COLLECT_MAX_SEARCHES_ENV = "TRADINGAGENTS_COLLECT_MAX_SEARCHES"
+MACRO_MAX_SEARCHES_ENV = "TRADINGAGENTS_MACRO_MAX_SEARCHES"
+POOL_MAX_SEARCHES_ENV = "TRADINGAGENTS_POOL_MAX_SEARCHES"
+
+
+def _max_searches(name: str, floor: int, why: str, env: Mapping[str, str] | None) -> int | None:
+    """A web-search cap setting (specs/llm-cost.md R10/R14): unset, empty or
+    ``0`` = no cap; ValueError on junk or a cap below ``floor``."""
+    env = os.environ if env is None else env
+    raw = (env.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        cap = int(raw)
+    except ValueError:
+        raise ValueError(f"{name}: {raw!r} is not an integer") from None
+    if cap == 0:
+        return None
+    if cap < floor:
+        raise ValueError(f"{name}: {cap} — need 0 (off) or at least {floor} ({why})")
+    return cap
 
 
 def collect_max_searches(env: Mapping[str, str] | None = None) -> int | None:
     """The per-brief web-search cap for ticker collection (specs/llm-cost.md
     R10); unset, empty or ``0`` = no cap (the original protocol). Raises
     ValueError on junk or a cap below one search per section."""
-    env = os.environ if env is None else env
-    raw = (env.get(COLLECT_MAX_SEARCHES_ENV) or "").strip()
-    if not raw:
-        return None
-    try:
-        cap = int(raw)
-    except ValueError:
-        raise ValueError(f"{COLLECT_MAX_SEARCHES_ENV}: {raw!r} is not an integer") from None
-    if cap == 0:
-        return None
-    if cap < TICKER_BRIEF_SECTIONS:
-        raise ValueError(
-            f"{COLLECT_MAX_SEARCHES_ENV}: {cap} — need 0 (off) or at least "
-            f"{TICKER_BRIEF_SECTIONS} (one search per section)"
-        )
-    return cap
+    return _max_searches(COLLECT_MAX_SEARCHES_ENV, TICKER_BRIEF_SECTIONS, "one search per section", env)
+
+
+def macro_max_searches(env: Mapping[str, str] | None = None) -> int | None:
+    """The macro brief's web-search cap (specs/llm-cost.md R14): unset,
+    empty or ``0`` = the original protocol; at least one per section."""
+    return _max_searches(MACRO_MAX_SEARCHES_ENV, MACRO_BRIEF_SECTIONS, "one search per section", env)
+
+
+def pool_max_searches(env: Mapping[str, str] | None = None) -> int | None:
+    """The pool nomination's web-search cap (specs/llm-cost.md R14): unset,
+    empty or ``0`` = the original prompt; at least R10's floor."""
+    return _max_searches(POOL_MAX_SEARCHES_ENV, POOL_MIN_SEARCHES, "the ticker brief's floor", env)
 
 
 #: Sections of the ticker deep-search brief (prompts/ticker_deep_search.md).
 TICKER_BRIEF_SECTIONS = 5
+#: Sections of the macro deep-search brief (prompts/macro_deep_search.md).
+MACRO_BRIEF_SECTIONS = 7
+#: The pool scan has no sections: R14 keeps R10's floor.
+POOL_MIN_SEARCHES = 5

@@ -634,3 +634,17 @@ def test_manual_trigger_skip_alone_makes_execute_uncertain(tmp_path, source):
     assert stage(snap, "CCC", "execute") is None
     assert ticker_map(snap)["CCC"]["final"] == "unknown"
     assert context["inputs"] != without["context"]["inputs"]
+
+
+@pytest.mark.unit
+def test_a_macro_fail_skip_shows_as_its_own_evaluate_code(tmp_path):
+    """specs/llm-cost.md R13: the batch's ``macro-eval-fail`` events decide the
+    evaluate stage (recorded), not the reconstruction's 'no eval on disk'."""
+    config = make_config(tmp_path)
+    seed_slot(config)
+    write_brief(config, "DDD", 8.0)  # in scope now, never evaluated
+    events = FunnelEvents(config.state_dir, "us", DAY, "ticker_evaluators")
+    events.emit("evaluate", "DDD", "info", "macro-eval-fail",
+                "not evaluated — macro eval fail, step 6 runs it feeds-only")
+    snap = funnel.build_snapshot(config, "us", DAY)
+    assert stage(snap, "DDD", "evaluate") == ("info", "macro-eval-fail", "recorded")

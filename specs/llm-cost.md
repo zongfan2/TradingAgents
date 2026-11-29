@@ -3,7 +3,7 @@
 **Builder**: Claude Code · **Status**: Phase 1 implemented (R1–R4,
 2026-10-29), Phase 2 implemented (R6, 2026-10-31); R7/R8 implemented (2026-10-31); R9/R10
 implemented (2026-10-31, R10 off until the Haiku-collection comparison); R11 implemented
-(2026-11-01); R12 implemented (2026-11-13); R5 deferred.
+(2026-11-01); R12 implemented (2026-11-13); R13/R14 implemented (2026-11-29); R5 deferred.
 User decisions recorded below · Contracts: new `llm_usage.jsonl` line schema (this spec);
 the decision ledger is unchanged (`preset` already names the run's profile).
 Changes upstream agent behavior (DeepSeek thinking, prompt order) — this
@@ -257,7 +257,8 @@ research protocol is a `{{SEARCH_BUDGET}}` sentence:
   the collector before any job.
 
 The cap is a prompt instruction (the CLI has no search-count flag), so
-compliance is measured from the usage log (R11). Macro and pool prompts are unchanged.
+compliance is measured from the usage log (R11). The macro and pool prompts
+gained their own caps in R14.
 Rollout: off at merge; set to 8 after the Haiku-collection comparison
 (≈2026-11-04), since it changes how briefs are collected.
 
@@ -322,6 +323,42 @@ measured after a week of `claude`-profile runs (the ledger's Haiku cost
 against the same rows repriced uncached); the flag goes off if it is not
 saving.
 
+### R13 — No ticker evaluations on a macro-fail slot (2026-11-29)
+
+A revision-bound macro eval `fail` makes every step-6 job feeds-only, and
+the adapter submits brief-arm decisions only, so no ticker eval can change
+what executes. Orchestrator step 5 then runs the batch evaluator with
+`--macro-eval-fail`: the same scope (core briefs + would-trigger
+opportunity briefs), no model call, each in-scope brief recorded `info`
+`macro-eval-fail` in the funnel; the component is `skipped`. Only a slot
+whose step 2 ran in the same invocation short-circuits (orchestrator spec).
+Measured on November's three macro-fail slots: 11–12 evaluations
+(≈ $2.5) per slot. Side effects, both on runs that never execute: the R6
+core-unchanged skip needs a `pass`/`warn` eval, so those core tickers run
+feeds-only (≈ $0.15 each), and an opportunity brief is never withheld by
+an eval `fail` there. Step 4 is unchanged: step 6 reads the briefs' scores
+and today's brief for the R6 rule (user decision 2026-11-29).
+
+### R14 — Web-search caps for the macro collector and the pool builder (2026-11-29)
+
+November's medians were 29 web searches per macro brief and per pool
+nomination (≈ $0.29 each in search fees alone). Two settings, parsed like
+R10's (`pipeline.config`):
+
+- `TRADINGAGENTS_MACRO_MAX_SEARCHES` — unset, empty or `0`: the macro
+  prompt's protocol byte for byte ("For each of the seven sections below,
+  run at least two distinct web searches …"); `N ≥ 7` (one per section):
+  "at most N web searches in total for this brief, at least one per
+  section". The macro collector fails before its backend call on junk or
+  1–6.
+- `TRADINGAGENTS_POOL_MAX_SEARCHES` — unset, empty or `0`: the nomination
+  prompt byte for byte; `N ≥ 5` (the scan has no sections; R10's floor):
+  one added sentence, "Run at most N web searches in total …". The pool
+  builder fails (exit 1, downstream keeps the prior pool) before its
+  nomination on junk or 1–4.
+
+Compliance is measured from the usage log (R11), as for R10.
+
 ## Prior art (specs/README.md rule 6)
 
 - **LiteLLM** — https://github.com/BerriAI/litellm @ `8d441ebc151c`, license
@@ -372,7 +409,8 @@ and inputs change; new ledger; scheduling of runs).
    the deep model) both share one client.
 7. R10: with no cap the rendered ticker prompt keeps the original protocol
    text; a cap is stated in the prompt; junk fails before any job; every
-   CLI usage line carries the billed search count.
+   CLI usage line carries the billed search count. R14: the same for the
+   macro prompt (floor 7) and the nomination prompt (floor 5).
 8. R11: stream and single-envelope stdout both parse; queries and fetch
    URLs are logged in order and bounded, on ok and error calls alike.
 9. R12: only the tool-calling analysts' Anthropic requests carry top-level
@@ -381,3 +419,7 @@ and inputs change; new ledger; scheduling of runs).
    writes are billed as writes (long Haiku writes at the long write rate,
    1-hour writes at 2 × input, not kept as a ledger column);
    the config digest is unchanged.
+10. R13: a slot whose own step 2 wrote a revision-bound macro `fail` runs no
+   ticker evaluation — every in-scope brief is recorded `macro-eval-fail`
+   and step 5 is `skipped`; `--only` / `--from-step` runs and any other
+   verdict evaluate as before.

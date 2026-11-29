@@ -712,3 +712,29 @@ def test_the_source_conflict_rule_is_in_both_session_prompts(brief_dir):
         prompt = " ".join(runner.calls[0][1].split())
         for clause in SOURCE_CONFLICT_CLAUSES:
             assert clause in prompt, (session, clause)
+
+
+# ---------------------------------------------------------------------------
+# specs/llm-cost.md R14 — the macro brief's web-search cap
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_the_macro_cap_reaches_the_prompt(brief_dir, monkeypatch):
+    monkeypatch.setenv("TRADINGAGENTS_MACRO_MAX_SEARCHES", "14")
+    runner = FakeRunner([make_brief()])
+    collect("us", as_of=AS_OF, runner=runner)
+    (_backend, prompt), = runner.calls
+    assert "Work factor by factor. Run at most 14 web searches in total for this brief, at least one\nper section;" in prompt
+    assert "run at least two" not in prompt
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("raw", ["fourteen", "6"])
+def test_a_junk_macro_cap_fails_before_the_backend_call(brief_dir, monkeypatch, raw):
+    monkeypatch.setenv("TRADINGAGENTS_MACRO_MAX_SEARCHES", raw)
+    runner = FakeRunner([])
+    with pytest.raises(ValueError, match="TRADINGAGENTS_MACRO_MAX_SEARCHES"):
+        collect("us", as_of=AS_OF, runner=runner)
+    assert runner.calls == []
+    assert collector_log(brief_dir).rstrip().endswith("failed")

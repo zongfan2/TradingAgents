@@ -23,6 +23,9 @@ not the evaluator): macro briefs are always evaluated; ticker briefs are
 evaluated for **every collected core brief** (core runs happen — and may
 execute — every slot, so D12 requires their inputs checked) and every
 opportunity brief whose `catalyst_score` ≥ the analysis trigger threshold.
+On a slot whose own macro eval is a revision-bound `fail` the orchestrator
+runs the batch with `--macro-eval-fail` instead: the same scope, no backend
+call, each in-scope brief recorded `macro-eval-fail` (specs/llm-cost.md R13).
 
 ## Dimensions (scores 0–10)
 

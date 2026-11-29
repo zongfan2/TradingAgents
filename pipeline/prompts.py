@@ -39,17 +39,36 @@ SESSION_BLOCKS = {
 }
 
 
+#: The macro research protocol, kept byte-for-byte when no cap is set (R14).
+UNCAPPED_MACRO_SEARCH_BUDGET = (
+    "For each of the seven sections below, run at least two\n"
+    "distinct web searches with different angles before writing."
+)
+
+
+def render_macro_search_budget(cap: int | None) -> str:
+    """The macro ``{{SEARCH_BUDGET}}`` sentence (specs/llm-cost.md R14)."""
+    if cap is None:
+        return UNCAPPED_MACRO_SEARCH_BUDGET
+    return (
+        f"Run at most {cap} web searches in total for this brief, at least one\n"
+        "per section; spend the rest where fresh news matters most."
+    )
+
+
 def render_macro_prompt(
     as_of_date: date | str,
     session: str,
     generator: str,
     template_path: str | Path | None = None,
+    max_searches: int | None = None,
 ) -> str:
     """Render the macro deep-search prompt for one session slot.
 
-    Substitutes ``{{DATE}}``, ``{{SESSION}}``, ``{{GENERATOR}}`` and the
-    session-specific ``{{SESSION_BLOCK}}``; any placeholder left unresolved
-    raises (never send a partial render to the backend).
+    Substitutes ``{{DATE}}``, ``{{SESSION}}``, ``{{GENERATOR}}``, the
+    session-specific ``{{SESSION_BLOCK}}`` and the ``{{SEARCH_BUDGET}}``
+    sentence; any placeholder left unresolved raises (never send a partial
+    render to the backend).
     """
     if session not in SESSION_BLOCKS:
         raise ValueError(f"unknown session {session!r} — expected one of {sorted(SESSION_BLOCKS)}")
@@ -62,5 +81,6 @@ def render_macro_prompt(
             "SESSION": session,
             "GENERATOR": generator,
             "SESSION_BLOCK": SESSION_BLOCKS[session],
+            "SEARCH_BUDGET": render_macro_search_budget(max_searches),
         },
     )

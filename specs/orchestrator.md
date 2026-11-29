@@ -147,19 +147,32 @@ The guard is correct and stays at 15 min; execution moves instead.
 |---|---|---|
 | 0 | settle step (see below) | continue |
 | 1 | macro collector `--session S` | continue — consumers degrade to newest older brief with warnings |
-| 2 | macro evaluator (overlaps 3–5; **join barrier before 6**) | continue — verdict `missing`, flagged |
+| 2 | macro evaluator (overlaps 3–4; **join barrier before 5**) | continue — verdict `missing`, flagged |
 | 3 | pool builder | builder self-handles nomination failure (carried-forward pool); on hard crash, downstream reads the most recent prior pool file |
 | 4 | ticker collectors (fan-out, concurrency-capped) | per-ticker isolation (collector R6) |
-| 5 | ticker evaluators — every collected **core** brief + every would-trigger opportunity brief | continue, `missing` gating |
+| 5 | ticker evaluators — every collected **core** brief + every would-trigger opportunity brief; `skipped` (`macro-eval-fail`) when this run's step 2 wrote a revision-bound `fail` (below) | continue, `missing` gating |
 | 6 | analysis runner (incl. A/B pairs) | per-run isolation (runner R3) |
 | 7 | execution adapter `submit` (`us` slot only; deferred to the `execute` job when `execution_time` is set — see above) | per-order isolation (adapter R4) |
 | 8 | notifications + final status write | — |
 
-Steps 1 and 3 run in parallel (independent). **Step 6 does not start until the
-macro evaluator process has terminated** (verdict written, fail, crash, or
-timeout — the last two record `missing`); step 7 additionally requires that
-the macro eval outcome is recorded in the status file. A late verdict can
-therefore never be bypassed by timing.
+Steps 1 and 3 run in parallel (independent). **Steps 5 and 6 do not start
+until the macro evaluator process has terminated** (verdict written, fail,
+crash, or timeout — the last two record `missing`; 2026-11-29: the join moved
+from before 6 to before 5, which waits only when steps 1–2 outlast steps 3–4);
+step 7 additionally requires that the macro eval outcome is recorded in the
+status file. A late verdict can therefore never be bypassed by timing.
+
+**Macro-fail short-circuit (2026-11-29, llm-cost R13).** When step 2 ran in
+this invocation and today's macro brief carries a revision-bound `fail`
+verdict, step 6 runs every job feeds-only and no brief arm executes, so step
+5 calls no model — the verdict is read exactly as step 6 reads it (the
+brief's raw bytes against `brief_sha256`, the runner's
+`get_eval_verdict` rule): the orchestrator runs `evaluator --batch-tickers
+--macro-eval-fail`, which records each in-scope brief as `macro-eval-fail`
+in the funnel, and the component is `skipped` with the reason and count.
+Step 4 still collects (step 6 reads the briefs' catalyst scores and the R6
+core-unchanged rule reads today's brief). A run that did not run step 2
+(`--only`, `--from-step` 3+) never short-circuits.
 
 ## Settle step (0)
 
@@ -301,9 +314,14 @@ summary is assembled in planned-job order.
 ## Acceptance criteria
 
 1. Fake-component tests: ordering, 1∥3 parallelism, the evaluator join
-   barrier before step 6, failure continuation matrix (each table row),
-   per-component timeouts, lockfile exclusivity + stale-lock breaking,
-   `--only`/`--from`.
+   barrier before step 5 (2026-11-29; before step 6 until then), failure
+   continuation matrix (each table row), per-component timeouts, lockfile
+   exclusivity + stale-lock breaking, `--only`/`--from`, and the macro-fail
+   short-circuit: a bound `fail` from this run's step 2 (`--from-step 2`
+   included) passes `--macro-eval-fail` to step 5 and records it `skipped`;
+   pass/warn, a fail bound to another revision, `--only`, `--from-step` 3+
+   and an unreadable verdict evaluate as before. The shortcut reads the
+   verdict exactly as step 6 does (the brief's raw bytes hashed).
 2. Install script: generated plists cover all host-DST × market-DST
    renderings on an America/Chicago host for BOTH sessions (cn: 18:30 CST /
    19:30 CDT previous local day; us: 07:30 both, differing across the

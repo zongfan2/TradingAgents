@@ -374,3 +374,46 @@ def test_failure_envelope_keeps_non_ascii_text():
     import pipeline.claude_cli as cc
 
     assert "额度不足 “x”" in cc.envelope_line(_stream(_result(is_error=True, result="额度不足 “x”")))
+
+
+# ---------------------------------------------------------------------------
+# R14 — macro and pool caps (parsed like R10's)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("name", "raw", "cap"), [
+    ("macro", None, None), ("macro", "", None), ("macro", "0", None), ("macro", "7", 7), ("macro", " 14 ", 14),
+    ("pool", None, None), ("pool", "0", None), ("pool", "5", 5), ("pool", "12", 12),
+])
+def test_macro_and_pool_caps_parse(name, raw, cap):
+    from pipeline import config as c
+
+    env_name, parse = {"macro": (c.MACRO_MAX_SEARCHES_ENV, c.macro_max_searches),
+                       "pool": (c.POOL_MAX_SEARCHES_ENV, c.pool_max_searches)}[name]
+    assert parse({} if raw is None else {env_name: raw}) == cap
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("name", "raw"), [("macro", "many"), ("macro", "6"), ("macro", "1.5"),
+                                           ("pool", "lots"), ("pool", "4"), ("pool", "-2")])
+def test_macro_and_pool_caps_are_loud_on_junk(name, raw):
+    from pipeline import config as c
+
+    env_name, parse = {"macro": (c.MACRO_MAX_SEARCHES_ENV, c.macro_max_searches),
+                       "pool": (c.POOL_MAX_SEARCHES_ENV, c.pool_max_searches)}[name]
+    with pytest.raises(ValueError, match=env_name):
+        parse({env_name: raw})
+
+
+@pytest.mark.unit
+def test_uncapped_macro_prompt_keeps_the_original_protocol():
+    from pipeline.prompts import render_macro_prompt
+
+    for session in ("us", "cn"):
+        text = render_macro_prompt(date(2026, 11, 30), session, "claude-deep-search")
+        assert ("Work factor by factor. For each of the seven sections below, run at least two\n"
+                "distinct web searches with different angles before writing. Emphasize the\n") in text
+        capped = render_macro_prompt(date(2026, 11, 30), session, "claude-deep-search", max_searches=14)
+        assert "Run at most 14 web searches in total for this brief" in capped
+        assert "{{" not in capped

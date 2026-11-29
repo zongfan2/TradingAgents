@@ -487,39 +487,40 @@ def test_steps_1_and_3_run_in_parallel(tmp_path):
 
 
 @pytest.mark.unit
-def test_evaluator_overlaps_3_to_5_and_joins_before_step_6(tmp_path):
+def test_evaluator_overlaps_3_to_4_and_joins_before_step_5(tmp_path):
+    """2026-11-29 (llm-cost R13): the join moved from before step 6 to before
+    step 5, so step 5 knows the macro verdict; 2 still overlaps 3–4."""
     config = make_config(tmp_path)
     write_eval(config, "us", SLOT_DATE)
     evaluator_started = threading.Event()
-    step5_started = threading.Event()
+    step4_started = threading.Event()
     barrier_check = {}
 
-    # Mirrored waits (see test_steps_1_and_3_run_in_parallel): genuine 2∥3–5
+    # Mirrored waits (see test_steps_1_and_3_run_in_parallel): genuine 2∥3–4
     # overlap in both directions, not just one launch order.
     def evaluator(argv):
         evaluator_started.set()
-        # Overlap: the evaluator finishes only after step 5 has started.
-        assert step5_started.wait(timeout=10), "step 5 never started while evaluator ran"
+        # Overlap: the evaluator finishes only after step 4 has started.
+        assert step4_started.wait(timeout=10), "step 4 never started while evaluator ran"
         return orchestrator.RunResult(0)
+
+    def ticker_collectors(argv):
+        step4_started.set()
+        assert evaluator_started.wait(timeout=10), "evaluator never started while step 4 ran"
+        return orchestrator.RunResult(0, stdout=json.dumps({"written": 0}) + "\n")
 
     def ticker_evals(argv):
-        step5_started.set()
-        assert evaluator_started.wait(timeout=10), "evaluator never started while step 5 ran"
-        return orchestrator.RunResult(0)
-
-    def analysis(argv):
-        # Barrier: by step 6 the evaluator outcome is already in the status file.
-        record = read_status(config, "us")["components"].get("macro_evaluator")
-        barrier_check["record"] = record
+        # Barrier: by step 5 the evaluator outcome is already in the status file.
+        barrier_check["record"] = read_status(config, "us")["components"].get("macro_evaluator")
         return orchestrator.RunResult(0)
 
     runner = FakeRunner(
-        {"macro_evaluator": evaluator, "ticker_evaluators": ticker_evals,
-         "analysis_runner": analysis}
+        {"macro_evaluator": evaluator, "ticker_collectors": ticker_collectors,
+         "ticker_evaluators": ticker_evals}
     )
     assert run_slot(config, "us", runner) == 0
     assert runner.order_index("macro_evaluator", "end") < runner.order_index(
-        "analysis_runner", "start"
+        "ticker_evaluators", "start"
     )
     assert barrier_check["record"]["status"] == "ok"
     assert barrier_check["record"]["finished_at"] is not None
@@ -2237,3 +2238,140 @@ def test_a_slot_whose_analysis_mostly_failed_gets_its_own_alert(tmp_path, planne
     assert bool(alerts) is alerted
     if alerted:
         assert f"{errors}/{planned} runs failed (API key refused {errors}) — check the API keys in .env" in alerts[0]
+
+
+# ---------------------------------------------------------------------------
+# specs/llm-cost.md R13 — no ticker evaluations on a macro-fail slot
+# ---------------------------------------------------------------------------
+
+
+def write_bound_macro_eval(config, verdict, *, bound=True):
+    """Today's macro brief plus an eval bound (or not) to its revision."""
+    from pipeline.common import sha256_text
+
+    brief = orchestrator.macro_brief_path(config, "us", SLOT_DATE)
+    brief.parent.mkdir(parents=True, exist_ok=True)
+    text = "---\nas_of_date: 2026-01-05\nsession: us\n---\n# brief\n"
+    brief.write_text(text, encoding="utf-8")
+    orchestrator.macro_eval_path(config, "us", SLOT_DATE).write_text(json.dumps({
+        "verdict": verdict, "flagged_claims": [],
+        "brief_sha256": sha256_text(text) if bound else "0" * 64,
+    }), encoding="utf-8")
+
+
+def macro_fail_batch_summary():
+    return json.dumps({"entrypoint": "batch_tickers", "requested": 3, "ok": 0, "macro_eval_fail": True,
+                       "verdicts": {}}) + "\n"
+
+
+@pytest.mark.unit
+def test_macro_fail_slot_passes_the_flag_and_records_skipped(tmp_path):
+    """The slot's own step 2 wrote a revision-bound fail: step 5 gets
+    --macro-eval-fail and is recorded skipped with the reason and count."""
+    config = make_config(tmp_path)
+    write_bound_macro_eval(config, "fail")
+    runner = FakeRunner({"ticker_evaluators": orchestrator.RunResult(0, stdout=macro_fail_batch_summary())})
+    run_slot(config, "us", runner)
+    (argv,) = [argv for name, argv, _ in runner.calls if name == "ticker_evaluators"]
+    assert argv[-1] == "--macro-eval-fail"
+    record = read_status(config, "us")["components"]["ticker_evaluators"]
+    assert record["status"] == "skipped"
+    assert record["error"] == "macro-eval-fail: 3 brief(s) not evaluated — step 6 runs feeds-only"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("case", ["pass", "warn", "unbound-fail", "only", "from-step-3"])
+def test_step_5_evaluates_as_before_without_this_runs_bound_macro_fail(tmp_path, case):
+    """Any other verdict, a fail bound to another revision, and the manual
+    recovery paths (step 2 not run here) never short-circuit step 5."""
+    config = make_config(tmp_path)
+    verdict = case if case in ("pass", "warn") else "fail"
+    write_bound_macro_eval(config, verdict, bound=case != "unbound-fail")
+    runner = FakeRunner()
+    kwargs = {"only": "ticker_evaluators"} if case == "only" else {"from_step": 3} if case == "from-step-3" else {}
+    run_slot(config, "us", runner, **kwargs)
+    (argv,) = [argv for name, argv, _ in runner.calls if name == "ticker_evaluators"]
+    assert "--macro-eval-fail" not in argv
+
+
+@pytest.mark.unit
+def test_ticker_evaluators_mapper_reads_the_macro_fail_summary():
+    result = orchestrator.RunResult(0, stdout=macro_fail_batch_summary())
+    assert orchestrator._ticker_evaluators_outcome(result) == (
+        "skipped", "macro-eval-fail: 3 brief(s) not evaluated — step 6 runs feeds-only")
+
+
+@pytest.mark.unit
+def test_the_shortcut_reads_the_verdict_exactly_as_step_6_does(tmp_path):
+    """Review f4a1282: the evaluator stamps the newline-normalised text's
+    hash, step 6 hashes the raw bytes; a CRLF brief reads ``missing`` there,
+    so the shortcut must read it ``missing`` too — never skip step 5 while
+    step 6 plans brief-arm runs."""
+    import hashlib
+
+    from pipeline.common import sha256_text
+    from tradingagents.dataflows.brief_evals import get_eval_verdict
+
+    def case(name, raw: bytes, payload):
+        brief = tmp_path / name / "2026-01-05.us.md"
+        brief.parent.mkdir(parents=True)
+        brief.write_bytes(raw)
+        if payload is not None:
+            brief.with_name("2026-01-05.us.eval.json").write_text(
+                payload if isinstance(payload, str) else json.dumps(payload), encoding="utf-8")
+        return brief
+
+    lf, crlf = b"---\nx: 1\n---\nbody\n", b"---\r\nx: 1\r\n---\r\nbody\r\n"
+    cases = [
+        case("bound-fail", lf, {"verdict": "fail", "brief_sha256": hashlib.sha256(lf).hexdigest()}),
+        case("upper-fail", lf, {"verdict": " FAIL ", "brief_sha256": hashlib.sha256(lf).hexdigest()}),
+        case("bound-pass", lf, {"verdict": "pass", "brief_sha256": hashlib.sha256(lf).hexdigest()}),
+        case("crlf-text-hash", crlf, {"verdict": "fail", "brief_sha256": sha256_text(crlf.decode().replace("\r\n", "\n"))}),
+        case("unbound", lf, {"verdict": "fail", "brief_sha256": "0" * 64}),
+        case("bogus", lf, {"verdict": "bogus", "brief_sha256": hashlib.sha256(lf).hexdigest()}),
+        case("corrupt", lf, "{not json"),
+        case("no-eval", lf, None),
+    ]
+    for brief in cases:
+        assert orchestrator.runner_eval_verdict(brief) == get_eval_verdict(str(brief)), brief.parent.name
+    assert orchestrator.runner_eval_verdict(cases[3]) == "missing"
+
+
+@pytest.mark.unit
+def test_a_crlf_macro_brief_never_short_circuits_step_5(tmp_path):
+    from pipeline.common import sha256_text
+
+    config = make_config(tmp_path)
+    brief = orchestrator.macro_brief_path(config, "us", SLOT_DATE)
+    brief.parent.mkdir(parents=True, exist_ok=True)
+    brief.write_bytes(b"---\r\nsession: us\r\n---\r\nbody\r\n")
+    orchestrator.macro_eval_path(config, "us", SLOT_DATE).write_text(json.dumps({
+        "verdict": "fail", "flagged_claims": [],
+        "brief_sha256": sha256_text("---\nsession: us\n---\nbody\n"),  # the evaluator's stamp
+    }), encoding="utf-8")
+    runner = FakeRunner()
+    run_slot(config, "us", runner)
+    (argv,) = [argv for name, argv, _ in runner.calls if name == "ticker_evaluators"]
+    assert "--macro-eval-fail" not in argv
+
+
+@pytest.mark.unit
+def test_an_unreadable_verdict_evaluates_as_before(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    write_bound_macro_eval(config, "fail")
+    monkeypatch.setattr(orchestrator, "runner_eval_verdict",
+                        lambda brief: (_ for _ in ()).throw(RuntimeError("disk gone")))
+    runner = FakeRunner()
+    assert run_slot(config, "us", runner) == 0
+    (argv,) = [argv for name, argv, _ in runner.calls if name == "ticker_evaluators"]
+    assert "--macro-eval-fail" not in argv
+
+
+@pytest.mark.unit
+def test_from_step_2_runs_the_macro_evaluator_and_may_short_circuit(tmp_path):
+    config = make_config(tmp_path)
+    write_bound_macro_eval(config, "fail")
+    runner = FakeRunner({"ticker_evaluators": orchestrator.RunResult(0, stdout=macro_fail_batch_summary())})
+    run_slot(config, "us", runner, from_step=2)
+    (argv,) = [argv for name, argv, _ in runner.calls if name == "ticker_evaluators"]
+    assert argv[-1] == "--macro-eval-fail"

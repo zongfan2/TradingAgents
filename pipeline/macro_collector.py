@@ -53,7 +53,7 @@ from pipeline.common import (
     session_date,
     to_utc_iso,
 )
-from pipeline.config import load_config
+from pipeline.config import load_config, macro_max_searches
 from pipeline.contracts.base import ContractError
 from pipeline.contracts.briefs import (
     MacroBriefMeta,
@@ -350,7 +350,7 @@ def collect(
         if run is None:
             deadline = time.monotonic() + backend_timeout_seconds()
             run = functools.partial(default_runner, deadline=deadline)
-        prompt = render_macro_prompt(as_of, session, generator)
+        prompt = render_macro_prompt(as_of, session, generator, max_searches=macro_max_searches())
         text, meta, attempts = _generate_validated(
             run, backend, prompt, target, generator
         )

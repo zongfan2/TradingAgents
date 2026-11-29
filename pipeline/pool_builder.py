@@ -80,7 +80,7 @@ from pipeline.common import (
     session_for_ticker,
     to_utc_iso,
 )
-from pipeline.config import load_config
+from pipeline.config import load_config, pool_max_searches
 from pipeline.contracts.base import (
     ContractError,
     ContractModel,
@@ -391,6 +391,14 @@ def _render_layer(rows: list[dict]) -> str:
     return json.dumps(rows, ensure_ascii=False) if rows else "(none)"
 
 
+def render_pool_search_budget(cap: int | None) -> str:
+    """The nomination prompt's ``{{SEARCH_BUDGET}}`` (specs/llm-cost.md R14):
+    empty without a cap, so the original prompt renders byte for byte."""
+    if cap is None:
+        return ""
+    return f" Run at most {cap} web searches in total; spend them where fresh catalysts matter most."
+
+
 def render_nomination_prompt(
     run_date: date,
     session: str,
@@ -398,9 +406,11 @@ def render_nomination_prompt(
     prior_opportunity: Iterable[OpportunityEntry],
     prior_watch: Iterable[WatchEntry],
     template_path: str | Path | None = None,
+    max_searches: int | None = None,
 ) -> str:
     """Render the nomination prompt; refuses partial renders (shared
-    ``render_template`` rule)."""
+    ``render_template`` rule). ``max_searches`` adds the R14 cap sentence
+    (``None``: the original prompt, byte for byte)."""
     path = Path(template_path) if template_path is not None else NOMINATION_PROMPT_TEMPLATE
     core_rows = [
         {"ticker": entry.ticker, **({"note": entry.note} if entry.note else {})}
@@ -423,6 +433,7 @@ def render_nomination_prompt(
             "CURRENT_OPPORTUNITY": _render_layer(member_rows),
             "CURRENT_WATCH": _render_layer(watch_rows),
             "CAPS": f"opportunity <= {OPPORTUNITY_CAP}, watch <= {WATCH_CAP}",
+            "SEARCH_BUDGET": render_pool_search_budget(max_searches),
         },
     )
 
@@ -1306,6 +1317,10 @@ def build_pool(
         backend = load_config().collect_backend
     if backend not in GENERATORS:
         raise BuilderError(f"unknown backend '{backend}' — expected one of {sorted(GENERATORS)}")
+    try:
+        max_searches = pool_max_searches()  # R14: junk fails before the nomination
+    except ValueError as exc:
+        raise BuilderError(str(exc)) from None
     if as_of is None:
         as_of = session_date(session)  # today in the *session* timezone
     elif isinstance(as_of, str):
@@ -1332,7 +1347,9 @@ def build_pool(
     prior_watch = list(prior.watch) if prior else []
 
     # Stage 2 — nomination (R4: failure degrades to a carried-forward pool).
-    prompt = render_nomination_prompt(as_of, session, core, prior_opportunity, prior_watch)
+    prompt = render_nomination_prompt(
+        as_of, session, core, prior_opportunity, prior_watch, max_searches=max_searches
+    )
     carried_forward = False
     nominations: list[NominationEntry] = []
     #: The backend whose search produced today's nominations — the cache's

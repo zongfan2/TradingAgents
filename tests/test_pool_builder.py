@@ -2061,3 +2061,42 @@ def test_a_corrupted_snapshot_date_never_fails_the_build(pool_dir, tmp_path, cap
     path.write_text(path.read_text().replace("2026-11-10T00:30:07Z", "0001-01-01T00:00:00Z"))
     result = build_pool("us", as_of=RUN_DATE, runner=FakeRunner(["[]"]), fetch_ohlcv=FakeFetcher())
     assert result.outcome == "written" and [c.ticker for c in read_written_pool(pool_dir).core] == ["MSFT", "HUM"]
+
+
+# ---------------------------------------------------------------------------
+# specs/llm-cost.md R14 — the nomination's web-search cap
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_nomination_prompt_carries_the_search_cap(pool_dir, monkeypatch):
+    write_core(pool_dir, [{"ticker": "NVDA"}])
+    monkeypatch.setenv("TRADINGAGENTS_POOL_MAX_SEARCHES", "12")
+    runner = FakeRunner([nomination_json(nominee())])
+    build_pool("us", as_of=RUN_DATE, runner=runner, fetch_ohlcv=FakeFetcher())
+    (_backend, prompt), = runner.calls
+    assert ("and the next ~4 weeks. Run at most 12 web searches in total; spend them where "
+            "fresh catalysts matter most. Allowed `catalyst_type`") in prompt
+
+
+@pytest.mark.unit
+def test_uncapped_nomination_prompt_is_the_original(pool_dir, monkeypatch):
+    write_core(pool_dir, [{"ticker": "NVDA"}])
+    monkeypatch.delenv("TRADINGAGENTS_POOL_MAX_SEARCHES", raising=False)
+    runner = FakeRunner([nomination_json(nominee())])
+    build_pool("us", as_of=RUN_DATE, runner=runner, fetch_ohlcv=FakeFetcher())
+    (_backend, prompt), = runner.calls
+    assert "and the next ~4 weeks. Allowed `catalyst_type` values (use exactly these):" in prompt
+    assert "Run at most" not in prompt
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("raw", ["twelve", "4"])
+def test_a_junk_pool_cap_fails_before_the_nomination(pool_dir, monkeypatch, raw):
+    write_core(pool_dir, [{"ticker": "NVDA"}])
+    monkeypatch.setenv("TRADINGAGENTS_POOL_MAX_SEARCHES", raw)
+    runner = FakeRunner([])
+    with pytest.raises(pool_builder.BuilderError, match="TRADINGAGENTS_POOL_MAX_SEARCHES"):
+        build_pool("us", as_of=RUN_DATE, runner=runner, fetch_ohlcv=FakeFetcher())
+    assert runner.calls == []
+    assert not (pool_dir / "us" / f"{RUN_DATE}.json").exists()

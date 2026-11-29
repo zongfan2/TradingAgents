@@ -52,7 +52,8 @@ CODES: dict[str, frozenset[str] | None] = {
         }
     ),
     "evaluate": frozenset(
-        {"pass", "warn", "fail", "eval-error", "skipped-below-threshold", "skipped-absent"}
+        {"pass", "warn", "fail", "eval-error", "skipped-below-threshold", "skipped-absent",
+         "macro-eval-fail"}
     ),
     "trigger": frozenset(
         {

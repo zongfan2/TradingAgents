@@ -57,6 +57,7 @@ from pipeline.common import (
     append_log_line,
     atomic_write,
     session_date,
+    sha256_file,
     to_utc_iso,
 )
 from pipeline.config import PipelineConfig, load_config, parse_slot_time
@@ -225,6 +226,24 @@ def macro_brief_path(config: PipelineConfig, session: str, slot_date: date) -> P
 
 def macro_eval_path(config: PipelineConfig, session: str, slot_date: date) -> Path:
     return config.macro_brief_dir / f"{slot_date.isoformat()}.{session}.eval.json"
+
+
+def runner_eval_verdict(brief: Path) -> str:
+    """A brief's revision-bound verdict exactly as step 6 reads it
+    (``tradingagents.dataflows.brief_evals.get_eval_verdict``: the brief's raw
+    bytes hashed against ``brief_sha256``; anything else ``missing``) — kept
+    local because that module's package import loads the vendor stack."""
+    try:
+        digest = sha256_file(brief)
+        evaluation = json.loads(brief.with_name(f"{brief.stem}.eval.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "missing"
+    if not isinstance(evaluation, dict) or evaluation.get("brief_sha256") != digest:
+        return "missing"
+    verdict = evaluation.get("verdict")
+    if isinstance(verdict, str) and verdict.strip().lower() in ("pass", "warn", "fail"):
+        return verdict.strip().lower()
+    return "missing"
 
 
 def build_default_registry(config: PipelineConfig) -> tuple[Component, ...]:
@@ -816,8 +835,10 @@ def status_file_path(config: PipelineConfig, session: str) -> Path:
 
 _PRE_PARALLEL_STEPS = (0,)
 _EVAL_THREAD_STEPS = (1, 2)  # macro collector then evaluator, off the main thread
-_MAIN_STEPS = (3, 4, 5)  # pool builder + ticker fan-outs, parallel to 1–2
-_POST_BARRIER_STEPS = (6, 7)  # analysis + execution — after the evaluator join
+_MAIN_STEPS = (3, 4)  # pool builder + ticker collectors, parallel to 1–2
+#: Ticker evals, analysis, execution — after the evaluator join, so step 5
+#: knows the macro verdict (specs/llm-cost.md R13; the join was before 6).
+_POST_BARRIER_STEPS = (5, 6, 7)
 
 
 class Orchestrator:
@@ -862,6 +883,9 @@ class Orchestrator:
         self._only: str | None = None
         #: The execute job's pre-submit refresh counts (run_execution only).
         self._refresh_counts: dict[str, int] | None = None
+        #: Step 2 was launched by this invocation (llm-cost R13: only then
+        #: may its verdict short-circuit step 5).
+        self._macro_eval_ran = False
 
     @property
     def execution_time(self) -> str | None:
@@ -945,7 +969,7 @@ class Orchestrator:
             eval_thread.start()
             run_steps(_MAIN_STEPS)
             # Join barrier: the macro evaluator must have terminated — and its
-            # outcome must be recorded in the status file — before step 6.
+            # outcome must be recorded in the status file — before steps 5–7.
             eval_thread.join()
             run_steps(_POST_BARRIER_STEPS)
             result = self._finalize()
@@ -976,6 +1000,10 @@ class Orchestrator:
             return
 
         argv = component.build_argv(self.ctx)
+        if name == "macro_evaluator":
+            self._macro_eval_ran = True
+        elif name == "ticker_evaluators" and self._macro_failed_here():
+            argv = [*argv, "--macro-eval-fail"]
         timeout = float(self.config.component_timeouts.get(name, 900))
         # Write-as-you-go: the in-flight component is visible on disk, so a
         # kill mid-component leaves a readable status file naming it.
@@ -1065,6 +1093,20 @@ class Orchestrator:
             },
         )
         self._log_component(name, "skipped", 0.0, reason)
+
+    def _macro_failed_here(self) -> bool:
+        """specs/llm-cost.md R13: this invocation ran step 2 and today's
+        macro brief carries a revision-bound ``fail`` — step 6 then runs every
+        job feeds-only, so step 5 evaluates nothing. Any doubt (step 2 not run
+        here, an unreadable verdict) evaluates as before."""
+        if not self._macro_eval_ran:
+            return False
+        try:
+            brief = macro_brief_path(self.config, self.session, self.slot_date)
+            return runner_eval_verdict(brief) == "fail"
+        except Exception as exc:  # never let the shortcut break a slot
+            logger.warning("macro verdict unreadable for the step-5 shortcut: %s", exc)
+            return False
 
     def _evaluator_outcome(self) -> tuple[str, str | None]:
         """Map a completed evaluation to component status.
@@ -1465,6 +1507,11 @@ def _ticker_evaluators_outcome(result: RunResult) -> tuple[str, str | None]:
         value = summary.get(key)
         return value if isinstance(value, int) else 0
 
+    if summary.get("macro_eval_fail") is True:  # specs/llm-cost.md R13
+        return "skipped", (
+            f"macro-eval-fail: {count('requested')} brief(s) not evaluated — "
+            "step 6 runs feeds-only"
+        )
     verdicts = summary.get("verdicts")
     fails = verdicts.get("fail", 0) if isinstance(verdicts, dict) else 0
     fails = fails if isinstance(fails, int) else 0

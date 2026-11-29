@@ -6,8 +6,7 @@ the end — no preamble, no commentary, no code fences around the whole document
 
 {{SESSION_BLOCK}}
 
-Work factor by factor. For each of the seven sections below, run at least two
-distinct web searches with different angles before writing. Emphasize the
+Work factor by factor. {{SEARCH_BUDGET}} Emphasize the
 trailing 48 hours; add weekly context only where it changes the interpretation.
 Prefer primary sources (central bank statements, official statistics releases,
 exchange announcements) and major wires (Reuters, Bloomberg, FT, WSJ, Nikkei,
