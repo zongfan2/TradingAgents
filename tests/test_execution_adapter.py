@@ -2741,3 +2741,106 @@ def test_s8c_guards_add_ons_and_the_manual_path_and_keeps_maintain(tmp_path):
     write_decision(config3, plan=BUY_PLAN, n=10, ticker_brief=brief_ref(config3, "mixed"))  # held, no add_intent
     submit_slot(config3, broker3, settings=live_settings())
     assert broker3.submitted == [] and read_orders(config3)[-1]["reason"] == "maintain"
+
+
+# ---------------------------------------------------------------------------
+# S9 tranche count — a tranche its own bracket legs exited no longer counts
+# ---------------------------------------------------------------------------
+
+
+def seed_leg(config, entry_day, leg, *, status, qty, price, ticker="NVDA"):
+    """A refresh row for an entry's broker-minted leg (ledger "Bracket legs")."""
+    entry_cid = f"{entry_day}-us-{ticker}-entry"
+    append_order_row(
+        config, run_id=f"{entry_day}-us-{ticker}-brief-1", written_at=f"{entry_day}T19:00:00Z",
+        ticker=ticker, kind="refresh", client_order_id=f"{entry_cid}-{leg}", order_kind=None, tif=None,
+        qty=50, limit_price=None if leg == "stop" else price, stop_price=price if leg == "stop" else None,
+        target_price=None, broker_status=status, filled_avg_price=price if qty else None,
+        filled_qty=qty or None,
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("legs", "expected"), [
+    ([], 2),  # no leg rows: both tranches still held
+    ([("stop", "filled", 50)], 1),  # the old entry's stop sold all of it
+    ([("target", "filled", 50)], 1),
+    ([("stop", "canceled", 20), ("target", "filled", 30)], 1),
+    ([("stop", "partially_filled", 20)], 2),  # 30 shares of the old tranche still held
+    ([("stop", "partially_filled", 60)], 2),  # 4:1 split while held: 140 of 200 still held
+    ([("stop", "filled", 200)], 1),  # 4:1 split while held: the filled leg sold them all
+    ([("stop", "filled", 5)], 1),  # 1:10 reverse split: likewise, fewer shares than bought
+    ([("stop", "canceled", 20), ("target", "canceled", 30)], 2),  # no leg filled: fail closed
+    ([("stop", "canceled", 0), ("target", "canceled", 0)], 2),  # canceled unfilled: no exit
+])
+def test_count_tranches_drops_a_tranche_its_legs_exited(tmp_path, legs, expected):
+    config = make_config(tmp_path)
+    seed_entry_fill(config, "NVDA", "2026-07-20", 95.0)
+    seed_entry_fill(config, "NVDA", "2026-08-03", 96.0)
+    for leg, status, qty in legs:
+        seed_leg(config, "2026-07-20", leg, status=status, qty=qty, price=85.0)
+    assert ea.count_tranches(ea.read_order_rows(config.ledger_dir), "NVDA") == expected
+
+
+@pytest.mark.unit
+def test_count_tranches_never_compares_share_counts(tmp_path):
+    """Review round 1: a filled leg closes its tranche whatever quantity the
+    entry recorded (a submit answered ``filled`` records none); a working leg
+    keeps it counting even when its partial fill exceeds the entry's
+    quantity (a forward split)."""
+    config = make_config(tmp_path)
+    for day, status in (("2026-07-20", "filled"), ("2026-07-27", "partially_filled")):
+        append_order_row(config, run_id=f"{day}-us-NVDA-brief-1", written_at=f"{day}T13:00:00Z",
+                         client_order_id=f"{day}-us-NVDA-entry", qty=50, broker_status=status)
+    seed_leg(config, "2026-07-20", "stop", status="filled", qty=50, price=85.0)
+    seed_leg(config, "2026-07-27", "stop", status="partially_filled", qty=120, price=21.0)
+    assert ea.count_tranches(ea.read_order_rows(config.ledger_dir), "NVDA") == 1
+
+
+@pytest.mark.unit
+def test_refresh_snapshot_counts_the_leg_exit_that_same_refresh_recorded(tmp_path):
+    """Review round 1: the 08-03 tranche's stop filled; the refresh that
+    records it writes ``tranches: 1`` for the 08-05 tranche still held — not
+    2 until the next refresh."""
+    config = make_config(tmp_path)
+    seed_entry_fill(config, "NVDA", "2026-08-03", 100.0, qty=10)
+    seed_entry_fill(config, "NVDA", "2026-08-05", 105.0, qty=10)
+    old, new = "2026-08-03-us-NVDA-entry", "2026-08-05-us-NVDA-entry"
+    broker = FakeBroker(
+        broker_orders={
+            old: broker_order(old, status="filled", filled=10, favg=100.0, oid="oid-old", legs=[
+                leg_order("oid-old-sl", leg="stop", status="filled", filled=10, favg=90.0),
+                leg_order("oid-old-tp", leg="target", status="canceled"),
+            ]),
+            new: broker_order(new, status="filled", filled=10, favg=105.0, oid="oid-new", legs=[
+                leg_order("oid-new-sl", leg="stop", status="held"),
+                leg_order("oid-new-tp", leg="target", status="new"),
+            ]),
+        },
+        positions=[position(qty=10.0, avg=105.0, mv=1050.0)],
+    )
+    refresh(config, broker)
+    snapshot = json.loads((config.ledger_dir / "positions.json").read_text(encoding="utf-8"))
+    assert [p["tranches"] for p in snapshot["positions"]] == [1]
+
+
+@pytest.mark.unit
+def test_s9_addon_after_a_leg_closed_an_earlier_position_is_not_max_tranches(tmp_path):
+    """The 07-20 position was closed by its own stop leg (no SELL close row);
+    08-03 opened a new one. An add-on for it is the second tranche, not the
+    third: before 2026-11-29 the stopped-out entry still counted and the
+    add-on skipped ``max-tranches``."""
+    config = make_config(tmp_path)
+    seed_entry_fill(config, "NVDA", "2026-07-20", 80.0)
+    seed_leg(config, "2026-07-20", "stop", status="filled", qty=50, price=72.0)
+    seed_leg(config, "2026-07-20", "target", status="canceled", qty=0, price=96.0)
+    broker = addon_scenario(config)  # the 08-03 tranche at 95, every add-on condition met
+    submit_slot(config, broker, settings=live_settings())
+    assert [spec.client_order_id for spec in broker.submitted] == ["2026-08-07-us-NVDA-entry"]
+
+    # Without the leg fill the stopped-out entry would still be a tranche.
+    config = make_config(tmp_path / "unexited")
+    seed_entry_fill(config, "NVDA", "2026-07-20", 80.0)
+    broker = addon_scenario(config)
+    submit_slot(config, broker, settings=live_settings())
+    assert read_orders(config)[-1]["reason"] == "max-tranches"

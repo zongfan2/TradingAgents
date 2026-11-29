@@ -746,6 +746,26 @@ def _own_entry_cid(record: DecisionRecord) -> str:
     return f"{record.date.isoformat()}-{record.session}-{record.ticker}-entry"
 
 
+def _own_leg_exits(record: DecisionRecord, states: Mapping[str, dict]) -> list[tuple[datetime, float, float]]:
+    """``(instant, price, qty)`` of each fill the run's own bracket legs
+    recorded — whenever written: the ids tie them to its entry."""
+    exits: list[tuple[datetime, float, float]] = []
+    for leg_name in BRACKET_LEGS:
+        info = states.get(bracket_leg_client_id(_own_entry_cid(record), leg_name))
+        leg = info["latest"] if info is not None else None
+        if leg is not None and leg.get("ticker") == record.ticker:
+            price, qty = leg.get("filled_avg_price"), leg.get("filled_qty")
+            if price is not None and qty:  # a canceled leg may still carry a partial fill
+                exits.append((_row_instant(leg), float(price), float(qty)))
+    return exits
+
+
+def _legs_outsell(leg_exits: list[tuple[datetime, float, float]], entry_qty: float) -> bool:
+    """The entry's own legs never sell more than it bought — unless the units
+    changed (a split while held). Legs only add fills, so it stays true."""
+    return sum(qty for _moment, _price, qty in leg_exits) > entry_qty + _EPS
+
+
 def compute_paper(record: DecisionRecord, order_rows: list[dict]) -> PaperOutcome | None:
     """Realized paper P&L for the run's position, or ``None``.
 
@@ -769,22 +789,14 @@ def compute_paper(record: DecisionRecord, order_rows: list[dict]) -> PaperOutcom
         return None
     states = latest_live_states(order_rows)
     own_entry_cid = _own_entry_cid(record)
-    own_legs = {bracket_leg_client_id(own_entry_cid, leg) for leg in BRACKET_LEGS}
     entry_time: datetime | None = None
     entry_price: float | None = None
     entry_qty: float | None = None
     other_entry_times: list[datetime] = []
     closes: list[tuple[datetime, float, float]] = []
-    leg_exits: list[tuple[datetime, float, float]] = []
+    leg_exits = _own_leg_exits(record, states)
     for cid, info in states.items():
-        if cid in own_legs:
-            leg = info["latest"]
-            if leg is not None and leg.get("ticker") == record.ticker:
-                price, qty = leg.get("filled_avg_price"), leg.get("filled_qty")
-                if price is not None and qty:  # a canceled leg may still carry a partial fill
-                    leg_exits.append((_row_instant(leg), float(price), float(qty)))
-            continue
-        sub = info["submitted"]
+        sub = info["submitted"]  # leg ids carry refresh rows only: never matched here
         if sub is None or sub.get("ticker") != record.ticker:
             continue
         latest = info["latest"] or sub
@@ -804,9 +816,8 @@ def compute_paper(record: DecisionRecord, order_rows: list[dict]) -> PaperOutcom
             closes.append((moment, float(price), float(qty)))
     if entry_time is None or entry_price is None or not entry_qty:
         return None
-    if sum(qty for _moment, _price, qty in leg_exits) > entry_qty + _EPS:
-        # The entry's own legs never sell more than it bought — unless the
-        # units changed (a split while held): no P&L from mixed units.
+    if _legs_outsell(leg_exits, entry_qty):
+        # No P&L from mixed units; the row is final (:func:`_paper_impossible`).
         logger.warning("%s: bracket legs exited more shares than the entry filled — no paper P&L",
                        record.run_id)
         return None
@@ -928,11 +939,12 @@ def _fully_settled(record: DecisionRecord, payload: dict, order_rows: list[dict]
     """True when the stored record can never change again: every horizon
     present on both return series, both replays terminal (exit resolved or
     ambiguous — rank 2 — or the entry window elapsed without entry, the
-    order unfilled or its session unread — rank 0 — or no replay wanted; a
-    ``session_unread`` one only once :data:`UNREAD_RECHECK_WEEKDAYS` have
-    passed since ``settled_at``, which a caller passing no ``settled_at`` /
-    ``now`` skips), and the paper block final (closed, or impossible —
-    :func:`_paper_impossible`; an open position keeps settling).
+    order unfilled or its session unread or closed — rank 0 — or no replay
+    wanted; an inferred one, ``session_unread`` or ``session_closed``, only
+    once :data:`UNREAD_RECHECK_WEEKDAYS` have passed since ``settled_at``,
+    which a caller passing no ``settled_at`` / ``now`` skips), and the paper
+    block final (closed, or impossible — :func:`_paper_impossible`; an open
+    position keeps settling).
     Such records skip the bars fetch entirely — without this cutoff every
     historical decision row would refetch its ticker AND benchmark daily
     series on every slot, growing settle's yfinance call volume without bound
@@ -946,7 +958,8 @@ def _fully_settled(record: DecisionRecord, payload: dict, order_rows: list[dict]
     ):
         # A null execution replay is one not computed yet — a row settled
         # before the field existed backfills it, and a failed split read is
-        # retried; an unknowable one is stored as ``session_unread``.
+        # retried; an unknowable one is stored as ``session_unread`` or
+        # ``session_closed``.
         return False
     execution = payload["execution_replay"]
     inferred = execution is not None and (execution.get("session_unread") or execution.get("session_closed"))
@@ -957,24 +970,31 @@ def _fully_settled(record: DecisionRecord, payload: dict, order_rows: list[dict]
         if _weekdays_after(settled_at.astimezone(zone).date(), now.astimezone(zone).date()) < UNREAD_RECHECK_WEEKDAYS:
             return False  # re-read for a few weekdays: the read that drew it may have had the hole
     paper = payload["paper"]
-    if paper is not None:
-        return bool(paper["closed"])
+    if paper is not None and paper["closed"]:
+        return True
+    # An open block is final too once no paper can be computed again.
     return _paper_impossible(record, order_rows)
 
 
 def _paper_impossible(record: DecisionRecord, order_rows: list[dict]) -> bool:
-    """No paper P&L can ever be attributed to the run: it never executed
+    """No paper P&L can be computed for the run again: it never executed
     live, it holds no entry of its own (a SELL's close realizes the BUY run's
-    position), or its own entry ended without a fill."""
+    position), its own entry ended without a fill, or its own legs exited
+    more shares than it filled (:func:`compute_paper` never mixes units, and
+    legs only add fills — a block stored open before stays as it was)."""
     if not _run_executed_live(record, order_rows):
         return True
-    own = latest_live_states(order_rows).get(_own_entry_cid(record))
+    states = latest_live_states(order_rows)
+    own = states.get(_own_entry_cid(record))
     if own is None or own["submitted"] is None:
         return True
     latest = own["latest"] or own["submitted"]
     status = str(latest.get("broker_status") or "").lower()
+    filled = latest.get("filled_qty")
+    if filled and _legs_outsell(_own_leg_exits(record, states), float(filled)):
+        return True
     # Ended unfilled; a ``filled`` status without a recorded quantity is a fill.
-    return status in TERMINAL_STATUSES - {"filled"} and not latest.get("filled_qty")
+    return status in TERMINAL_STATUSES - {"filled"} and not filled
 
 
 def _describe(payload: dict) -> str:
@@ -1059,10 +1079,14 @@ def run_adapter_refresh(
     config: PipelineConfig, runner: RefreshRunner, timeout: float
 ) -> tuple[bool, str | None]:
     """Invoke ``execution_adapter refresh``; failures degrade to a warning
-    (``(False, reason)``) — the outcomes computation proceeds regardless."""
+    (``(False, reason)``) — the outcomes computation proceeds regardless.
+    An exit 0 is a success only when its final-line JSON summary reports
+    ``errors: 0`` (orchestrator spec "Settle step (0)"): a leg read that
+    failed or an entry the broker cannot return is counted there, not in the
+    exit code."""
     argv = refresh_argv(config)
     try:
-        returncode, _stdout, stderr = runner(argv, timeout)
+        returncode, stdout, stderr = runner(argv, timeout)
     except Exception as exc:  # adapter absent, spawn failure, timeout
         reason = f"adapter refresh could not run: {_one_line(exc)}"[:300]
         logger.warning("%s — outcome computation proceeds without it", reason)
@@ -1072,7 +1096,19 @@ def run_adapter_refresh(
         reason = f"adapter refresh exited {returncode}: {detail}"[:300]
         logger.warning("%s — outcome computation proceeds without it", reason)
         return False, reason
-    return True, None
+    try:
+        summary = json.loads(_last_nonempty_line(stdout or "") or "null")
+    except json.JSONDecodeError:
+        summary = None
+    errors = summary.get("errors") if isinstance(summary, dict) else None
+    if not isinstance(errors, int) or isinstance(errors, bool):
+        reason = "adapter refresh exited 0 without a summary error count"
+    elif errors > 0:
+        reason = f"adapter refresh reported {errors} error{'s' if errors != 1 else ''}"
+    else:
+        return True, None
+    logger.warning("%s — outcome computation proceeds", reason)
+    return False, reason
 
 
 # ---------------------------------------------------------------------------

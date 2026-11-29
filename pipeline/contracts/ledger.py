@@ -361,7 +361,10 @@ class ExecutionReplay(ContractModel):
     benchmark shows it (a holiday run) — the order placed nothing. Settle
     re-reads either for a few weekdays before the row is final."""
 
-    session_date: date  # the order's session — every later recompute keeps it
+    # The order's session: every later recompute keeps it, except a stored
+    # ``session_closed``, whose session is derived afresh on each recheck
+    # (ledger contract, execution replay).
+    session_date: date
     entry_filled: bool
     below_entry_zone: bool
     session_unread: bool = False

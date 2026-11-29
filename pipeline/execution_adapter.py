@@ -866,13 +866,27 @@ def weekdays_since(start: date, end: date) -> int:
     )
 
 
+def _exited_by_legs(states: Mapping[str, dict], entry_cid: str) -> bool:
+    """One of the entry's own bracket legs is recorded ``filled``: its stop or
+    target closed the tranche. The broker sizes the legs to the shares the
+    entry holds, so a filled leg sold them all whatever a split did to the
+    units — share counts are never compared. A leg still working after a
+    partial fill keeps the tranche counting (S9 fails closed)."""
+    return any(
+        str(((states.get(bracket_leg_client_id(entry_cid, leg)) or {}).get("latest") or {})
+            .get("broker_status") or "").lower() == "filled"
+        for leg in BRACKET_LEGS
+    )
+
+
 def count_tranches(rows: list[dict], ticker: str) -> int:
     """Filled entry brackets building the CURRENT position: filled entries
-    after the last filled close (a SELL close closes all tranches)."""
+    after the last filled close (a SELL close closes all tranches), less each
+    one its own bracket leg closed (S9: a leg recorded ``filled``)."""
     states = latest_live_states(rows)
     entry_fills: list[datetime] = []
     last_close_fill: datetime | None = None
-    for info in states.values():
+    for cid, info in states.items():
         sub = info["submitted"]
         if sub is None or sub.get("ticker") != ticker:
             continue
@@ -885,7 +899,7 @@ def count_tranches(rows: list[dict], ticker: str) -> int:
         if sub.get("order_kind") == "close" and status == "filled":
             if last_close_fill is None or moment > last_close_fill:
                 last_close_fill = moment
-        elif sub.get("order_kind") == "bracket":
+        elif sub.get("order_kind") == "bracket" and not _exited_by_legs(states, cid):
             entry_fills.append(moment)
     return sum(1 for t in entry_fills if last_close_fill is None or t > last_close_fill)
 
@@ -2070,6 +2084,9 @@ def run_refresh(
 
     # -- positions.json: atomic rewrite from live broker state --------------
     if snapshot_ok:
+        # The ledger as this pass left it: a fill or leg exit recorded above
+        # counts now, not one refresh later.
+        rows = read_order_rows(config.ledger_dir)
         entries: list[PositionEntry] = []
         for position in positions:
             legs = [

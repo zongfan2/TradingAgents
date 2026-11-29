@@ -167,7 +167,12 @@ Never talks to the broker itself. Sequence:
 
 1. Invoke `execution_adapter refresh` (the sole broker gateway) — order-status
    refresh rows, stale-entry cancels, close re-submissions per the adapter
-   spec.
+   spec. A refresh that cannot run or exits non-zero, and (2026-11-29) one
+   that exits 0 with `errors` > 0 in its final-line JSON summary or without a
+   summary carrying an integer `errors`, degrades settle: the summary has
+   `refresh_ok: false` and a `refresh_error` naming the cause (the error
+   count), the orchestrator maps it to `warn`, and outcome computation
+   proceeds regardless.
 2. For decision records aged ≥ 1/5/20 trading days: compute close-to-close
    returns and benchmark returns (yfinance; benchmark per the existing
    `benchmark_map`), run the plan and execution replays per the ledger
