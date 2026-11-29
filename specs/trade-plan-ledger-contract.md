@@ -364,6 +364,19 @@ grouped by `arm` (and optionally `preset`):
   positive for BUY, negated for SELL.
 - **plan quality**: entry-hit rate; mean `realized_rr` over non-ambiguous
   replays; target-first share.
+- **execution quality** (2026-11-29) over the same rows' `execution_replay`
+  — the order the adapter places (execution replay above), reported beside
+  plan quality and never merged into it. A `session_closed` replay (the
+  market was closed: the order placed nothing) and a `session_unread` one
+  (unknown) are each counted and left out of every rate and R below. Fill
+  rate = `entry_filled` share of the remaining replays; S8a blocks = their
+  count with `below_entry_zone`; mean and median `realized_rr` over the
+  filled, non-ambiguous ones that carry it (R in the sizing's risk unit,
+  `entry_zone[1]` − stop), with that count; filled ambiguous replays are
+  counted.
+- **paper**: realized paper P&L total and mean over *filled* rows carrying a
+  `paper` block, with how many of those blocks are `closed` and how many
+  still open.
 - **eval weighting**: all metrics reported twice — all rows, and excluding
   rows whose consumed brief eval verdict is `fail` (`warn` shown both ways).
 
@@ -377,9 +390,11 @@ Statistical caveats (rendered with the numbers, not buried):
   also shown clustered per ticker and stratified per date.
 - "≥ 100 pairs" counts **deduplicated `(date, session, ticker)` pairs**
   (one per latest complete attempt, per the pair-selection rule).
-- `returns` are close-to-close on the decision date's series (plan replay uses
-  OHLC); realized paper P&L is reported as its own column, never mixed into
-  the close-to-close metrics. Benchmarks come from the existing
+- `returns` are close-to-close on the decision date's series (plan and
+  execution replays use daily OHLC — the execution replay models the
+  adapter's order, not a broker fill); realized paper P&L — the broker's own
+  fills — is reported as its own column, never mixed into the close-to-close
+  metrics. Benchmarks come from the existing
   `benchmark_map` (SPY for US, ^HSI for .HK, index per suffix otherwise).
 
 ## Versioning

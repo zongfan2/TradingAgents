@@ -34,12 +34,19 @@ Computes the metrics **exactly as defined in the ledger contract's "A/B
 aggregate definitions" section** (direction agreement, hit rates, excess
 return, plan quality, eval weighting) on demand from the three ledger files,
 grouped by arm with an optional preset filter, plus a paired-rows-only toggle.
-No aggregate is ever persisted.
+No aggregate is ever persisted. Plan quality (plan replay: the plan's levels
+on daily bars), execution quality (execution replay: the order the adapter
+places — 实盘口径) and paper P&L (the broker's fills) render as three
+separately labeled blocks, never merged (2026-11-29).
 
 ### 5. Decisions & orders
 
 Table of decision rows joined with their order state (execution derived per
 the ledger contract join rule) and outcomes; filter by date/session/ticker/arm.
+The outcome cell labels each part (2026-11-29): the plan replay's result,
+the execution replay's (filled at its price with its exit and R; skipped by
+S8a; unfilled; market closed; session unread) and the paper block (realized
+P&L, closed or open).
 
 ## Write actions (the only two)
 
@@ -75,7 +82,9 @@ talks to the broker.
 1. Fixture status/pool/ledger files render each page; staleness and
    carried-forward badges appear under the right fixtures.
 2. Aggregate numbers match hand-computed fixtures for both arms, with and
-   without eval weighting and pairing filters.
+   without eval weighting and pairing filters — execution quality included
+   (`session_closed` / `session_unread` left out of the rates, S8a blocks,
+   mean and median R) and the paper block's closed/open counts.
 3. Halt toggle round-trips the file and is visible from every page while on;
    manual trigger invokes the runner with the right arguments (subprocess
    faked in tests).
