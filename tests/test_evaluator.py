@@ -1302,3 +1302,45 @@ def test_ticker_evaluation_gets_the_price_tape_before_as_of(tmp_path, macro_dir,
     macro_runner = FakeRunner(judgment())
     assert evaluate_brief(write_brief(macro_dir, "2026-08-03.us.md", macro_text()), runner=macro_runner) == EXIT_OK
     assert "VERIFIED PRICE TAPE" not in macro_runner.prompts[0] and len(seen) == fetched  # macro: no tape
+
+
+@pytest.mark.unit
+def test_batch_macro_eval_fail_records_the_scope_and_calls_no_backend(batch_dirs, tmp_path, capsys):
+    """specs/llm-cost.md R13: the same scope as a normal batch, every in-scope
+    brief recorded ``macro-eval-fail`` (``info`` — step 6 still runs it
+    feeds-only), absent / below-threshold briefs exactly as before, no backend
+    call and no eval file written."""
+    from pipeline.funnel_events import FunnelEvents
+
+    pool_dir, brief_dir = batch_dirs
+    day = "2026-08-03"
+    _write_pool(pool_dir, "us", day, core=("NVDA", "MSFT"), opportunity=("AMD", "INTC", "TSLA"))
+    write_brief(brief_dir / "NVDA", f"{day}.md", ticker_text(catalyst_score=2.0))
+    write_brief(brief_dir / "AMD", f"{day}.md", ticker_text(ticker="AMD", catalyst_score=7.5))
+    write_brief(brief_dir / "INTC", f"{day}.md", ticker_text(ticker="INTC", catalyst_score=3.0))
+    events = FunnelEvents(tmp_path / "state", "us", day, "ticker_evaluators")
+    runner = FakeRunner()
+    rc = batch_tickers("us", date_str=day, runner=runner, funnel=events, macro_eval_fail=True)
+    assert rc == EXIT_OK
+    assert runner.calls == 0
+    assert not list(brief_dir.rglob("*.eval.json"))
+    codes = {e["ticker"]: (e["outcome"], e["code"]) for e in events.emitted}
+    assert codes == {
+        "NVDA": ("info", "macro-eval-fail"),
+        "MSFT": ("info", "skipped-absent"),
+        "AMD": ("info", "macro-eval-fail"),
+        "INTC": ("excluded", "skipped-below-threshold"),
+        "TSLA": ("excluded", "skipped-absent"),
+    }
+    summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert (summary["macro_eval_fail"], summary["requested"], summary["ok"]) == (True, 2, 0)
+
+
+@pytest.mark.unit
+def test_macro_eval_fail_flag_needs_batch_mode(batch_dirs, capsys):
+    from pipeline.evaluator import main
+
+    with pytest.raises(SystemExit) as exc:
+        main(["some-brief.md", "--macro-eval-fail"])
+    assert exc.value.code == 2
+    assert "--macro-eval-fail requires --batch-tickers" in capsys.readouterr().err

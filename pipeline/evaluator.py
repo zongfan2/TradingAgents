@@ -719,6 +719,7 @@ def batch_tickers(
     backend: str | None = None,
     runner: Runner | None = None,
     funnel: FunnelEvents | None = None,
+    macro_eval_fail: bool = False,
 ) -> int:
     """Orchestrator step 5: evaluate the day's ticker briefs per the quota
     policy — every collected core brief, plus every opportunity brief whose
@@ -726,6 +727,10 @@ def batch_tickers(
     influence — and possibly execute — a run). Per-brief isolation: one
     failure never aborts the rest; the final stdout line is a JSON summary
     for the orchestrator's outcome mapper.
+
+    ``macro_eval_fail`` (specs/llm-cost.md R13): the slot's macro eval
+    failed, so step 6 runs every job feeds-only — the same scope is recorded
+    ``macro-eval-fail`` in the funnel and no backend is called.
     """
     from concurrent.futures import ThreadPoolExecutor
 
@@ -796,6 +801,18 @@ def batch_tickers(
 
     counts = {"ok": 0, "refused": 0, "backend_failed": 0, "errors": 0}
     verdicts: dict[str, int] = {}
+    if macro_eval_fail:
+        for path in jobs:
+            events.emit(
+                "evaluate", job_tickers[path][0], "info", "macro-eval-fail",
+                "not evaluated — macro eval fail, step 6 runs it feeds-only",
+            )
+        print(json.dumps({
+            "entrypoint": "batch_tickers", "date": day.isoformat(), "session": session,
+            "requested": len(jobs), "absent": absent, "below_threshold": below_threshold,
+            **counts, "verdicts": verdicts, "macro_eval_fail": True,
+        }))
+        return EXIT_OK
 
     def _evaluate(path: Path) -> None:
         rc = evaluate_brief(path, force=force, backend=backend, runner=runner)
@@ -897,6 +914,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="re-evaluate even when the existing eval matches the brief hash",
     )
+    parser.add_argument(
+        "--macro-eval-fail",
+        action="store_true",
+        help="with --batch-tickers: the slot's macro eval failed — record the scope "
+        "as macro-eval-fail, evaluate nothing (specs/llm-cost.md R13)",
+    )
     return parser
 
 
@@ -918,7 +941,10 @@ def main(
             force=args.force,
             backend=args.backend,
             runner=runner,
+            macro_eval_fail=args.macro_eval_fail,
         )
+    if args.macro_eval_fail:
+        parser.error("--macro-eval-fail requires --batch-tickers")
     if args.brief is None:
         parser.error("a brief path is required (or use --batch-tickers)")
     return evaluate_brief(
