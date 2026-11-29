@@ -165,7 +165,9 @@ status file. A late verdict can therefore never be bypassed by timing.
 **Macro-fail short-circuit (2026-11-29, llm-cost R13).** When step 2 ran in
 this invocation and today's macro brief carries a revision-bound `fail`
 verdict, step 6 runs every job feeds-only and no brief arm executes, so step
-5 calls no model: the orchestrator runs `evaluator --batch-tickers
+5 calls no model — the verdict is read exactly as step 6 reads it (the
+brief's raw bytes against `brief_sha256`, the runner's
+`get_eval_verdict` rule): the orchestrator runs `evaluator --batch-tickers
 --macro-eval-fail`, which records each in-scope brief as `macro-eval-fail`
 in the funnel, and the component is `skipped` with the reason and count.
 Step 4 still collects (step 6 reads the briefs' catalyst scores and the R6
@@ -312,9 +314,14 @@ summary is assembled in planned-job order.
 ## Acceptance criteria
 
 1. Fake-component tests: ordering, 1∥3 parallelism, the evaluator join
-   barrier before step 6, failure continuation matrix (each table row),
-   per-component timeouts, lockfile exclusivity + stale-lock breaking,
-   `--only`/`--from`.
+   barrier before step 5 (2026-11-29; before step 6 until then), failure
+   continuation matrix (each table row), per-component timeouts, lockfile
+   exclusivity + stale-lock breaking, `--only`/`--from`, and the macro-fail
+   short-circuit: a bound `fail` from this run's step 2 (`--from-step 2`
+   included) passes `--macro-eval-fail` to step 5 and records it `skipped`;
+   pass/warn, a fail bound to another revision, `--only`, `--from-step` 3+
+   and an unreadable verdict evaluate as before. The shortcut reads the
+   verdict exactly as step 6 does (the brief's raw bytes hashed).
 2. Install script: generated plists cover all host-DST × market-DST
    renderings on an America/Chicago host for BOTH sessions (cn: 18:30 CST /
    19:30 CDT previous local day; us: 07:30 both, differing across the

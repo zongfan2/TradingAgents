@@ -57,6 +57,7 @@ from pipeline.common import (
     append_log_line,
     atomic_write,
     session_date,
+    sha256_file,
     to_utc_iso,
 )
 from pipeline.config import PipelineConfig, load_config, parse_slot_time
@@ -225,6 +226,24 @@ def macro_brief_path(config: PipelineConfig, session: str, slot_date: date) -> P
 
 def macro_eval_path(config: PipelineConfig, session: str, slot_date: date) -> Path:
     return config.macro_brief_dir / f"{slot_date.isoformat()}.{session}.eval.json"
+
+
+def runner_eval_verdict(brief: Path) -> str:
+    """A brief's revision-bound verdict exactly as step 6 reads it
+    (``tradingagents.dataflows.brief_evals.get_eval_verdict``: the brief's raw
+    bytes hashed against ``brief_sha256``; anything else ``missing``) — kept
+    local because that module's package import loads the vendor stack."""
+    try:
+        digest = sha256_file(brief)
+        evaluation = json.loads(brief.with_name(f"{brief.stem}.eval.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "missing"
+    if not isinstance(evaluation, dict) or evaluation.get("brief_sha256") != digest:
+        return "missing"
+    verdict = evaluation.get("verdict")
+    if isinstance(verdict, str) and verdict.strip().lower() in ("pass", "warn", "fail"):
+        return verdict.strip().lower()
+    return "missing"
 
 
 def build_default_registry(config: PipelineConfig) -> tuple[Component, ...]:
@@ -1083,10 +1102,8 @@ class Orchestrator:
         if not self._macro_eval_ran:
             return False
         try:
-            from pipeline.funnel import eval_verdict
-
             brief = macro_brief_path(self.config, self.session, self.slot_date)
-            return eval_verdict(self.config, brief) == "fail"
+            return runner_eval_verdict(brief) == "fail"
         except Exception as exc:  # never let the shortcut break a slot
             logger.warning("macro verdict unreadable for the step-5 shortcut: %s", exc)
             return False

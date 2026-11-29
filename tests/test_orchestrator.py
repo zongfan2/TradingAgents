@@ -2299,3 +2299,79 @@ def test_ticker_evaluators_mapper_reads_the_macro_fail_summary():
     result = orchestrator.RunResult(0, stdout=macro_fail_batch_summary())
     assert orchestrator._ticker_evaluators_outcome(result) == (
         "skipped", "macro-eval-fail: 3 brief(s) not evaluated — step 6 runs feeds-only")
+
+
+@pytest.mark.unit
+def test_the_shortcut_reads_the_verdict_exactly_as_step_6_does(tmp_path):
+    """Review f4a1282: the evaluator stamps the newline-normalised text's
+    hash, step 6 hashes the raw bytes; a CRLF brief reads ``missing`` there,
+    so the shortcut must read it ``missing`` too — never skip step 5 while
+    step 6 plans brief-arm runs."""
+    import hashlib
+
+    from pipeline.common import sha256_text
+    from tradingagents.dataflows.brief_evals import get_eval_verdict
+
+    def case(name, raw: bytes, payload):
+        brief = tmp_path / name / "2026-01-05.us.md"
+        brief.parent.mkdir(parents=True)
+        brief.write_bytes(raw)
+        if payload is not None:
+            brief.with_name("2026-01-05.us.eval.json").write_text(
+                payload if isinstance(payload, str) else json.dumps(payload), encoding="utf-8")
+        return brief
+
+    lf, crlf = b"---\nx: 1\n---\nbody\n", b"---\r\nx: 1\r\n---\r\nbody\r\n"
+    cases = [
+        case("bound-fail", lf, {"verdict": "fail", "brief_sha256": hashlib.sha256(lf).hexdigest()}),
+        case("upper-fail", lf, {"verdict": " FAIL ", "brief_sha256": hashlib.sha256(lf).hexdigest()}),
+        case("bound-pass", lf, {"verdict": "pass", "brief_sha256": hashlib.sha256(lf).hexdigest()}),
+        case("crlf-text-hash", crlf, {"verdict": "fail", "brief_sha256": sha256_text(crlf.decode().replace("\r\n", "\n"))}),
+        case("unbound", lf, {"verdict": "fail", "brief_sha256": "0" * 64}),
+        case("bogus", lf, {"verdict": "bogus", "brief_sha256": hashlib.sha256(lf).hexdigest()}),
+        case("corrupt", lf, "{not json"),
+        case("no-eval", lf, None),
+    ]
+    for brief in cases:
+        assert orchestrator.runner_eval_verdict(brief) == get_eval_verdict(str(brief)), brief.parent.name
+    assert orchestrator.runner_eval_verdict(cases[3]) == "missing"
+
+
+@pytest.mark.unit
+def test_a_crlf_macro_brief_never_short_circuits_step_5(tmp_path):
+    from pipeline.common import sha256_text
+
+    config = make_config(tmp_path)
+    brief = orchestrator.macro_brief_path(config, "us", SLOT_DATE)
+    brief.parent.mkdir(parents=True, exist_ok=True)
+    brief.write_bytes(b"---\r\nsession: us\r\n---\r\nbody\r\n")
+    orchestrator.macro_eval_path(config, "us", SLOT_DATE).write_text(json.dumps({
+        "verdict": "fail", "flagged_claims": [],
+        "brief_sha256": sha256_text("---\nsession: us\n---\nbody\n"),  # the evaluator's stamp
+    }), encoding="utf-8")
+    runner = FakeRunner()
+    run_slot(config, "us", runner)
+    (argv,) = [argv for name, argv, _ in runner.calls if name == "ticker_evaluators"]
+    assert "--macro-eval-fail" not in argv
+
+
+@pytest.mark.unit
+def test_an_unreadable_verdict_evaluates_as_before(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    write_bound_macro_eval(config, "fail")
+    monkeypatch.setattr(orchestrator, "runner_eval_verdict",
+                        lambda brief: (_ for _ in ()).throw(RuntimeError("disk gone")))
+    runner = FakeRunner()
+    assert run_slot(config, "us", runner) == 0
+    (argv,) = [argv for name, argv, _ in runner.calls if name == "ticker_evaluators"]
+    assert "--macro-eval-fail" not in argv
+
+
+@pytest.mark.unit
+def test_from_step_2_runs_the_macro_evaluator_and_may_short_circuit(tmp_path):
+    config = make_config(tmp_path)
+    write_bound_macro_eval(config, "fail")
+    runner = FakeRunner({"ticker_evaluators": orchestrator.RunResult(0, stdout=macro_fail_batch_summary())})
+    run_slot(config, "us", runner, from_step=2)
+    (argv,) = [argv for name, argv, _ in runner.calls if name == "ticker_evaluators"]
+    assert argv[-1] == "--macro-eval-fail"
