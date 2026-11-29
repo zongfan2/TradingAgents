@@ -276,6 +276,11 @@ function metricsTable(byArm, weighting) {
   const m = (arm) => ((byArm[arm] || {})[weighting]) || {};
   const rowsOf = (label, fn) =>
     `<tr><td>${label}</td>${arms.map((a) => `<td class="mono">${fn(m(a))}</td>`).join("")}</tr>`;
+  // Plan replay, execution replay and paper are three sources — never merged.
+  const section = (label) => `<tr><th colspan="3">${label}</th></tr>`;
+  const cnt = (v) => esc(String(v ?? 0));
+  const ex = (x) => x.execution_quality || {};
+  const pp = (x) => x.paper || {};
   return `<table class="ptable"><tbody>
     <tr><th>指标</th><th>brief</th><th>feeds</th></tr>
     ${rowsOf("行数（BUY/SELL/HOLD/ERROR）", (x) => `${x.n_rows ?? 0}（${x.n_buy ?? 0}/${x.n_sell ?? 0}/${x.n_hold ?? 0}/${x.n_error ?? 0}）`)}
@@ -285,10 +290,19 @@ function metricsTable(byArm, weighting) {
     ${["d1", "d5", "d20"].map((h) =>
       rowsOf(`excess return @ ${h}`, (x) => num((x.excess_return || {})[h]))
     ).join("")}
+    ${section("计划口径 plan replay（计划价位在日线上回放）")}
     ${rowsOf("entry-hit rate", (x) => pct((x.plan_quality || {}).entry_hit_rate))}
     ${rowsOf("mean realized R:R（非 ambiguous）", (x) => num((x.plan_quality || {}).mean_realized_rr, 2))}
     ${rowsOf("target-first share", (x) => pct((x.plan_quality || {}).target_first_share))}
-    ${rowsOf("paper P&L（仅 filled，独立列）", (x) => num((x.paper || {}).realized_pnl_total, 2))}
+    ${section("实盘口径 execution replay（执行适配器实际会下的单）")}
+    ${rowsOf("回放数（休市 / session 未读到，均不计入下列比率）", (x) => `${cnt(ex(x).n_replays)}（${cnt(ex(x).n_session_closed)} / ${cnt(ex(x).n_session_unread)}）`)}
+    ${rowsOf("成交率（成交 / 可判定）", (x) => `${pct(ex(x).fill_rate)}（${cnt(ex(x).n_filled)}/${cnt(ex(x).n_known)}）`)}
+    ${rowsOf("S8a below-entry-zone 拦截数", (x) => cnt(ex(x).n_below_entry_zone))}
+    ${rowsOf("均值 / 中位数 R（非 ambiguous，n）", (x) => `${num(ex(x).mean_realized_rr, 2)} / ${num(ex(x).median_realized_rr, 2)}（${cnt(ex(x).n_rr)}）`)}
+    ${rowsOf("ambiguous（同一根 K 线触及两端）", (x) => cnt(ex(x).n_ambiguous))}
+    ${section("paper（券商实际成交，仅 filled，独立列）")}
+    ${rowsOf("realized P&L 合计 / 均值", (x) => `${num(pp(x).realized_pnl_total, 2)} / ${num(pp(x).realized_pnl_mean, 2)}`)}
+    ${rowsOf("已平仓 / 持仓中", (x) => `${cnt(pp(x).n_closed)} / ${cnt(pp(x).n_open)}`)}
   </tbody></table>`;
 }
 function groupedTables(groups, title) {
@@ -346,14 +360,29 @@ function execCell(ex) {
   if ((ex.skip_reasons || []).length) extra.push(esc(ex.skip_reasons.join("; ")));
   return `<span class="badge ${map[ex.state] || "st-unknown"}">${esc(ex.state)}</span> <span class="small">${extra.join(" · ")}</span>`;
 }
+function rrText(x) { return x == null ? "" : ` ${num(x, 2)}R`; }
+function planReplayText(p) {
+  const exit = p.ambiguous ? "ambiguous" : p.target_hit_first ? "target" : p.stop_hit_first ? "stop" : p.entry_hit ? "entry" : "no-entry";
+  return `${exit}${p.ambiguous ? "" : rrText(p.realized_rr)}`;
+}
+function execReplayText(e) {
+  if (e.session_closed) return "休市（未下单）";
+  if (e.session_unread) return "session 未读到";
+  if (e.below_entry_zone) return "S8a 拦截";
+  if (!e.entry_filled) return "未成交";
+  const exit = e.ambiguous ? "ambiguous" : e.target_hit_first ? "target" : e.stop_hit_first ? "stop" : "持仓中";
+  return `成交 @${num(e.fill_price, 2)} → ${exit}${e.ambiguous ? "" : rrText(e.realized_rr)}`;
+}
 function outcomeCell(out) {
   if (!out) return "—";
   const r = out.returns || {}, b = out.benchmark_returns || {};
   const h = (k) => (r[k] == null || b[k] == null) ? "—" : `${num(r[k] - b[k], 4)}`;
-  const replay = out.plan_replay
-    ? ` · replay:${out.plan_replay.ambiguous ? "ambiguous" : out.plan_replay.target_hit_first ? "target" : out.plan_replay.stop_hit_first ? "stop" : out.plan_replay.entry_hit ? "entry" : "no-entry"}`
-    : "";
-  return `<span class="mono small">exc d1 ${h("d1")} · d5 ${h("d5")} · d20 ${h("d20")}${replay}</span>`;
+  // Plan replay, execution replay and paper each on their own labeled line.
+  const lines = [`exc d1 ${h("d1")} · d5 ${h("d5")} · d20 ${h("d20")}`];
+  if (out.plan_replay) lines.push(`计划 ${planReplayText(out.plan_replay)}`);
+  if (out.execution_replay) lines.push(`实盘 ${execReplayText(out.execution_replay)}`);
+  if (out.paper) lines.push(`paper ${num(out.paper.realized_pnl, 2)} ${out.paper.closed ? "已平仓" : "持仓中"}`);
+  return `<span class="mono small">${lines.join("<br>")}</span>`;
 }
 async function loadDecisions() {
   const el = $("#decisionsBody");

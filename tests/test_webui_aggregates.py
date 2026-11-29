@@ -511,3 +511,158 @@ def test_read_jsonl_tolerates_missing_and_junk(tmp_path):
     path = tmp_path / "decisions.jsonl"
     path.write_text('{"run_id": "ok"}\nnot json\n[1,2]\n\n', encoding="utf-8")
     assert ag.read_jsonl(path) == [{"run_id": "ok"}]
+
+
+# ---------------------------------------------------------------------------
+# Execution quality (execution replay — 实盘口径) and the paper block counts
+# ---------------------------------------------------------------------------
+
+
+def _execution(*, filled=False, below=False, unread=False, closed=False, fill=None,
+               stop=False, target=False, ambiguous=False, rr=None):
+    return {
+        "session_date": "2026-08-04", "entry_filled": filled, "below_entry_zone": below,
+        "session_unread": unread, "session_closed": closed, "fill_price": fill,
+        "stop_hit_first": stop, "target_hit_first": target, "ambiguous": ambiguous,
+        "realized_rr": rr,
+    }
+
+
+EXECUTIONS = {
+    "e1": _execution(closed=True),  # market closed: the order placed nothing
+    "e2": _execution(unread=True),  # unknown: neither a fill nor a miss
+    "e3": _execution(below=True),  # S8a skipped it
+    "e4": _execution(),  # the limit was never reached
+    "e5": _execution(filled=True, fill=99.6, target=True, rr=1.5),
+    "e6": _execution(filled=True, fill=99.0, stop=True, rr=-1.0),
+    "e7": _execution(filled=True, fill=99.8, stop=True, target=True, ambiguous=True),
+    "e8": _execution(filled=True, fill=99.5),  # still open: no R yet
+    "e9": _execution(filled=True, fill=98.0, target=True, rr=2.5),
+}
+
+
+def test_execution_quality_leaves_closed_and_unread_sessions_out_of_the_rates():
+    """Ledger contract "execution quality", by hand over e1..e9 (BUY, valid
+    plan): closed 1, unread 1, so 7 are known; filled e5..e9 = 5 ⇒ fill rate
+    5/7; S8a blocks 1 (e3); ambiguous 1 (e7); R over e5, e6, e9 =
+    [1.5, −1.0, 2.5] ⇒ mean 1.0, median 1.5 (e7 ambiguous, e8 open). A
+    replay on an invalid plan or a HOLD row (poison R 9.0) never enters."""
+    rows = [{"run_id": k, "decision": "BUY", "plan_valid": True} for k in EXECUTIONS]
+    rows += [{"run_id": "invalid", "decision": "BUY", "plan_valid": False},
+             {"run_id": "hold", "decision": "HOLD", "plan_valid": True}]
+    poison = _execution(filled=True, fill=90.0, target=True, rr=9.0)
+    outcomes = {k: {"execution_replay": v} for k, v in EXECUTIONS.items()}
+    outcomes |= {"invalid": {"execution_replay": poison}, "hold": {"execution_replay": poison}}
+    quality = ag.compute_metrics(rows, outcomes, {})["execution_quality"]
+    assert quality == {
+        "n_replays": 9, "n_session_closed": 1, "n_session_unread": 1, "n_known": 7,
+        "n_filled": 5, "fill_rate": pytest.approx(5 / 7), "n_below_entry_zone": 1,
+        "n_ambiguous": 1, "n_rr": 3, "mean_realized_rr": pytest.approx(1.0),
+        "median_realized_rr": pytest.approx(1.5),
+    }
+    # The plan replay is its own block: none of these rows carries one.
+    assert ag.compute_metrics(rows, outcomes, {})["plan_quality"]["n_replays"] == 0
+
+
+def test_execution_quality_is_empty_without_replays():
+    quality = ag.compute_metrics([{"run_id": "r", "decision": "BUY", "plan_valid": True}], {}, {})[
+        "execution_quality"]
+    assert (quality["n_replays"], quality["fill_rate"], quality["mean_realized_rr"],
+            quality["median_realized_rr"]) == (0, None, None, None)
+
+
+def test_paper_block_counts_closed_and_open_filled_rows():
+    """p1 closed +100, p2 open −20 (both filled) ⇒ total 80, mean 40, 1/1;
+    p3's block on a merely submitted row never counts."""
+    rows = [{"run_id": k, "decision": "BUY"} for k in ("p1", "p2", "p3")]
+    outcomes = {"p1": {"paper": {"realized_pnl": 100.0, "closed": True}},
+                "p2": {"paper": {"realized_pnl": -20.0, "closed": False}},
+                "p3": {"paper": {"realized_pnl": 999.0, "closed": True}}}
+    states = {"p1": {"state": "filled"}, "p2": {"state": "filled"}, "p3": {"state": "submitted"}}
+    paper = ag.compute_metrics(rows, outcomes, states)["paper"]
+    assert paper == {"n_filled_with_pnl": 2, "n_closed": 1, "n_open": 1,
+                     "realized_pnl_total": pytest.approx(80.0), "realized_pnl_mean": pytest.approx(40.0)}
+
+
+def test_ab_aggregate_carries_execution_quality_per_arm_through_pair_selection():
+    """The fixture's selected NVDA brief row (r3) gets a filled target replay;
+    the superseded r1 a poison one — only r3's reaches the brief arm."""
+    outcomes = [dict(o) for o in OUTCOMES]
+    for o in outcomes:
+        if o["run_id"] == "2026-08-03-us-NVDA-brief-2" and o["settled_at"] == "2026-08-10T12:00:00Z":
+            o["execution_replay"] = _execution(filled=True, fill=99.6, target=True, rr=1.2)
+        if o["run_id"] == "2026-08-03-us-NVDA-brief-1":
+            o["execution_replay"] = _execution(filled=True, fill=99.6, target=True, rr=9.0)
+    result = ag.compute_ab_aggregates(DECISIONS, ORDERS, outcomes)
+    quality = result["arms"]["brief"]["all"]["execution_quality"]
+    assert (quality["n_replays"], quality["mean_realized_rr"]) == (1, pytest.approx(1.2))
+    assert result["arms"]["brief"]["all"]["paper"]["n_closed"] == 1  # r3's closed +100 block
+
+
+# ---------------------------------------------------------------------------
+# The page's render functions (webui/static/pipeline.js), run under node
+# ---------------------------------------------------------------------------
+
+
+def _run_page_js(script):
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    js = (Path(__file__).resolve().parent.parent / "webui" / "static" / "pipeline.js").read_text(encoding="utf-8")
+    parts = []
+    for name in ("esc", "pct", "num", "rrText", "planReplayText", "execReplayText", "outcomeCell", "metricsTable"):
+        start = js.index(f"function {name}(")
+        line = js[start:js.index("\n", start)]
+        one_line = line.rstrip().endswith("}") and line.count("{") == line.count("}")
+        parts.append(line if one_line else js[start:js.index("\n}\n", start) + 2])
+    out = subprocess.run([node, "-e", "\n".join(parts) + "\n" + script],
+                         capture_output=True, text=True, check=True, timeout=30)
+    return json.loads(out.stdout)
+
+
+def test_decisions_outcome_cell_labels_plan_execution_and_paper_apart():
+    cases = {
+        "full": {"returns": {}, "benchmark_returns": {},
+                 "plan_replay": {"entry_hit": True, "stop_hit_first": False, "target_hit_first": True,
+                                 "ambiguous": False, "realized_rr": 1.5},
+                 "execution_replay": EXECUTIONS["e6"], "paper": {"realized_pnl": 340.91, "closed": True}},
+        **{k: {"execution_replay": EXECUTIONS[k]} for k in ("e1", "e2", "e3", "e4", "e7", "e8")},
+        "open_paper": {"paper": {"realized_pnl": -12.5, "closed": False}},
+    }
+    import json
+
+    cells = _run_page_js(f"const cases = {json.dumps(cases)};\n"
+                         "const out = {}; for (const k in cases) out[k] = outcomeCell(cases[k]);\n"
+                         "console.log(JSON.stringify(out));")
+    assert cells["full"].split("<br>")[1:] == ["计划 target 1.50R", "实盘 成交 @99.00 → stop -1.00R",
+                                                "paper 340.91 已平仓</span>"]
+    assert "实盘 休市（未下单）" in cells["e1"]
+    assert "实盘 session 未读到" in cells["e2"]
+    assert "实盘 S8a 拦截" in cells["e3"]
+    assert "实盘 未成交" in cells["e4"]
+    assert "实盘 成交 @99.80 → ambiguous</span>" in cells["e7"]  # no R for an ambiguous replay
+    assert "实盘 成交 @99.50 → 持仓中" in cells["e8"]
+    assert "paper -12.50 持仓中" in cells["open_paper"]
+
+
+def test_ab_table_renders_the_three_sources_as_separate_sections():
+    import json
+
+    rows = [{"run_id": k, "decision": "BUY", "plan_valid": True} for k in EXECUTIONS]
+    metrics = ag.compute_metrics(rows, {k: {"execution_replay": v} for k, v in EXECUTIONS.items()}, {})
+    html = _run_page_js(f"const m = {json.dumps(metrics)};\n"
+                        "console.log(JSON.stringify(metricsTable({brief: {all: m}, feeds: {all: {}}}, 'all')));")
+    plan = html.index("计划口径 plan replay")
+    execution = html.index("实盘口径 execution replay")
+    paper = html.index("paper（券商实际成交")
+    assert plan < execution < paper
+    block = html[execution:paper]
+    assert '<td class="mono">71.4%（5/7）</td>' in block
+    assert '<td class="mono">9（1 / 1）</td>' in block
+    assert '<td class="mono">1.00 / 1.50（3）</td>' in block
+    assert "S8a below-entry-zone 拦截数</td><td class=\"mono\">1</td>" in block
