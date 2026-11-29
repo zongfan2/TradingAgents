@@ -52,6 +52,22 @@ def _offline_price_tape(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _offline_news_feed(monkeypatch):
+    """Tests are offline: the US news feed never reaches Alpaca or EDGAR (a
+    test that needs a feed injects its own fetches)."""
+    from pipeline import news_feed
+
+    def offline(*args, **kwargs):
+        raise RuntimeError("news feed is offline in tests")
+
+    monkeypatch.setattr(news_feed, "_news_client", offline)
+    monkeypatch.setattr(news_feed, "_http_get", offline)
+    monkeypatch.delenv(news_feed.FEED_ENV, raising=False)
+    monkeypatch.setattr(news_feed, "_down_until", {})  # outage pauses never leak between tests
+    monkeypatch.setattr(news_feed, "_cik_retry_at", 0.0)
+
+
+@pytest.fixture(autouse=True)
 def _offline_digest_summaries(monkeypatch):
     """Tests are offline: the research digest's summary call never runs a
     model (a test that needs summaries injects its own ``_run_summary``)."""

@@ -41,6 +41,7 @@ specifies Flash for every model-assisted backup role without activating it.
 | [decision-funnel.md](decision-funnel.md) | Per-slot exclusion record (event log, snapshot, webui page) | Claude Code | **Implemented** (P1–P3) |
 | [llm-cost.md](llm-cost.md) | LLM usage ledger, Claude-first routing with a monthly budget, run-volume cuts | Claude Code | **Implemented** (R1–R4, R6–R12; R5 deferred) |
 | [price-tape.md](price-tape.md) | Verified recent closes (before as_of) in the ticker collector and evaluator prompts; citation-severity rule | Claude Code | **Implemented** |
+| [us-news-feed.md](us-news-feed.md) | Pre-fetched Alpaca News headlines + SEC EDGAR filing links (before the brief's cutoff) in US ticker collection prompts; fail-open | Claude Code | **Implemented** (off until `TRADINGAGENTS_US_NEWS_FEED=on`) |
 | [trade-notifications.md](trade-notifications.md) | Separate Lark trades group: real-time order/fill/exit messages (Alpaca paper stream, read-only) + hourly reconcile + daily report | Claude Code | **Implemented** |
 | [research-digest.md](research-digest.md) | Each slot's research (macro read, ticker briefs, evals, decisions) as one message in the Lark trades group | Claude Code | **Implemented** |
 | [daily-review.md](daily-review.md) | Daily post-close review (structured facts → one model call → Lark trades group) and the by-category, by-date data archive under /mnt/d/massive/stock | Claude Code | **Implemented** |

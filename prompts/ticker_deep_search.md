@@ -9,7 +9,7 @@ no code fences around the whole document.
 
 # Verified price tape
 
-{{PRICE_TAPE}}
+{{PRICE_TAPE}}{{NEWS_FEED}}
 
 Work section by section. {{SEARCH_BUDGET}} Emphasize the
 trailing 48 hours; add weekly context only where it changes the interpretation.
