@@ -111,7 +111,12 @@ included — constructs a broker client.
   - A BUY for a held ticker without `add_intent` ⇒ skip (`maintain`) — not an
     error; the plan is a view refresh, not an order.
   - With `add_intent`, an **add-on tranche** is allowed only when ALL hold:
-    existing tranches for the ticker < `max_tranches_per_ticker` (default 2);
+    existing tranches for the ticker < `max_tranches_per_ticker` (default 2)
+    — a tranche is a filled entry bracket after the ticker's last filled
+    close, unless its own bracket legs' recorded fills (ledger contract
+    "Bracket legs") already cover its filled quantity (2026-11-29: an entry
+    its stop or target closed no longer counts toward a later position; the
+    `positions.json` `tranches` field uses the same count);
     the new `entry_zone[0]` is above the ticker's last fill price
     (pyramid into strength — `pyramid_up_only`, default true; averaging down
     stays excluded); ≥ `add_spacing_days` (default 3) trading days since the
@@ -173,8 +178,8 @@ included — constructs a broker client.
   the nested parent order until both legs are recorded terminal; leg rows
   count in `refreshed`; a failed leg read, an entry unknown at the broker or
   one showing no legs count in the summary's `errors` — the execute job's
-  refresh maps them to `warn`, settle's pre-market refresh reads only the
-  exit code), performs the two
+  refresh and settle's pre-market refresh both map them to `warn`), performs
+  the two
   hygiene duties above
   (stale entry cancels, close re-submission), rewrites the `positions.json`
   snapshot from live broker state (ledger contract), and never submits new

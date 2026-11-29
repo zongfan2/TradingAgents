@@ -235,8 +235,10 @@ staleness around a holiday, never under-report it.
   run never executed live (no live `submitted` row) or nothing has exited
   yet. Settle stops re-reading a row whose paper can never appear: the run
   never executed live, holds no entry of its own (a SELL's close realizes
-  its BUY run's position), or its entry ended unfilled (`canceled`,
-  `rejected` or `expired` with no filled quantity).
+  its BUY run's position), its entry ended unfilled (`canceled`,
+  `rejected` or `expired` with no filled quantity), or (2026-11-29) its own
+  legs exited more shares than it filled — the units changed, and legs only
+  ever add fills, so no paper can appear.
 - **Return anchor (no lookahead, no off-by-one)**: `d0` = the first regular-
   session close **at or after `decided_at`** in the ticker's own price
   calendar (a cn run finishing after the 09:30 open anchors to that same

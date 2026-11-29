@@ -18,6 +18,7 @@ CLI. Every appended row is validated against the ``OutcomeRecord`` contract.
 from __future__ import annotations
 
 import json
+import logging
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
@@ -178,7 +179,7 @@ class FakeBars:
 class FakeRefresh:
     """Injectable adapter-refresh subprocess boundary."""
 
-    def __init__(self, returncode=0, stdout='{"entrypoint": "refresh"}\n', stderr="", exc=None):
+    def __init__(self, returncode=0, stdout='{"entrypoint": "refresh", "errors": 0}\n', stderr="", exc=None):
         self.returncode = returncode
         self.stdout = stdout
         self.stderr = stderr
@@ -381,13 +382,15 @@ def test_fully_settled_records_skip_the_bars_fetch(tmp_path):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("case", ["unfilled-entry", "sell-close", "open-legs", "partial-canceled",
-                                  "filled-without-qty"])
-def test_a_live_run_whose_paper_can_never_appear_is_final(tmp_path, case):
+                                  "filled-without-qty", "legs-outsell"])
+def test_a_live_run_whose_paper_can_never_appear_is_final(tmp_path, case, caplog):
     """A live run whose entry was canceled unfilled, or a SELL run whose only
     live order is the close (its P&L is the BUY run's), can never carry paper:
     the row is final once everything else is, never re-read on every slot.
     An open position, or a canceled entry that did fill in part, keeps
-    settling."""
+    settling. Legs that sold more shares than the entry bought (a split while
+    held) never give paper either — legs only add fills — so that row is
+    final too, not re-read and warned about on every slot (review 4aac27d)."""
     config = make_config(tmp_path)
     write_decision(config)  # HOLD-shaped record: only the paper rule is in play
     if case == "unfilled-entry":
@@ -405,6 +408,11 @@ def test_a_live_run_whose_paper_can_never_appear_is_final(tmp_path, case):
         write_order(config, broker_status="accepted")
         write_order(config, kind="refresh", order_kind=None, written_at="2026-06-02T14:00:00Z",
                     broker_status="canceled", filled_qty=4.0, filled_avg_price=100.0)
+    elif case == "legs-outsell":
+        cid, run_id = _write_entry(config, date_iso="2026-06-01", entry_at="2026-06-01T18:00:00Z",
+                                   entry_price=100.0, entry_qty=10.0)
+        _write_leg(config, cid, run_id, "target", written_at="2026-06-03T13:00:00Z", status="filled",
+                   price=13.75, qty=80.0)
     else:  # review round 1 F2: a submit answered "filled" records no quantity
         write_order(config, broker_status="filled")
     outcome = {
@@ -418,9 +426,11 @@ def test_a_live_run_whose_paper_can_never_appear_is_final(tmp_path, case):
     with open(config.ledger_dir / "outcomes.jsonl", "a", encoding="utf-8") as handle:
         handle.write(json.dumps(outcome) + "\n")
     fetcher = FakeBars({"NVDA": NVDA_BARS, "SPY": SPY_BARS})
-    run(config, fetcher, now=datetime(2026, 7, 10, tzinfo=timezone.utc))
-    if case in ("unfilled-entry", "sell-close"):
+    with caplog.at_level(logging.WARNING, logger="pipeline.settle"):
+        run(config, fetcher, now=datetime(2026, 7, 10, tzinfo=timezone.utc))
+    if case in ("unfilled-entry", "sell-close", "legs-outsell"):
         assert fetcher.calls == []
+        assert "exited more shares" not in caplog.text  # never recomputed, never re-warned
     else:
         assert fetcher.calls  # a position exists: its exit is still to come
 
@@ -2053,6 +2063,28 @@ def test_refresh_failure_degrades_to_warn_and_outcomes_still_compute(tmp_path):
     assert summary["refresh_ok"] is False
     assert "exited 1" in summary["refresh_error"]
     assert "ALPACA_API_KEY" in summary["refresh_error"]
+    assert summary["settled"] == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("stdout", "ok", "reason"), [
+    ('INFO noise\n{"entrypoint": "refresh", "errors": 0}\n', True, None),
+    ('{"entrypoint": "refresh", "refreshed": 3, "errors": 2}\n', False, "adapter refresh reported 2 errors"),
+    ('{"entrypoint": "refresh", "errors": 1}\n', False, "adapter refresh reported 1 error"),
+    ("", False, "adapter refresh exited 0 without a summary error count"),
+    ("not json\n", False, "adapter refresh exited 0 without a summary error count"),
+    ('{"entrypoint": "refresh"}\n', False, "adapter refresh exited 0 without a summary error count"),
+    ('{"entrypoint": "refresh", "errors": true}\n', False, "adapter refresh exited 0 without a summary error count"),
+])
+def test_a_refresh_that_counted_errors_degrades_settle_to_warn(tmp_path, stdout, ok, reason):
+    """Orchestrator "Settle step (0)": a failed leg read or an entry the
+    broker cannot return is counted in the refresh summary's ``errors``, not
+    in its exit code — an exit 0 is a success only with ``errors: 0``. The
+    outcomes still compute either way."""
+    config = make_config(tmp_path)
+    write_decision(config)
+    summary, _ = run(config, FakeBars({"NVDA": NVDA_BARS, "SPY": SPY_BARS}), refresh=FakeRefresh(stdout=stdout))
+    assert (summary["refresh_ok"], summary["refresh_error"]) == (ok, reason)
     assert summary["settled"] == 1
 
 

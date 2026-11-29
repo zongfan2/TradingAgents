@@ -866,13 +866,38 @@ def weekdays_since(start: date, end: date) -> int:
     )
 
 
+def _legs_filled_qty(states: Mapping[str, dict], entry_cid: str) -> float:
+    """Shares the entry's own bracket legs have recorded as filled."""
+    total = 0.0
+    for leg in BRACKET_LEGS:
+        row = (states.get(bracket_leg_client_id(entry_cid, leg)) or {}).get("latest")
+        if row is not None and row.get("filled_qty"):
+            total += float(row["filled_qty"])
+    return total
+
+
+def _exited_by_legs(states: Mapping[str, dict], entry_cid: str, latest: Mapping,
+                    submitted: Mapping) -> bool:
+    """The entry's own legs' recorded fills cover its filled quantity — its
+    stop or target closed the tranche. A ``filled`` entry whose quantity was
+    not recorded filled its whole order; a partial one without a quantity
+    keeps counting (S9 fails closed)."""
+    filled = latest.get("filled_qty")
+    if not filled and str(latest.get("broker_status") or "").lower() == "filled":
+        filled = submitted.get("qty")
+    if not filled:
+        return False
+    return _legs_filled_qty(states, entry_cid) >= float(filled) - 1e-9
+
+
 def count_tranches(rows: list[dict], ticker: str) -> int:
     """Filled entry brackets building the CURRENT position: filled entries
-    after the last filled close (a SELL close closes all tranches)."""
+    after the last filled close (a SELL close closes all tranches), less each
+    one its own bracket legs exited (S9: their fills cover its quantity)."""
     states = latest_live_states(rows)
     entry_fills: list[datetime] = []
     last_close_fill: datetime | None = None
-    for info in states.values():
+    for cid, info in states.items():
         sub = info["submitted"]
         if sub is None or sub.get("ticker") != ticker:
             continue
@@ -885,7 +910,7 @@ def count_tranches(rows: list[dict], ticker: str) -> int:
         if sub.get("order_kind") == "close" and status == "filled":
             if last_close_fill is None or moment > last_close_fill:
                 last_close_fill = moment
-        elif sub.get("order_kind") == "bracket":
+        elif sub.get("order_kind") == "bracket" and not _exited_by_legs(states, cid, latest, sub):
             entry_fills.append(moment)
     return sum(1 for t in entry_fills if last_close_fill is None or t > last_close_fill)
 
