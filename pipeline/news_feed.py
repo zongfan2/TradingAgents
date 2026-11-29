@@ -75,6 +75,9 @@ class NewsItem:
     headline: str
     source: str
     url: str
+    #: The current wording's revision instant: a revision at/after the
+    #: cutoff hides the item (a backfill never shows later wording).
+    updated_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -153,7 +156,8 @@ def fetch_alpaca_news(ticker: str, start: datetime, end: datetime) -> list[NewsI
     ))
     articles = result.data.get("news", []) if hasattr(result, "data") else []
     return [
-        NewsItem(_utc(a.created_at), str(a.headline or ""), str(a.source or ""), str(a.url or ""))
+        NewsItem(_utc(a.created_at), str(a.headline or ""), str(a.source or ""), str(a.url or ""),
+                 _utc(a.updated_at) if getattr(a, "updated_at", None) is not None else None)
         for a in articles
         if a.created_at is not None
     ]
@@ -306,17 +310,45 @@ def _part(name: str, ticker: str, fetch: Callable[[], list]) -> list:
 
     worker = threading.Thread(target=run, name=f"news-feed-{name}", daemon=True)
     worker.start()
-    worker.join(PART_TIMEOUT_S[name])
-    if not worker.is_alive() and "error" not in box:
+    deadline = time.monotonic() + PART_TIMEOUT_S[name]
+    alive = True
+    while alive and time.monotonic() < deadline:
+        worker.join(min(0.05, max(0.0, deadline - time.monotonic())))
+        alive = worker.is_alive()
+        if alive:
+            with _OUTAGE_LOCK:
+                if time.monotonic() < _down_until.get(name, 0.0):
+                    return []  # a parallel ticker tripped the pause: share it, silently
+    alive = worker.is_alive()  # read once: the result and the verdict agree
+    if not alive and "error" not in box:
         return box["value"]  # type: ignore[return-value]
-    error = box.get("error") if not worker.is_alive() else TimeoutError(f"{name} part timed out")
-    outage = not isinstance(error, (ValueError, KeyError, TypeError, IndexError, AttributeError))
+    error = TimeoutError(f"{name} part timed out") if alive else box["error"]
+    outage = _is_outage(error)
     if outage:
         with _OUTAGE_LOCK:
+            if time.monotonic() < _down_until.get(name, 0.0):
+                return []  # already paused by a parallel ticker: one warning per outage
             _down_until[name] = time.monotonic() + OUTAGE_PAUSE_S
     logger.warning("news feed: %s part dropped for %s (%s)%s", name, ticker, type(error).__name__,
                    f" — paused {OUTAGE_PAUSE_S / 60:.0f} min" if outage else "")
     return []
+
+
+def _is_outage(error: BaseException) -> bool:
+    """A timeout, 429, 5xx or unreachable source pauses the part; another 4xx
+    (this ticker's request) or a data error drops only this ticker's part."""
+    if isinstance(error, TimeoutError):
+        return True
+    status = None
+    try:
+        status = getattr(error, "status_code", None)
+        if status is None:
+            status = getattr(getattr(error, "response", None), "status_code", None)
+    except Exception:  # noqa: BLE001 — a property of a foreign exception
+        status = None
+    if isinstance(status, int):
+        return status == 429 or status >= 500
+    return not isinstance(error, (ValueError, KeyError, TypeError, IndexError, AttributeError))
 
 
 def render_feed(ticker: str, session: str, as_of: date, *, now: datetime | None = None,
@@ -336,7 +368,8 @@ def render_feed(ticker: str, session: str, as_of: date, *, now: datetime | None 
         for item in sorted(news_items, key=lambda n: _utc(n.created_at), reverse=True):
             moment, url = _utc(item.created_at), _url(item.url)
             headline = _clean(item.headline, HEADLINE_CHARS)
-            if not (start <= moment < cutoff) or url is None or not headline:
+            revised_late = item.updated_at is not None and _utc(item.updated_at) >= cutoff
+            if not (start <= moment < cutoff) or revised_late or url is None or not headline:
                 continue
             source = _clean(item.source, SOURCE_CHARS) or "unknown source"
             news_lines.append(f"- {moment:%Y-%m-%d %H:%M}Z — {headline} — {source} — {url}")

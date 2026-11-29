@@ -37,7 +37,9 @@ like the price tape did for closes (specs/price-tape.md).
   - A backfill of a past `as_of` sees nothing published after that day's
     open.
 - **News:** items with `created_at` in `[cutoff − 72 h, cutoff)`, newest
-  first, at most 12. 72 h covers a Monday brief's weekend.
+  first, at most 12. 72 h covers a Monday brief's weekend. An item whose
+  `updated_at` is at or after the cutoff is left out: Alpaca returns the
+  current wording, which a backfill must not see.
 - **Filings:** forms `8-K`, `10-Q`, `10-K` and their `/A` amendments, with
   `acceptanceDateTime < cutoff` (read under both UTC and New York time, the
   later instant kept, so no look-ahead whichever zone EDGAR means) and
@@ -83,9 +85,12 @@ like the price tape did for closes (specs/price-tape.md).
 - Each part runs with a deadline: 15 s for news, 25 s for filings. The SDK
   sets no request timeout and retries on its own, so a hung part is
   abandoned in its daemon thread.
-- A timeout or network error skips that part for 10 minutes in the process,
-  with one warning, so an outage costs one wait rather than one per ticker.
-  A data error drops only that ticker's part.
+- An outage skips that part for 10 minutes in the process, with one
+  warning, so it costs one wait rather than one per ticker.
+  - An outage is a timeout, a 429, a 5xx or an unreachable host.
+  - Tickers already waiting in parallel see the pause and stop silently:
+    their waits overlap, so they share it.
+  - Any other 4xx, or a data error, drops only that ticker's part.
 - A failed CIK refresh is not retried for 10 minutes either.
 - The collector never fails, waits, retries or changes its exit code because
   of the feed.
@@ -148,5 +153,6 @@ The instruction line labels the lists as data, never instructions.
    appear, and braces in a URL are percent-encoded. No `{{` ever reaches
    the template.
 6. EDGAR requests carry the configured User-Agent and are spaced ≥ 0.11 s.
-7. A hung part returns within its deadline. An outage is waited for once and
-   warned about once per process, and is retried after 10 minutes.
+7. A hung part returns within its deadline. An outage is waited for once
+   (parallel tickers share the wait) and warned about once, and is retried
+   after 10 minutes. A ticker's own 4xx pauses nothing.

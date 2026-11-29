@@ -351,3 +351,112 @@ def test_a_failed_cik_refresh_is_not_repeated_per_ticker(tmp_path, caplog):
                                     now=LIVE, get=down) == []
     assert calls == [nf.COMPANY_TICKERS_URL]
     assert caplog.text.count("CIK map refresh failed") == 1
+
+
+# Review b56457d ------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_parallel_tickers_share_one_outage_wait_and_one_warning(monkeypatch, caplog):
+    import threading
+    import time as real_time
+
+    release = threading.Event()
+    monkeypatch.setitem(nf.PART_TIMEOUT_S, "news", 0.3)
+
+    def hang(ticker, start, end):
+        release.wait(30)
+        return []
+
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(render(news_fetch=hang))) for _ in range(3)]
+    try:
+        started = real_time.monotonic()
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        assert real_time.monotonic() - started < 5  # the waits overlap
+        assert results == ["", "", ""]
+        assert caplog.text.count("news part dropped") == 1
+    finally:
+        release.set()
+
+
+class _HTTPError(Exception):
+    def __init__(self, status):
+        super().__init__(f"HTTP {status}")
+        self.response = types.SimpleNamespace(status_code=status)
+
+
+class _APIError(Exception):
+    def __init__(self, status):
+        super().__init__(f"API {status}")
+        self.status_code = status
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("error", "pauses"), [
+    (_HTTPError(404), False), (_HTTPError(403), False), (_APIError(422), False),
+    (_HTTPError(429), True), (_HTTPError(503), True), (_APIError(500), True),
+    (ConnectionError("down"), True), (TimeoutError(), True), (KeyError("form"), False),
+])
+def test_only_an_outage_pauses_a_part(error, pauses):
+    def fail(*args):
+        raise error
+
+    render(filings_fetch=fail)
+    assert ("filings" in nf._down_until) is pauses
+
+
+@pytest.mark.unit
+def test_one_tickers_404_leaves_the_next_tickers_filings(tmp_path):
+    good = [nf.Filing(LIVE - timedelta(hours=1), date(2026, 11, 29), "8-K", "", "https://x.test/f")]
+    calls = []
+
+    def fetch(ticker, cutoff):
+        calls.append(ticker)
+        if ticker == "NVDA":
+            raise _HTTPError(404)
+        return good
+
+    assert nf.render_feed("NVDA", "us", AS_OF, now=LIVE, env=ON, news_fetch=none, filings_fetch=fetch) == ""
+    feed = nf.render_feed("AAPL", "us", AS_OF, now=LIVE, env=ON, news_fetch=none, filings_fetch=fetch)
+    assert "https://x.test/f" in feed and calls == ["NVDA", "AAPL"]
+
+
+@pytest.mark.unit
+def test_a_result_landing_at_the_deadline_is_kept(monkeypatch, caplog):
+    """is_alive() read twice could disagree with itself: a result that landed
+    between the reads was dropped as a 'NoneType' outage."""
+    answers = iter([True, False, False, False])
+
+    class Stub:
+        def __init__(self, target, name, daemon):
+            self.target = target
+
+        def start(self):
+            self.target()  # the result is already in the box
+
+        def join(self, timeout=None):
+            return None
+
+        def is_alive(self):
+            return next(answers, False)
+
+    monkeypatch.setattr(nf.threading, "Thread", Stub)
+    item = nf.NewsItem(LIVE - timedelta(hours=1), "H", "src", "https://x.test/h")
+    assert nf._part("news", "NVDA", lambda: [item]) == [item]
+    assert "NoneType" not in caplog.text and "news" not in nf._down_until
+
+
+@pytest.mark.unit
+def test_a_headline_revised_after_the_cutoff_stays_out_of_a_backfill():
+    now = LIVE + timedelta(days=5)  # backfill: cutoff is the 11-30 open
+    feed = render(now=now, news_fetch=lambda t, s, e: [
+        nf.NewsItem(OPEN - timedelta(hours=2), "revised later", "src", "https://x.test/a", OPEN + timedelta(hours=1)),
+        nf.NewsItem(OPEN - timedelta(hours=3), "revised before", "src", "https://x.test/b", OPEN - timedelta(hours=1)),
+        nf.NewsItem(OPEN - timedelta(hours=4), "never revised", "src", "https://x.test/c"),
+    ])
+    assert "revised later" not in feed
+    assert "revised before" in feed and "never revised" in feed
