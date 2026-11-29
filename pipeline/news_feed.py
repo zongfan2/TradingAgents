@@ -43,6 +43,12 @@ SOURCE_CHARS = 40
 CIK_CACHE_DAYS = 7
 SEC_MIN_INTERVAL_S = 0.11  # ≤ 10 requests per second, SEC's limit
 HTTP_TIMEOUT_S = 10.0
+#: A part still running after this is abandoned (its daemon thread may finish
+#: later; nothing waits for it) — the SDK passes no timeout and retries.
+PART_TIMEOUT_S = {"news": 15.0, "filings": 25.0}
+#: A timed-out or unreachable source is skipped for the rest of this long in
+#: the process: an outage costs one wait and one warning, not one per ticker.
+OUTAGE_PAUSE_S = 600.0
 NEW_YORK = ZoneInfo("America/New_York")
 MARKET_OPEN = dtime(9, 30)
 
@@ -113,7 +119,9 @@ def _clean(text: object, limit: int) -> str:
 
 
 def _url(value: object) -> str | None:
-    text = str(value or "").strip()
+    """An http(s) URL safe inside the prompt template: braces percent-encoded
+    (``render_template`` refuses any ``{{``), whitespace and quotes refused."""
+    text = str(value or "").strip().replace("{", "%7B").replace("}", "%7D")
     return text if _URL_RE.fullmatch(text) else None
 
 
@@ -158,6 +166,11 @@ def fetch_alpaca_news(ticker: str, start: datetime, end: datetime) -> list[NewsI
 _SEC_LOCK = threading.Lock()
 _sec_last_request = 0.0
 _CIK_LOCK = threading.Lock()
+#: monotonic instant before which a failed CIK refresh is not retried.
+_cik_retry_at = 0.0
+_OUTAGE_LOCK = threading.Lock()
+#: part name -> monotonic instant until which the part is skipped.
+_down_until: dict[str, float] = {}
 
 
 def _http_get(url: str, headers: Mapping[str, str], timeout: float) -> object:
@@ -195,11 +208,14 @@ def _read_cik_cache(path: Path) -> tuple[dict[str, int], datetime] | None:
 def cik_map(cache_path: Path, user_agent: str, *, now: datetime, get: SecGet | None = None) -> dict[str, int]:
     """Ticker → CIK from ``company_tickers.json``, cached for
     :data:`CIK_CACHE_DAYS`; a failed refresh keeps the stale cache."""
+    global _cik_retry_at
     get = get or default_sec_get
     with _CIK_LOCK:
         cached = _read_cik_cache(cache_path)
         if cached is not None and now - cached[1] < timedelta(days=CIK_CACHE_DAYS):
             return cached[0]
+        if time.monotonic() < _cik_retry_at:  # a refresh just failed: no retry per ticker
+            return cached[0] if cached else {}
         try:
             raw = get(COMPANY_TICKERS_URL, user_agent)
             rows = raw.values() if isinstance(raw, dict) else []
@@ -207,6 +223,7 @@ def cik_map(cache_path: Path, user_agent: str, *, now: datetime, get: SecGet | N
             if not mapping:
                 raise ValueError("empty company_tickers.json")
         except Exception as exc:  # noqa: BLE001 — fail-open (N4)
+            _cik_retry_at = time.monotonic() + OUTAGE_PAUSE_S
             logger.warning("news feed: CIK map refresh failed (%s)%s", type(exc).__name__,
                            " — using the stale cache" if cached else "")
             return cached[0] if cached else {}
@@ -272,11 +289,34 @@ def default_filings_fetch(ticker: str, cutoff: datetime) -> list[Filing]:
 
 
 def _part(name: str, ticker: str, fetch: Callable[[], list]) -> list:
-    try:
-        return list(fetch())
-    except Exception as exc:  # noqa: BLE001 — fail-open (N4): only this part drops
-        logger.warning("news feed: %s part dropped for %s (%s)", name, ticker, type(exc).__name__)
-        return []
+    """Run one part with a deadline (N4): a hang is abandoned after
+    :data:`PART_TIMEOUT_S`, and a timeout or a network error pauses the part
+    for :data:`OUTAGE_PAUSE_S` (one warning); a data error drops only this
+    ticker's part."""
+    with _OUTAGE_LOCK:
+        if time.monotonic() < _down_until.get(name, 0.0):
+            return []
+    box: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            box["value"] = list(fetch())
+        except Exception as exc:  # noqa: BLE001 — fail-open (N4)
+            box["error"] = exc
+
+    worker = threading.Thread(target=run, name=f"news-feed-{name}", daemon=True)
+    worker.start()
+    worker.join(PART_TIMEOUT_S[name])
+    if not worker.is_alive() and "error" not in box:
+        return box["value"]  # type: ignore[return-value]
+    error = box.get("error") if not worker.is_alive() else TimeoutError(f"{name} part timed out")
+    outage = not isinstance(error, (ValueError, KeyError, TypeError, IndexError, AttributeError))
+    if outage:
+        with _OUTAGE_LOCK:
+            _down_until[name] = time.monotonic() + OUTAGE_PAUSE_S
+    logger.warning("news feed: %s part dropped for %s (%s)%s", name, ticker, type(error).__name__,
+                   f" — paused {OUTAGE_PAUSE_S / 60:.0f} min" if outage else "")
+    return []
 
 
 def render_feed(ticker: str, session: str, as_of: date, *, now: datetime | None = None,
@@ -321,7 +361,11 @@ def render_feed(ticker: str, session: str, as_of: date, *, now: datetime | None 
             blocks += ["", f"News (Alpaca, last {NEWS_HOURS} h):", *news_lines]
         if filing_lines:
             blocks += ["", f"SEC filings (EDGAR, last {FILING_DAYS} days):", *filing_lines]
-        return "\n".join(blocks)
+        block = "\n".join(blocks)
+        if "{{" in block:  # render_template would refuse the whole prompt
+            logger.warning("news feed: dropped for %s (unsafe text)", ticker)
+            return ""
+        return block
     except Exception as exc:  # noqa: BLE001 — never block a brief
         logger.warning("news feed: dropped for %s (%s)", ticker, type(exc).__name__)
         return ""

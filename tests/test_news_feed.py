@@ -271,3 +271,83 @@ def test_alpaca_request_shape_and_alternate_key_names(monkeypatch):
     assert seen["keys"] == ("kid", "sec")
     assert (request.symbols, request.limit, request.sort, request.include_content) == ("NVDA", 50, "desc", False)
     assert items == [nf.NewsItem(LIVE - timedelta(hours=1), "H", "benzinga", "https://x.test/h")]
+
+
+# Review 2d1dc6e ------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_braces_in_urls_never_reach_the_template():
+    """A URL with '{{' was written verbatim and made render_template refuse
+    the whole prompt (the job failed); braces are now percent-encoded."""
+    feed = render(
+        news_fetch=news((LIVE - timedelta(hours=1), "H", "src", "https://x.test/{{TICKER}}/a"),
+                        (LIVE - timedelta(hours=2), "H2", "src", "https://x.test/{{TAPE_NUMBERS_RULE}}")),
+        filings_fetch=lambda t, c: [nf.Filing(LIVE - timedelta(hours=3), date(2026, 11, 29), "8-K", "",
+                                              "https://www.sec.gov/Archives/edgar/data/1/2/{{x}}.htm")],
+    )
+    assert "{" not in feed and "}" not in feed
+    assert "https://x.test/%7B%7BTICKER%7D%7D/a" in feed
+    assert "https://www.sec.gov/Archives/edgar/data/1/2/%7B%7Bx%7D%7D.htm" in feed
+    tc.render_ticker_prompt(AS_OF, "NVDA", "us", "claude", "seed", news_feed=feed)  # no TemplateError
+
+
+@pytest.mark.unit
+def test_a_hung_news_fetch_is_abandoned_and_pauses_the_part(monkeypatch, caplog):
+    import threading
+    import time as real_time
+
+    release = threading.Event()
+    calls = []
+
+    def hang(ticker, start, end):
+        calls.append(ticker)
+        release.wait(30)
+        return []
+
+    monkeypatch.setitem(nf.PART_TIMEOUT_S, "news", 0.2)
+    try:
+        started = real_time.monotonic()
+        assert render(news_fetch=hang) == ""
+        assert real_time.monotonic() - started < 5
+        assert "TimeoutError" in caplog.text and "paused" in caplog.text
+        caplog.clear()
+        assert render(news_fetch=hang) == ""  # paused: not called, not warned again
+        assert calls == ["NVDA"] and "news part dropped" not in caplog.text
+    finally:
+        release.set()
+
+
+@pytest.mark.unit
+def test_a_network_error_pauses_a_part_but_a_data_error_does_not(monkeypatch):
+    calls = {"net": 0, "data": 0}
+
+    def net(*args):
+        calls["net"] += 1
+        raise ConnectionError("down")
+
+    def data(*args):
+        calls["data"] += 1
+        raise KeyError("filings")
+
+    for _ in range(3):
+        render(news_fetch=net, filings_fetch=data)
+    assert calls == {"net": 1, "data": 3}
+    monkeypatch.setitem(nf._down_until, "news", 0.0)  # the pause has run out
+    render(news_fetch=net)
+    assert calls["net"] == 2
+
+
+@pytest.mark.unit
+def test_a_failed_cik_refresh_is_not_repeated_per_ticker(tmp_path, caplog):
+    calls = []
+
+    def down(url, agent):
+        calls.append(url)
+        raise OSError("SEC down")
+
+    for ticker in ("NVDA", "AAPL", "MSFT", "AMD", "INTC"):
+        assert nf.fetch_sec_filings(ticker, LIVE, cache_path=tmp_path / "c.json", user_agent="UA",
+                                    now=LIVE, get=down) == []
+    assert calls == [nf.COMPANY_TICKERS_URL]
+    assert caplog.text.count("CIK map refresh failed") == 1

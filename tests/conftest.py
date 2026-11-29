@@ -63,6 +63,8 @@ def _offline_news_feed(monkeypatch):
     monkeypatch.setattr(news_feed, "_news_client", offline)
     monkeypatch.setattr(news_feed, "_http_get", offline)
     monkeypatch.delenv(news_feed.FEED_ENV, raising=False)
+    monkeypatch.setattr(news_feed, "_down_until", {})  # outage pauses never leak between tests
+    monkeypatch.setattr(news_feed, "_cik_retry_at", 0.0)
 
 
 @pytest.fixture(autouse=True)

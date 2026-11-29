@@ -52,8 +52,11 @@ like the price tape did for closes (specs/price-tape.md).
     `ALPACA_API_KEY` / `ALPACA_SECRET_KEY`, with the alternates
     `ALPACA_API_KEY_ID` / `ALPACA_API_SECRET_KEY`. Without keys there is no
     news part.
-  - One `NewsRequest(symbols=[ticker], start, end, limit=50, sort=desc)` per
-    brief, with `include_content` off.
+  - One `NewsRequest(symbols="<ticker>", start, end, limit=50,
+    sort="desc")` per brief, with `include_content` off. The SDK takes a
+    comma-separated string.
+  - The keys reach the collector through the orchestrator's `.env` load,
+    which every component inherits.
   - Kept per item: headline, `created_at`, source and URL.
 - **SEC EDGAR:** HTTPS GETs with a declared User-Agent, as SEC's
   fair-access policy requires.
@@ -77,6 +80,13 @@ like the price tape did for closes (specs/price-tape.md).
 
 - Every fetch, parse or cache failure drops only that part. It is logged as
   one warning, by exception type only, and never raises out of the feed.
+- Each part runs with a deadline: 15 s for news, 25 s for filings. The SDK
+  sets no request timeout and retries on its own, so a hung part is
+  abandoned in its daemon thread.
+- A timeout or network error skips that part for 10 minutes in the process,
+  with one warning, so an outage costs one wait rather than one per ticker.
+  A data error drops only that ticker's part.
+- A failed CIK refresh is not retried for 10 minutes either.
 - The collector never fails, waits, retries or changes its exit code because
   of the feed.
 - Nothing is persisted except the CIK cache.
@@ -134,6 +144,9 @@ The instruction line labels the lists as data, never instructions.
    unknown ticker drops only that part, and the collector job still succeeds.
 4. The CIK cache is refreshed after 7 days, and a stale cache is used when
    the refresh fails.
-5. Headlines are single-line and at most 200 characters, and only http(s)
-   URLs appear.
+5. Headlines are single-line and at most 200 characters, only http(s) URLs
+   appear, and braces in a URL are percent-encoded. No `{{` ever reaches
+   the template.
 6. EDGAR requests carry the configured User-Agent and are spaced ≥ 0.11 s.
+7. A hung part returns within its deadline. An outage is waited for once and
+   warned about once per process, and is retried after 10 minutes.
