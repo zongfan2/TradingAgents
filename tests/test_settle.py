@@ -382,7 +382,7 @@ def test_fully_settled_records_skip_the_bars_fetch(tmp_path):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("case", ["unfilled-entry", "sell-close", "open-legs", "partial-canceled",
-                                  "filled-without-qty", "legs-outsell"])
+                                  "filled-without-qty", "legs-outsell", "legs-outsell-open-paper"])
 def test_a_live_run_whose_paper_can_never_appear_is_final(tmp_path, case, caplog):
     """A live run whose entry was canceled unfilled, or a SELL run whose only
     live order is the close (its P&L is the BUY run's), can never carry paper:
@@ -408,11 +408,14 @@ def test_a_live_run_whose_paper_can_never_appear_is_final(tmp_path, case, caplog
         write_order(config, broker_status="accepted")
         write_order(config, kind="refresh", order_kind=None, written_at="2026-06-02T14:00:00Z",
                     broker_status="canceled", filled_qty=4.0, filled_avg_price=100.0)
-    elif case == "legs-outsell":
+    elif case in ("legs-outsell", "legs-outsell-open-paper"):
         cid, run_id = _write_entry(config, date_iso="2026-06-01", entry_at="2026-06-01T18:00:00Z",
                                    entry_price=100.0, entry_qty=10.0)
+        if case == "legs-outsell-open-paper":  # review round 1: 2 shares stopped out before the split
+            _write_leg(config, cid, run_id, "stop", written_at="2026-06-02T15:00:00Z",
+                       status="partially_filled", price=95.0, qty=2.0)
         _write_leg(config, cid, run_id, "target", written_at="2026-06-03T13:00:00Z", status="filled",
-                   price=13.75, qty=80.0)
+                   price=13.75, qty=64.0)
     else:  # review round 1 F2: a submit answered "filled" records no quantity
         write_order(config, broker_status="filled")
     outcome = {
@@ -421,14 +424,14 @@ def test_a_live_run_whose_paper_can_never_appear_is_final(tmp_path, case, caplog
         "returns": {"d1": 0.01, "d5": 0.02, "d20": 0.03},
         "benchmark_returns": {"d1": 0.0, "d5": 0.0, "d20": 0.0},
         "plan_replay": None,
-        "paper": None,
+        "paper": {"realized_pnl": -10.0, "closed": False} if case == "legs-outsell-open-paper" else None,
     }
     with open(config.ledger_dir / "outcomes.jsonl", "a", encoding="utf-8") as handle:
         handle.write(json.dumps(outcome) + "\n")
     fetcher = FakeBars({"NVDA": NVDA_BARS, "SPY": SPY_BARS})
     with caplog.at_level(logging.WARNING, logger="pipeline.settle"):
         run(config, fetcher, now=datetime(2026, 7, 10, tzinfo=timezone.utc))
-    if case in ("unfilled-entry", "sell-close", "legs-outsell"):
+    if case in ("unfilled-entry", "sell-close", "legs-outsell", "legs-outsell-open-paper"):
         assert fetcher.calls == []
         assert "exited more shares" not in caplog.text  # never recomputed, never re-warned
     else:

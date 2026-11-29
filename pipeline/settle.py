@@ -970,16 +970,18 @@ def _fully_settled(record: DecisionRecord, payload: dict, order_rows: list[dict]
         if _weekdays_after(settled_at.astimezone(zone).date(), now.astimezone(zone).date()) < UNREAD_RECHECK_WEEKDAYS:
             return False  # re-read for a few weekdays: the read that drew it may have had the hole
     paper = payload["paper"]
-    if paper is not None:
-        return bool(paper["closed"])
+    if paper is not None and paper["closed"]:
+        return True
+    # An open block is final too once no paper can be computed again.
     return _paper_impossible(record, order_rows)
 
 
 def _paper_impossible(record: DecisionRecord, order_rows: list[dict]) -> bool:
-    """No paper P&L can ever be attributed to the run: it never executed
+    """No paper P&L can be computed for the run again: it never executed
     live, it holds no entry of its own (a SELL's close realizes the BUY run's
     position), its own entry ended without a fill, or its own legs exited
-    more shares than it filled (:func:`compute_paper` never mixes units)."""
+    more shares than it filled (:func:`compute_paper` never mixes units, and
+    legs only add fills — a block stored open before stays as it was)."""
     if not _run_executed_live(record, order_rows):
         return True
     states = latest_live_states(order_rows)

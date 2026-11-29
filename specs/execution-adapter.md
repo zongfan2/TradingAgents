@@ -113,10 +113,13 @@ included — constructs a broker client.
   - With `add_intent`, an **add-on tranche** is allowed only when ALL hold:
     existing tranches for the ticker < `max_tranches_per_ticker` (default 2)
     — a tranche is a filled entry bracket after the ticker's last filled
-    close, unless its own bracket legs' recorded fills (ledger contract
-    "Bracket legs") already cover its filled quantity (2026-11-29: an entry
-    its stop or target closed no longer counts toward a later position; the
-    `positions.json` `tranches` field uses the same count);
+    close, unless one of its own bracket legs (ledger contract "Bracket
+    legs") is recorded `filled` (2026-11-29: an entry its stop or target
+    closed no longer counts toward a later position). The broker sizes the
+    legs to the shares the entry holds, so a filled leg sold them all
+    whatever a split did to the units; a leg still working after a partial
+    fill keeps the tranche counting. The `positions.json` `tranches` field
+    uses the same count over the ledger as that refresh left it;
     the new `entry_zone[0]` is above the ticker's last fill price
     (pyramid into strength — `pyramid_up_only`, default true; averaging down
     stays excluded); ≥ `add_spacing_days` (default 3) trading days since the

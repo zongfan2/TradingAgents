@@ -2765,9 +2765,12 @@ def seed_leg(config, entry_day, leg, *, status, qty, price, ticker="NVDA"):
     ([], 2),  # no leg rows: both tranches still held
     ([("stop", "filled", 50)], 1),  # the old entry's stop sold all of it
     ([("target", "filled", 50)], 1),
-    ([("stop", "canceled", 20), ("target", "filled", 30)], 1),  # the fills add up to its quantity
+    ([("stop", "canceled", 20), ("target", "filled", 30)], 1),
     ([("stop", "partially_filled", 20)], 2),  # 30 shares of the old tranche still held
-    ([("stop", "filled", 400)], 1),  # a split while held: more shares than bought still closed it
+    ([("stop", "partially_filled", 60)], 2),  # 4:1 split while held: 140 of 200 still held
+    ([("stop", "filled", 200)], 1),  # 4:1 split while held: the filled leg sold them all
+    ([("stop", "filled", 5)], 1),  # 1:10 reverse split: likewise, fewer shares than bought
+    ([("stop", "canceled", 20), ("target", "canceled", 30)], 2),  # no leg filled: fail closed
     ([("stop", "canceled", 0), ("target", "canceled", 0)], 2),  # canceled unfilled: no exit
 ])
 def test_count_tranches_drops_a_tranche_its_legs_exited(tmp_path, legs, expected):
@@ -2780,16 +2783,45 @@ def test_count_tranches_drops_a_tranche_its_legs_exited(tmp_path, legs, expected
 
 
 @pytest.mark.unit
-def test_count_tranches_reads_a_filled_entry_without_quantity_as_its_whole_order(tmp_path):
-    """A submit answered ``filled`` records no quantity: its whole ordered
-    quantity filled, so legs covering it closed it; a partial fill with no
-    recorded quantity keeps counting (S9 fails closed)."""
+def test_count_tranches_never_compares_share_counts(tmp_path):
+    """Review round 1: a filled leg closes its tranche whatever quantity the
+    entry recorded (a submit answered ``filled`` records none); a working leg
+    keeps it counting even when its partial fill exceeds the entry's
+    quantity (a forward split)."""
     config = make_config(tmp_path)
     for day, status in (("2026-07-20", "filled"), ("2026-07-27", "partially_filled")):
         append_order_row(config, run_id=f"{day}-us-NVDA-brief-1", written_at=f"{day}T13:00:00Z",
                          client_order_id=f"{day}-us-NVDA-entry", qty=50, broker_status=status)
-        seed_leg(config, day, "stop", status="filled", qty=50, price=85.0)
+    seed_leg(config, "2026-07-20", "stop", status="filled", qty=50, price=85.0)
+    seed_leg(config, "2026-07-27", "stop", status="partially_filled", qty=120, price=21.0)
     assert ea.count_tranches(ea.read_order_rows(config.ledger_dir), "NVDA") == 1
+
+
+@pytest.mark.unit
+def test_refresh_snapshot_counts_the_leg_exit_that_same_refresh_recorded(tmp_path):
+    """Review round 1: the 08-03 tranche's stop filled; the refresh that
+    records it writes ``tranches: 1`` for the 08-05 tranche still held — not
+    2 until the next refresh."""
+    config = make_config(tmp_path)
+    seed_entry_fill(config, "NVDA", "2026-08-03", 100.0, qty=10)
+    seed_entry_fill(config, "NVDA", "2026-08-05", 105.0, qty=10)
+    old, new = "2026-08-03-us-NVDA-entry", "2026-08-05-us-NVDA-entry"
+    broker = FakeBroker(
+        broker_orders={
+            old: broker_order(old, status="filled", filled=10, favg=100.0, oid="oid-old", legs=[
+                leg_order("oid-old-sl", leg="stop", status="filled", filled=10, favg=90.0),
+                leg_order("oid-old-tp", leg="target", status="canceled"),
+            ]),
+            new: broker_order(new, status="filled", filled=10, favg=105.0, oid="oid-new", legs=[
+                leg_order("oid-new-sl", leg="stop", status="held"),
+                leg_order("oid-new-tp", leg="target", status="new"),
+            ]),
+        },
+        positions=[position(qty=10.0, avg=105.0, mv=1050.0)],
+    )
+    refresh(config, broker)
+    snapshot = json.loads((config.ledger_dir / "positions.json").read_text(encoding="utf-8"))
+    assert [p["tranches"] for p in snapshot["positions"]] == [1]
 
 
 @pytest.mark.unit
