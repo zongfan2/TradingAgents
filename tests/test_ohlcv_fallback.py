@@ -297,3 +297,12 @@ def test_the_fallback_setting_accepts_only_off_or_alpaca():
         "ohlcv_fallback"] == "alpaca"
     with pytest.raises(ValueError, match="TRADINGAGENTS_OHLCV_FALLBACK"):
         _apply_env_overrides({"ohlcv_fallback": "off"}, {"TRADINGAGENTS_OHLCV_FALLBACK": "yahoo"})
+
+
+@pytest.mark.unit
+def test_get_stock_data_keeps_upstream_behavior_on_an_empty_range(env, monkeypatch):
+    env["fallback"] = "alpaca"
+    monkeypatch.setattr(yfm.yf, "Ticker", lambda symbol: SimpleNamespace(history=lambda **k: pd.DataFrame()))
+    with pytest.raises(NoMarketDataError, match="no rows"):
+        yfm.get_YFin_data_online("SNDK", "2026-11-15", CURR)
+    assert env["fetches"] == 0
