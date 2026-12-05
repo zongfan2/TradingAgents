@@ -31,7 +31,11 @@ A Yahoo OHLCV frame (after the look-ahead filter to the requested date) is
    misses 0 weekdays and a one-day market holiday 1; a longer holiday only
    costs one fallback attempt that is discarded as not newer (rule 4).
 
-An empty download (`Yahoo Finance returned no rows`) is treated the same way.
+In `load_ohlcv` only, an empty five-year download (`Yahoo Finance returned
+no rows`) is treated the same way. `get_YFin_data_online` keeps upstream
+behavior on an empty range: it raises `NoMarketDataError` without asking
+Alpaca (a range with no rows at all is not the incomplete-frame failure
+this spec covers).
 
 When a frame is incomplete:
 
@@ -54,8 +58,8 @@ Both OHLCV readers follow the rule:
 
 - `load_ohlcv` (indicators and the verified market snapshot) returns the
   fallback frame; `load_ohlcv_with_source` also says which source served it.
-- `get_YFin_data_online` (`get_stock_data`, yfinance vendor) renders the
-  fallback rows in the requested range under a header line
+- `get_YFin_data_online` (`get_stock_data`, yfinance vendor), for a
+  non-empty incomplete range, renders the fallback rows in the requested range under a header line
   `# Source: Alpaca SIP daily bars, split- and dividend-adjusted (Yahoo's
   series was incomplete: <reason>)`. Its other columns (dividends, splits)
   are absent in that case.
