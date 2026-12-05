@@ -13,6 +13,7 @@ from .stockstats_utils import (
     incomplete_reason,
     load_ohlcv,
     load_ohlcv_with_source,
+    ohlcv_fallback_enabled,
     priceless_tail,
     yf_retry,
 )
@@ -60,7 +61,7 @@ def get_YFin_data_online(
         priceless_tail(data, end_ts),
         end_ts,
     )
-    if reason is not None:
+    if reason is not None and ohlcv_fallback_enabled():
         fallback = _fallback_stock_data(symbol, canonical, start_date, end_date, reason)
         if fallback is not None:
             return fallback

@@ -198,6 +198,11 @@ def incomplete_reason(
     return None
 
 
+def ohlcv_fallback_enabled() -> bool:
+    """Whether the opt-in OHLCV fallback is configured (specs/ohlcv-fallback.md)."""
+    return str(get_config().get("ohlcv_fallback") or "off").strip().lower() == OHLCV_FALLBACK_ALPACA
+
+
 def _fallback_ohlcv(
     symbol: str,
     canonical: str,
@@ -215,9 +220,7 @@ def _fallback_ohlcv(
     off, the symbol is not a US equity, the fetch fails, or the bars are not
     newer than Yahoo's newest priced row. Never raises.
     """
-    config = get_config()
-    choice = str(config.get("ohlcv_fallback") or "off").strip().lower()
-    if choice != OHLCV_FALLBACK_ALPACA:
+    if not ohlcv_fallback_enabled():
         logger.warning("OHLCV for %s from Yahoo is incomplete (%s); no fallback configured", canonical, reason)
         return None
     from .alpaca_bars import alpaca_symbol, fetch_daily_ohlcv

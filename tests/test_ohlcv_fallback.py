@@ -212,10 +212,17 @@ def test_get_stock_data_renders_alpaca_rows_for_an_incomplete_range(env, monkeyp
 @pytest.mark.unit
 def test_get_stock_data_is_unchanged_with_the_fallback_off(env, monkeypatch):
     env["yahoo"] = TAIL
+    downloads = []
+    monkeypatch.setattr(su.yf, "download", lambda *a, **k: downloads.append(1) or _yahoo(TAIL))
     monkeypatch.setattr(yfm.yf, "Ticker", lambda symbol: _FakeTicker(TAIL))
     out = yfm.get_YFin_data_online("SNDK", "2026-11-15", CURR)
     assert "Alpaca" not in out and env["fetches"] == 0
     assert "2026-11-19" in out
+    assert downloads == []  # no extra five-year Yahoo download either
+    with pytest.raises(NoMarketDataError, match="stale"):
+        monkeypatch.setattr(yfm.yf, "Ticker", lambda symbol: _FakeTicker(STALE))
+        yfm.get_YFin_data_online("SNDK", "2026-11-15", CURR)
+    assert downloads == []
 
 
 @pytest.mark.unit

@@ -2338,6 +2338,21 @@ def test_a_ticker_failing_in_consecutive_slots_gets_one_alert(tmp_path):
 
 
 @pytest.mark.unit
+def test_a_runner_that_printed_nothing_is_still_judged_from_the_ledger(tmp_path):
+    config = make_config(tmp_path)
+    write_eval(config, "us", SLOT_DATE)
+    _write_ledger(config, [_ledger_row("2026-01-02", "SNDK", "ERROR"), _ledger_row("2026-01-05", "SNDK", "ERROR")])
+    runner = FakeRunner({
+        "ticker_collectors": orchestrator.RunResult(0, stdout=ticker_summary() + "\n"),
+        "analysis_runner": orchestrator.RunResult(1, stdout="", stderr="killed"),
+    })
+    notifier, sent = recording_notifier()
+    run_default_slot(config, "us", runner, notifier=notifier)
+    alerts = [m for m in (" ".join(argv) for argv in sent) if "repeated failures" in m]
+    assert len(alerts) == 1 and "SNDK 2 analysed slots in a row since 2026-01-02 (cause not reported)" in alerts[0]
+
+
+@pytest.mark.unit
 def test_a_first_failure_sends_no_repeated_failures_alert(tmp_path):
     config = make_config(tmp_path)
     write_eval(config, "us", SLOT_DATE)

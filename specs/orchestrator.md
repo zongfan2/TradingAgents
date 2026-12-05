@@ -233,7 +233,8 @@ webui reads both.
 
 SNDK's analysis failed five slots in a row (11-30..12-04, no usable market
 data after its split) and showed only as a `分析出错` digest line. At the end
-of every slot that has an analysis result, the orchestrator reads the
+of every slot — whatever the runner printed, so a runner that failed or timed
+out is judged on the ERROR rows it wrote — the orchestrator reads the
 ledger and alerts once per slot
 (dedup `("analysis-repeat-errors", (session, date), "alert")`) when a
 ticker's scheduled analysis failed in `REPEATED_ERROR_MIN_SLOTS` (2) or

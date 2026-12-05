@@ -1212,10 +1212,10 @@ class Orchestrator:
     def _alert_repeated_errors(self) -> None:
         """A ticker failing in consecutive analysed slots gets its own alert
         (REPEATED_ERROR_MIN_SLOTS); one message per slot, deduplicated.
-        Read from the ledger, so a slot whose runner summary is missing is
-        still judged. Never changes the slot's outcome."""
-        if self._analysis_counts is None and not self._analysis_run_errors:
-            return
+        Judged from the ledger at every slot end — a runner that failed or
+        timed out before printing anything is still judged on the ERROR rows
+        it wrote; a slot with no rows today finds no streak. Never changes the
+        slot's outcome."""
         try:
             from pipeline.execution_adapter import load_decision_records
 
