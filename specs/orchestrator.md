@@ -258,7 +258,7 @@ more **analysed slots in a row**, this slot included:
   runner's `error_kinds`, "check the API keys" when keys were refused,
   specs/llm-provider-ladder.md L5; the runner component stays `warn`), a
   ticker whose analysis failed in consecutive analysed slots (see
-  "Repeated analysis errors" below), any broker `rejected`/`canceled` surfaced by refresh,
+  "Repeated analysis errors" above), any broker `rejected`/`canceled` surfaced by refresh,
   the watchdog's missed-slot alert, and (always) an end-of-slot summary —
   plans produced, orders submitted/dry-run, pairs run, failures. On macOS
   it is `osascript` `display notification`; under WSL (`WSL_DISTRO_NAME`

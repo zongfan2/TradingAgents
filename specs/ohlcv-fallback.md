@@ -36,8 +36,9 @@ An empty download (`Yahoo Finance returned no rows`) is treated the same way.
 When a frame is incomplete:
 
 3. With `ohlcv_fallback = "off"` (the default, upstream behavior) nothing
-   changes except a warning log: the priceless rows are dropped and the
-   10-day stale guard still raises.
+   changes: the priceless rows are dropped and the 10-day stale guard still
+   raises. `load_ohlcv` adds a warning log naming the reason;
+   `get_YFin_data_online` does not even run the check.
 4. With `ohlcv_fallback = "alpaca"`, a plain US equity symbol (1-5 letters,
    optional class suffix; Yahoo `BRK-B` = Alpaca `BRK.B`) is re-read from
    Alpaca's consolidated (SIP) daily bars, split- and dividend-adjusted like
@@ -96,7 +97,8 @@ Both OHLCV readers follow the rule:
    when the fallback is on and Alpaca's bars are newer; never with bars
    after the requested date.
 2. With the fallback off, `load_ohlcv` and `get_YFin_data_online` return
-   what they returned before (warning log only).
+   what they returned before, with no extra network call (`load_ohlcv`
+   logs a warning).
 3. A complete Yahoo frame, a non-US symbol, or bars that are not newer never
    use Alpaca; a failed fetch keeps Yahoo's result or its stale error.
 4. Alpaca bars are cached for the day; an empty or failed fetch is not.

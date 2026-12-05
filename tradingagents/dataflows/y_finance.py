@@ -51,20 +51,21 @@ def get_YFin_data_online(
     if data.index.tz is not None:
         data.index = data.index.tz_localize(None)
 
-    # An incomplete Yahoo range (sessions without prices, or ending well
-    # before end_date) is served from the opt-in OHLCV fallback when it has
-    # newer rows (specs/ohlcv-fallback.md); otherwise unchanged below.
-    end_ts = pd.Timestamp(end_dt)
-    priced = data[pd.to_numeric(data["Close"], errors="coerce").notna()] if "Close" in data.columns else data
-    reason = incomplete_reason(
-        priced.reset_index().rename(columns={priced.index.name or "index": "Date"}),
-        priceless_tail(data, end_ts),
-        end_ts,
-    )
-    if reason is not None and ohlcv_fallback_enabled():
-        fallback = _fallback_stock_data(symbol, canonical, start_date, end_date, reason)
-        if fallback is not None:
-            return fallback
+    # With the opt-in OHLCV fallback on, an incomplete Yahoo range (sessions
+    # without prices, or ending well before end_date) is served from it when
+    # it has newer rows (specs/ohlcv-fallback.md). Off: nothing here runs.
+    if ohlcv_fallback_enabled():
+        end_ts = pd.Timestamp(end_dt)
+        priced = data[pd.to_numeric(data["Close"], errors="coerce").notna()] if "Close" in data.columns else data
+        reason = incomplete_reason(
+            priced.reset_index().rename(columns={priced.index.name or "index": "Date"}),
+            priceless_tail(data, end_ts),
+            end_ts,
+        )
+        if reason is not None:
+            fallback = _fallback_stock_data(symbol, canonical, start_date, end_date, reason)
+            if fallback is not None:
+                return fallback
 
     # Reject a stale frame (e.g. a year-old partial response) before it is
     # formatted into the report. Raises NoMarketDataError, which the router
