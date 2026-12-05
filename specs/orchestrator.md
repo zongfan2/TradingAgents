@@ -229,11 +229,36 @@ webui reads both.
 
 ## Notifications
 
+### Repeated analysis errors (2026-12-04)
+
+SNDK's analysis failed five slots in a row (11-30..12-04, no usable market
+data after its split) and showed only as a `分析出错` digest line. At the end
+of every slot — whatever the runner printed, so a runner that failed or timed
+out is judged on the ERROR rows it wrote — the orchestrator reads the
+ledger and alerts once per slot
+(dedup `("analysis-repeat-errors", (session, date), "alert")`) when a
+ticker's scheduled analysis failed in `REPEATED_ERROR_MIN_SLOTS` (2) or
+more **analysed slots in a row**, this slot included:
+
+- an analysed slot is a date with at least one non-manual ledger row for
+  the ticker in the session, within `REPEATED_ERROR_LOOKBACK_DAYS` (30);
+- it failed when the latest attempt of every arm that day is `ERROR` (a
+  successful recovery rerun or a working feeds arm breaks the streak);
+- the message names up to `REPEATED_ERROR_MAX_NAMED` (5) tickers, longest
+  streaks first, each with its streak, first failed date and a fixed cause
+  phrase (`no usable market data`, the `error_kinds` words, or `cause not
+  reported`) — never the raw error text, which can quote provider responses;
+- a failed ledger read logs a warning and sends nothing; the slot outcome
+  never changes.
+
+
 - Desktop notification on: any component `failed`/`timeout`, any
   eval `fail` verdict, a slot whose analysis runs mostly failed (≥ 3
   ERROR rows and at least half the planned runs — its own alert with the
   runner's `error_kinds`, "check the API keys" when keys were refused,
-  specs/llm-provider-ladder.md L5; the runner component stays `warn`), any broker `rejected`/`canceled` surfaced by refresh,
+  specs/llm-provider-ladder.md L5; the runner component stays `warn`), a
+  ticker whose analysis failed in consecutive analysed slots (see
+  "Repeated analysis errors" above), any broker `rejected`/`canceled` surfaced by refresh,
   the watchdog's missed-slot alert, and (always) an end-of-slot summary —
   plans produced, orders submitted/dry-run, pairs run, failures. On macOS
   it is `osascript` `display notification`; under WSL (`WSL_DISTRO_NAME`
