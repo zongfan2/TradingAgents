@@ -2241,6 +2241,117 @@ def test_a_slot_whose_analysis_mostly_failed_gets_its_own_alert(tmp_path, planne
 
 
 # ---------------------------------------------------------------------------
+# specs/orchestrator.md "Repeated analysis errors"
+# ---------------------------------------------------------------------------
+
+
+def _ledger_row(day, ticker, decision, *, arm="brief", attempt=1, trigger="core", session="us"):
+    ref = {"path": "x", "generated_at": f"{day}T12:00:00Z", "sha256": "aa"}
+    return {
+        "run_id": f"{day}-{session}-{ticker}-{arm}-{attempt}", "pair_id": None, "date": day,
+        "session": session, "ticker": ticker, "arm": arm, "preset": "claude", "trigger": trigger,
+        "macro_eval_verdict": "pass", "ticker_eval_verdict": "pass",
+        "inputs": {"macro_brief": ref, "ticker_brief": ref, "pool": ref, "config_digest": "d"},
+        "decided_at": f"{day}T13:00:00Z", "decision": decision, "plan_valid": decision != "ERROR",
+    }
+
+
+def _record(day, ticker, decision, **kw):
+    from pipeline.contracts.ledger import DecisionRecord
+
+    return DecisionRecord.parse_lenient(_ledger_row(day, ticker, decision, **kw))
+
+
+@pytest.mark.unit
+def test_a_streak_counts_consecutive_failed_analysed_slots_only():
+    records = [
+        _record("2025-12-29", "SNDK", "HOLD"),
+        _record("2025-12-31", "SNDK", "ERROR"),
+        _record("2026-01-02", "SNDK", "ERROR"),
+        _record("2026-01-05", "SNDK", "ERROR"),
+        _record("2026-01-02", "MU", "HOLD"),
+        _record("2026-01-05", "MU", "ERROR"),  # first failure: no streak yet
+        _record("2026-01-02", "AMD", "ERROR"),  # not analysed today: no alert
+    ]
+    assert orchestrator.repeated_error_streaks(records, "us", SLOT_DATE) == {"SNDK": (3, date(2025, 12, 31))}
+
+
+@pytest.mark.unit
+def test_a_streak_reads_the_latest_attempt_of_every_arm_and_skips_manual_and_old_rows():
+    records = [
+        _record("2026-01-02", "SNDK", "ERROR", attempt=1),
+        _record("2026-01-02", "SNDK", "HOLD", attempt=2),  # the recovery rerun succeeded
+        _record("2026-01-05", "SNDK", "ERROR"),
+        _record("2026-01-02", "NVDA", "ERROR"),
+        _record("2026-01-02", "NVDA", "HOLD", arm="feeds"),  # one arm worked: the slot did not fail
+        _record("2026-01-05", "NVDA", "ERROR"),
+        _record("2026-01-02", "TSLA", "ERROR", trigger="manual"),  # not the pipeline's own view
+        _record("2026-01-05", "TSLA", "ERROR"),
+        _record("2025-11-20", "AAPL", "ERROR"),  # beyond the look-back
+        _record("2026-01-05", "AAPL", "ERROR"),
+        _record("2026-01-02", "MSFT", "ERROR", session="cn"),
+        _record("2026-01-05", "MSFT", "ERROR"),
+    ]
+    assert orchestrator.repeated_error_streaks(records, "us", SLOT_DATE) == {}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("error", "phrase"), [
+    ("run-one: No market data for 'SNDK': latest row is 2025-12-19 (stale)", "no usable market data"),
+    ("Error code: 401 - invalid x-api-key sk-ant-SECRET", "API key refused"),
+    (None, "cause not reported"),
+    ("ValueError: something odd", "other errors"),
+])
+def test_the_alert_names_a_cause_class_never_the_raw_error(error, phrase):
+    assert orchestrator.repeat_error_cause(error) == phrase
+
+
+def _write_ledger(config, rows):
+    config.ledger_dir.mkdir(parents=True, exist_ok=True)
+    (config.ledger_dir / "decisions.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+
+
+@pytest.mark.unit
+def test_a_ticker_failing_in_consecutive_slots_gets_one_alert(tmp_path):
+    config = make_config(tmp_path)
+    write_eval(config, "us", SLOT_DATE)
+    _write_ledger(config, [
+        _ledger_row("2026-01-02", "SNDK", "ERROR"),
+        _ledger_row("2026-01-05", "SNDK", "ERROR"),
+        _ledger_row("2026-01-05", "MU", "HOLD"),
+    ])
+    run_line = json.dumps({"run_id": "2026-01-05-us-SNDK-brief-1", "ticker": "SNDK", "decision": "ERROR",
+                           "error": "run-one: No market data for 'SNDK': latest row is 2025-12-19 (stale)"})
+    runner = FakeRunner({
+        "ticker_collectors": orchestrator.RunResult(0, stdout=ticker_summary() + "\n"),
+        "analysis_runner": orchestrator.RunResult(
+            0, stdout=run_line + "\n" + analysis_summary(planned=2, completed=1, errors=1) + "\n"),
+    })
+    notifier, sent = recording_notifier()
+    run_default_slot(config, "us", runner, notifier=notifier)
+    alerts = [m for m in (" ".join(argv) for argv in sent) if "repeated failures" in m]
+    assert len(alerts) == 1
+    assert "SNDK 2 analysed slots in a row since 2026-01-02 (no usable market data)" in alerts[0]
+    assert "latest row" not in alerts[0]  # the raw error text is never sent
+
+
+@pytest.mark.unit
+def test_a_first_failure_sends_no_repeated_failures_alert(tmp_path):
+    config = make_config(tmp_path)
+    write_eval(config, "us", SLOT_DATE)
+    _write_ledger(config, [_ledger_row("2026-01-02", "SNDK", "HOLD"), _ledger_row("2026-01-05", "SNDK", "ERROR")])
+    runner = FakeRunner({
+        "ticker_collectors": orchestrator.RunResult(0, stdout=ticker_summary() + "\n"),
+        "analysis_runner": orchestrator.RunResult(0, stdout=analysis_summary(planned=1, completed=0, errors=1) + "\n"),
+    })
+    notifier, sent = recording_notifier()
+    run_default_slot(config, "us", runner, notifier=notifier)
+    assert not [m for m in (" ".join(argv) for argv in sent) if "repeated failures" in m]
+
+
+# ---------------------------------------------------------------------------
 # specs/llm-cost.md R13 — no ticker evaluations on a macro-fail slot
 # ---------------------------------------------------------------------------
 

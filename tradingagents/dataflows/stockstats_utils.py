@@ -3,6 +3,7 @@ import os
 import time
 from typing import Annotated
 
+import numpy as np
 import pandas as pd
 import yfinance as yf
 from stockstats import wrap
@@ -24,6 +25,15 @@ MAX_OHLCV_STALE_DAYS = 10
 # up today's close soon after it publishes, long enough that a day with no bar
 # at all (weekend, holiday) cannot trigger a download on every call.
 OHLCV_CACHE_TTL_SECONDS = 900
+
+# A frame whose newest priced row is this many weekdays or more before the
+# requested date is incomplete (specs/ohlcv-fallback.md): a normal pre-market
+# run misses 0 weekdays, a one-day market holiday 1.
+INCOMPLETE_MIN_MISSING_WEEKDAYS = 2
+
+# The only OHLCV fallback source (config ``ohlcv_fallback``); anything else
+# — the default "off" included — keeps the Yahoo-only behavior.
+OHLCV_FALLBACK_ALPACA = "alpaca"
 
 
 def yf_retry(func, max_retries=3, base_delay=2.0):
@@ -145,6 +155,107 @@ def _needs_same_day_refresh(data_file, curr_date_dt, today_date) -> bool:
     return time.time() - os.path.getmtime(data_file) > OHLCV_CACHE_TTL_SECONDS
 
 
+def priceless_tail(raw: pd.DataFrame, curr_date_dt: pd.Timestamp) -> list[pd.Timestamp]:
+    """Dates up to ``curr_date_dt`` listed after the newest priced row but
+    without a Close: the session is in the frame, its prices are not.
+
+    Read from the frame as delivered, before ``_clean_dataframe`` drops those
+    rows (SNDK after its 2026-11-20 split: a 11-20 row with volume and no
+    prices, so the frame silently ended at 11-19).
+    """
+    frame = _ensure_date_column(raw.reset_index() if "Date" not in raw.columns else raw)
+    if "Date" not in frame.columns or "Close" not in frame.columns:
+        return []
+    dates = pd.to_datetime(frame["Date"], errors="coerce")
+    if getattr(dates.dt, "tz", None) is not None:
+        dates = dates.dt.tz_localize(None)
+    closes = pd.to_numeric(frame["Close"], errors="coerce")
+    keep = dates.notna() & (dates.dt.normalize() <= curr_date_dt.normalize())
+    dates, closes = dates[keep].dt.normalize(), closes[keep]
+    priced = dates[closes.notna()]
+    missing = dates[closes.isna()]
+    if not priced.empty:
+        missing = missing[missing > priced.max()]
+    return sorted(set(missing))
+
+
+def incomplete_reason(
+    priced: pd.DataFrame, tail: list[pd.Timestamp], curr_date_dt: pd.Timestamp
+) -> str | None:
+    """Why a priced frame (``Date`` column, rows on or before the requested
+    date) cannot be trusted to reach ``curr_date_dt``; None when it can."""
+    if tail:
+        shown = ", ".join(day.strftime("%Y-%m-%d") for day in tail[:3])
+        return f"no prices for {shown}{' …' if len(tail) > 3 else ''}"
+    if priced is None or priced.empty or "Date" not in priced.columns:
+        return "no priced rows"
+    newest = pd.to_datetime(priced["Date"]).max().normalize()
+    missing = int(np.busday_count(
+        (newest + pd.Timedelta(days=1)).date(), curr_date_dt.normalize().date()
+    ))
+    if missing >= INCOMPLETE_MIN_MISSING_WEEKDAYS:
+        return f"newest priced row {newest.date()} is {missing} weekdays before {curr_date_dt.date()}"
+    return None
+
+
+def _fallback_ohlcv(
+    symbol: str,
+    canonical: str,
+    curr_date: str,
+    *,
+    cache_file: str,
+    start_date: pd.Timestamp,
+    today_date: pd.Timestamp,
+    yahoo_newest: pd.Timestamp | None,
+    reason: str,
+) -> pd.DataFrame | None:
+    """Alpaca daily bars for an incomplete Yahoo frame (specs/ohlcv-fallback.md).
+
+    None — the caller keeps its Yahoo-only behavior — when the fallback is
+    off, the symbol is not a US equity, the fetch fails, or the bars are not
+    newer than Yahoo's newest priced row. Never raises.
+    """
+    config = get_config()
+    choice = str(config.get("ohlcv_fallback") or "off").strip().lower()
+    if choice != OHLCV_FALLBACK_ALPACA:
+        logger.warning("OHLCV for %s from Yahoo is incomplete (%s); no fallback configured", canonical, reason)
+        return None
+    from .alpaca_bars import alpaca_symbol, fetch_daily_ohlcv
+
+    if alpaca_symbol(canonical) is None:
+        logger.info("OHLCV for %s from Yahoo is incomplete (%s); Alpaca cannot price it", canonical, reason)
+        return None
+    curr_date_dt = pd.to_datetime(curr_date)
+    try:
+        frame = None
+        if os.path.exists(cache_file) and not _needs_same_day_refresh(cache_file, curr_date_dt, today_date):
+            cached = pd.read_csv(cache_file, on_bad_lines="skip", encoding="utf-8")
+            if not cached.empty and "Close" in cached.columns:
+                frame = cached
+        if frame is None:
+            fetched = fetch_daily_ohlcv(canonical, start_date.to_pydatetime())
+            fetched.to_csv(cache_file, index=False, encoding="utf-8")
+            frame = fetched
+        frame = _clean_dataframe(frame)
+        frame = frame[frame["Date"] <= curr_date_dt]
+        if frame.empty:
+            raise NoMarketDataError(symbol, canonical, "no Alpaca bars on or before the requested date")
+        _assert_ohlcv_not_stale(frame, curr_date, symbol, canonical)
+    except Exception as exc:
+        detail = " ".join(str(exc).split())[:200] or type(exc).__name__
+        logger.warning("OHLCV fallback for %s failed (%s); keeping Yahoo (%s)", canonical, detail, reason)
+        return None
+    newest = frame["Date"].max()
+    if yahoo_newest is not None and newest <= yahoo_newest:
+        logger.warning(
+            "OHLCV fallback for %s is not newer than Yahoo (%s); keeping Yahoo (%s)",
+            canonical, newest.date(), reason,
+        )
+        return None
+    logger.warning("OHLCV for %s from Alpaca daily bars through %s (Yahoo: %s)", canonical, newest.date(), reason)
+    return frame
+
+
 def load_ohlcv(symbol: str, curr_date: str) -> pd.DataFrame:
     """Fetch OHLCV data with caching, filtered to prevent look-ahead bias.
 
@@ -152,6 +263,13 @@ def load_ohlcv(symbol: str, curr_date: str) -> pd.DataFrame:
     subsequent calls the cache is reused. Rows after curr_date are
     filtered out so backtests never see future prices.
     """
+    return load_ohlcv_with_source(symbol, curr_date)[0]
+
+
+def load_ohlcv_with_source(symbol: str, curr_date: str) -> tuple[pd.DataFrame, str]:
+    """``load_ohlcv`` plus where its rows came from: ``"yahoo"``, or
+    ``"alpaca"`` when the Yahoo frame was incomplete and the opt-in fallback
+    served newer rows (specs/ohlcv-fallback.md)."""
     # Resolve broker/forex symbols (XAUUSD+ -> GC=F) to Yahoo's convention,
     # then reject values that would escape the cache directory when
     # interpolated into the cache filename (e.g. ``../../tmp/x``).
@@ -174,6 +292,11 @@ def load_ohlcv(symbol: str, curr_date: str) -> pd.DataFrame:
     data_file = os.path.join(
         config["data_cache_dir"],
         f"{safe_symbol}-YFin-data-{start_str}-{end_str}.csv",
+    )
+    # Same day-keyed window as the Yahoo cache, so it expires the same way.
+    fallback_file = os.path.join(
+        config["data_cache_dir"],
+        f"{safe_symbol}-Alpaca-data-{start_str}-{end_str}.csv",
     )
 
     # A cached file may be empty if a prior fetch failed (unknown symbol,
@@ -203,22 +326,44 @@ def load_ohlcv(symbol: str, curr_date: str) -> pd.DataFrame:
         downloaded = _ensure_date_column(downloaded.reset_index())
         # Only cache real data — never persist an empty frame.
         if downloaded.empty or "Close" not in downloaded.columns:
+            fallback = _fallback_ohlcv(
+                symbol, canonical, curr_date, cache_file=fallback_file, start_date=start_date,
+                today_date=today_date, yahoo_newest=None, reason="Yahoo Finance returned no rows",
+            )
+            if fallback is not None:
+                return fallback, OHLCV_FALLBACK_ALPACA
             raise NoMarketDataError(
                 symbol, canonical, "Yahoo Finance returned no rows"
             )
         downloaded.to_csv(data_file, index=False, encoding="utf-8")
         data = downloaded
 
+    tail = priceless_tail(data, curr_date_dt)
     data = _clean_dataframe(data)
 
     # Filter to curr_date to prevent look-ahead bias in backtesting
     data = data[data["Date"] <= curr_date_dt]
 
+    reason = incomplete_reason(data, tail, curr_date_dt)
+    if reason is not None:
+        fallback = _fallback_ohlcv(
+            symbol,
+            canonical,
+            curr_date,
+            cache_file=fallback_file,
+            start_date=start_date,
+            today_date=today_date,
+            yahoo_newest=None if data.empty else data["Date"].max(),
+            reason=reason,
+        )
+        if fallback is not None:
+            return fallback, OHLCV_FALLBACK_ALPACA
+
     # Reject a stale frame (latest row far older than curr_date) rather than
     # feeding year-old prices into indicators (#1021).
     _assert_ohlcv_not_stale(data, curr_date, symbol, canonical)
 
-    return data
+    return data, "yahoo"
 
 
 def filter_financials_by_date(data: pd.DataFrame, curr_date: str) -> pd.DataFrame:

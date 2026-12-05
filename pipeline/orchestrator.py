@@ -536,6 +536,16 @@ LARK_DEADLINE_S = 15.0
 ANALYSIS_ALERT_MIN_ERRORS = 3
 ANALYSIS_ERROR_WORDS = {"auth": "API key refused", "credit": "credits exhausted", "timeout": "timed out",
                         "other": "other errors"}
+#: A ticker whose scheduled analysis failed in this many analysed slots in a
+#: row (this slot included) gets its own alert: SNDK failed five slots in a
+#: row (2026-11-30..12-04, Yahoo had no prices after its split) and showed
+#: only as a digest line (specs/orchestrator.md "Repeated analysis errors").
+REPEATED_ERROR_MIN_SLOTS = 2
+#: Analysed slots further back than this many calendar days never extend a
+#: streak (a name analysed once a month is not "in a row").
+REPEATED_ERROR_LOOKBACK_DAYS = 30
+#: Tickers named in that alert (longest streaks first); the rest are counted.
+REPEATED_ERROR_MAX_NAMED = 5
 #: How long a slot end waits for the research digest (lock + build + send).
 DIGEST_DEADLINE_S = 90.0
 
@@ -873,6 +883,9 @@ class Orchestrator:
         self._analysis_counts: dict[str, int] | None = None
         #: Step 6's LLM routing/cost line (llm-cost R2), when the runner routed.
         self._analysis_llm: str | None = None
+        #: Step 6's failed runs: ticker -> the run's error text (for the
+        #: repeated-errors alert's cause phrase only; the text is never sent).
+        self._analysis_run_errors: dict[str, str] = {}
         #: Step 7's parsed adapter-summary counts for the same notification.
         self._execution_counts: dict[str, int] | None = None
         #: Step 7's per-order lines for the Lark summary (None: no summary).
@@ -1045,6 +1058,7 @@ class Orchestrator:
                 status, error = _analysis_runner_outcome(result)
                 self._analysis_counts = _analysis_summary_counts(result)
                 self._analysis_llm = _analysis_llm_text(result)
+                self._analysis_run_errors = _analysis_run_errors(result)
             elif name == "execution_adapter":
                 status, error = _execution_adapter_outcome(result)
                 self._execution_counts = _execution_summary_counts(result)
@@ -1195,6 +1209,40 @@ class Orchestrator:
                 dedup_key=("analysis-errors", (self.session, self.slot_date.isoformat()), "alert"),
             )
 
+    def _alert_repeated_errors(self) -> None:
+        """A ticker failing in consecutive analysed slots gets its own alert
+        (REPEATED_ERROR_MIN_SLOTS); one message per slot, deduplicated.
+        Read from the ledger, so a slot whose runner summary is missing is
+        still judged. Never changes the slot's outcome."""
+        if self._analysis_counts is None and not self._analysis_run_errors:
+            return
+        try:
+            from pipeline.execution_adapter import load_decision_records
+
+            streaks = repeated_error_streaks(
+                load_decision_records(self.config.ledger_dir), self.session, self.slot_date
+            )
+        except Exception as exc:
+            logger.warning("repeated-errors check failed: %s", type(exc).__name__)
+            return
+        if not streaks:
+            return
+        ranked = sorted(streaks.items(), key=lambda kv: (-kv[1][0], kv[0]))
+        parts = [
+            f"{ticker} {count} analysed slots in a row since {first.isoformat()} "
+            f"({repeat_error_cause(self._analysis_run_errors.get(ticker))})"
+            for ticker, (count, first) in ranked[:REPEATED_ERROR_MAX_NAMED]
+        ]
+        if len(ranked) > REPEATED_ERROR_MAX_NAMED:
+            parts.append(f"+{len(ranked) - REPEATED_ERROR_MAX_NAMED} more")
+        with contextlib.suppress(Exception):
+            self.notifier.notify(
+                "TradingAgents pipeline",
+                f"⚠ analysis {self.session} {self.slot_date.isoformat()}: repeated failures — "
+                + "; ".join(parts),
+                dedup_key=("analysis-repeat-errors", (self.session, self.slot_date.isoformat()), "alert"),
+            )
+
     def _send_research_digest(self) -> None:
 
         """specs/research-digest.md: the slot's research to the trades group,
@@ -1273,6 +1321,7 @@ class Orchestrator:
         if problems:
             message += "; failures: " + ", ".join(problems)
         self._alert_failed_analysis()
+        self._alert_repeated_errors()
         # End-of-slot summary is always sent (dedup key still guards retries).
         self.notifier.notify(
             "TradingAgents pipeline",
@@ -1559,6 +1608,84 @@ def _analysis_summary_counts(result: RunResult) -> dict[str, int] | None:
         {str(k): v for k, v in kinds.items() if isinstance(v, int) and v > 0} if isinstance(kinds, dict) else {}
     )
     return counts
+
+
+def _analysis_run_errors(result: RunResult) -> dict[str, str]:
+    """ticker -> error text of the runner's failed run lines (first seen);
+    lines that are not run JSON are ignored."""
+    errors: dict[str, str] = {}
+    for line in (result.stdout or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(row, dict) or "run_id" not in row:
+            continue
+        ticker, error = row.get("ticker"), row.get("error")
+        if isinstance(ticker, str) and isinstance(error, str) and error.strip():
+            errors.setdefault(ticker, error)
+    return errors
+
+
+def repeat_error_cause(error: str | None) -> str:
+    """A fixed phrase per failure class — never the raw error text, which can
+    quote a provider's response."""
+    text = error or ""
+    if "No market data" in text:
+        return "no usable market data"
+    if not text:
+        return "cause not reported"
+    from pipeline.llm_usage import error_kind
+
+    kind = error_kind(text)
+    return ANALYSIS_ERROR_WORDS.get(kind, kind)
+
+
+def repeated_error_streaks(
+    records: Iterable[Any],
+    session: str,
+    slot_date: date,
+    *,
+    min_slots: int = REPEATED_ERROR_MIN_SLOTS,
+    lookback_days: int = REPEATED_ERROR_LOOKBACK_DAYS,
+) -> dict[str, tuple[int, date]]:
+    """ticker -> (failed slots in a row, the first of them) for each ticker
+    whose scheduled analysis failed in ``min_slots`` or more analysed slots in
+    a row ending with ``slot_date``.
+
+    An analysed slot is a date with at least one scheduled (non-manual) row
+    for the ticker in ``session``; it failed when the latest attempt of every
+    arm that day is ``ERROR``. Slots older than ``lookback_days`` are ignored.
+    """
+    from pipeline.execution_adapter import _attempt_number  # the ledger's own attempt rule
+
+    since = slot_date - timedelta(days=lookback_days)
+    by_ticker: dict[str, dict[date, dict[str, tuple[int, str]]]] = {}
+    for record in records:
+        if record.session != session or record.trigger == "manual":
+            continue
+        day = record.date if isinstance(record.date, date) else date.fromisoformat(str(record.date)[:10])
+        if not since <= day <= slot_date:
+            continue
+        arms = by_ticker.setdefault(record.ticker, {}).setdefault(day, {})
+        attempt = _attempt_number(record.run_id)
+        if record.arm not in arms or attempt >= arms[record.arm][0]:
+            arms[record.arm] = (attempt, record.decision)
+    streaks: dict[str, tuple[int, date]] = {}
+    for ticker, days in by_ticker.items():
+        if slot_date not in days:
+            continue
+        count, first = 0, slot_date
+        for day in sorted(days, reverse=True):
+            if not all(decision == "ERROR" for _, decision in days[day].values()):
+                break
+            count, first = count + 1, day
+        if count >= min_slots:
+            streaks[ticker] = (count, first)
+    return streaks
 
 
 def _analysis_llm_text(result: RunResult) -> str | None:

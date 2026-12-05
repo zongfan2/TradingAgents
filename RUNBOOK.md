@@ -574,6 +574,15 @@ with no signal). Past the us execution time, submit with
 targets today's New York slot, not the recovered one). `credits
 exhausted` / `timed out` point at the budget and the run timeout.
 
+**"⚠ analysis …: repeated failures — SNDK 5 analysed slots in a row …".**
+One ticker keeps failing while the rest of the slot works. `no usable market
+data` means Yahoo's OHLCV for it is missing recent sessions (e.g. after a
+split): set `TRADINGAGENTS_OHLCV_FALLBACK=alpaca` in `.env` so incomplete
+Yahoo frames are re-read from Alpaca daily bars (specs/ohlcv-fallback.md),
+and grep the runner's child logs for `OHLCV for <SYM> from Alpaca`. Other
+causes: check that ticker's `error` in
+`~/.tradingagents/funnel/<session>/<date>/analysis_runner.out.json`.
+
 **Component failure ≠ slot failure.** Every component failure/timeout is
 recorded in the status file and the slot continues, degrading per D12:
 macro eval `fail` ⇒ runs forced to feeds + flagged (no auto-execution);

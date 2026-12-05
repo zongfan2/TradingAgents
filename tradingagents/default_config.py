@@ -44,6 +44,8 @@ _ENV_OVERRIDES = {
     # DeepSeek V4 thinks by default (effort high); "disabled" turns it off
     # for the quick role only (specs/llm-cost.md R4).
     "TRADINGAGENTS_DEEPSEEK_QUICK_THINKING": "deepseek_quick_thinking",
+    # Opt-in source for an incomplete Yahoo OHLCV frame (specs/ohlcv-fallback.md).
+    "TRADINGAGENTS_OHLCV_FALLBACK": "ohlcv_fallback",
 }
 
 
@@ -57,6 +59,7 @@ _ENV_CHOICES = {
     "macro_source": ("feeds", "brief"),
     "ticker_source": ("feeds", "brief"),
     "deepseek_quick_thinking": ("enabled", "disabled"),
+    "ohlcv_fallback": ("off", "alpaca"),
 }
 
 
@@ -172,6 +175,11 @@ DEFAULT_CONFIG = _apply_env_overrides({
         "ECB Bank of England BOJ central bank policy",
         "oil commodities supply chain energy",
     ],
+    # Where an incomplete Yahoo OHLCV frame (sessions without prices, or
+    # ending 2+ weekdays before the requested date) is re-read from:
+    # "off" keeps upstream's Yahoo-only behavior; "alpaca" uses Alpaca SIP
+    # daily bars when they are newer (specs/ohlcv-fallback.md).
+    "ohlcv_fallback": "off",
     # Data vendor configuration
     # Category-level configuration (default for all tools in category).
     # The configured value is the exact vendor chain — requests are NOT silently

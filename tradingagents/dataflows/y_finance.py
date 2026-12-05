@@ -6,10 +6,14 @@ import yfinance as yf
 from dateutil.relativedelta import relativedelta
 
 from .stockstats_utils import (
+    OHLCV_FALLBACK_ALPACA,
     StockstatsUtils,
     _assert_ohlcv_not_stale,
     filter_financials_by_date,
+    incomplete_reason,
     load_ohlcv,
+    load_ohlcv_with_source,
+    priceless_tail,
     yf_retry,
 )
 from .symbol_utils import NoMarketDataError, normalize_symbol
@@ -46,6 +50,21 @@ def get_YFin_data_online(
     if data.index.tz is not None:
         data.index = data.index.tz_localize(None)
 
+    # An incomplete Yahoo range (sessions without prices, or ending well
+    # before end_date) is served from the opt-in OHLCV fallback when it has
+    # newer rows (specs/ohlcv-fallback.md); otherwise unchanged below.
+    end_ts = pd.Timestamp(end_dt)
+    priced = data[pd.to_numeric(data["Close"], errors="coerce").notna()] if "Close" in data.columns else data
+    reason = incomplete_reason(
+        priced.reset_index().rename(columns={priced.index.name or "index": "Date"}),
+        priceless_tail(data, end_ts),
+        end_ts,
+    )
+    if reason is not None:
+        fallback = _fallback_stock_data(symbol, canonical, start_date, end_date, reason)
+        if fallback is not None:
+            return fallback
+
     # Reject a stale frame (e.g. a year-old partial response) before it is
     # formatted into the report. Raises NoMarketDataError, which the router
     # turns into one clear unavailable signal (#1021).
@@ -68,6 +87,36 @@ def get_YFin_data_online(
     header += f"# Data retrieved on: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
 
     return header + csv_string
+
+
+def _fallback_stock_data(
+    symbol: str, canonical: str, start_date: str, end_date: str, reason: str
+) -> str | None:
+    """``get_YFin_data_online``'s report rendered from the OHLCV fallback;
+    None when ``load_ohlcv`` did not serve fallback rows (fallback off,
+    failed, or not newer than Yahoo) or none fall in the requested range."""
+    try:
+        frame, source = load_ohlcv_with_source(symbol, end_date)
+    except Exception:
+        return None
+    if source != OHLCV_FALLBACK_ALPACA:
+        return None
+    rows = frame[(frame["Date"] >= pd.Timestamp(start_date)) & (frame["Date"] <= pd.Timestamp(end_date))]
+    if rows.empty:
+        return None
+    rows = rows.set_index("Date")[["Open", "High", "Low", "Close", "Volume"]]
+    for col in ("Open", "High", "Low", "Close"):
+        rows[col] = rows[col].round(2)
+    label = canonical if canonical == symbol.upper() else f"{canonical} (from {symbol})"
+    header = f"# Stock data for {label} from {start_date} to {end_date}\n"
+    header += (
+        "# Source: Alpaca SIP daily bars, split- and dividend-adjusted "
+        f"(Yahoo's series was incomplete: {reason})\n"
+    )
+    header += f"# Total records: {len(rows)}\n"
+    header += f"# Data retrieved on: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+    return header + rows.to_csv()
+
 
 def get_stock_stats_indicators_window(
     symbol: Annotated[str, "ticker symbol of the company"],
