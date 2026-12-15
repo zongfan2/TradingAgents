@@ -1407,3 +1407,23 @@ def test_a_failure_after_the_days_last_serve_stays_failed(tmp_path):
     log.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
     facts = dr.ohlcv_fallback_facts(DAY, str(log))
     assert facts["failed"] == {"MU": "TimeoutError: late"} and facts["served"] == ["AMD", "MU"]
+
+
+@pytest.mark.unit
+def test_a_damaged_byte_in_the_fallback_log_costs_only_its_line(tmp_path):
+    log = tmp_path / "events.jsonl"
+    good = json.dumps({"ts": "2026-11-04T10:00:00Z", "symbol": "MU", "date": DAY.isoformat(),
+                       "outcome": "failed", "detail": "TimeoutError: x"}).encode()
+    log.write_bytes(good + b"\n" + b'{"symbol": "\xff\xfe' + b"\n")
+    assert dr.ohlcv_fallback_facts(DAY, str(log))["failed"] == {"MU": "TimeoutError: x"}
+
+
+@pytest.mark.unit
+def test_the_rules_name_the_post_catalyst_exception_only_while_it_is_on():
+    from pipeline.analysis_runner import POST_CATALYST_SESSIONS_ENV
+
+    assert "事件后跟踪" not in dr.rules_text({})
+    assert "事件后跟踪" not in dr.rules_text({POST_CATALYST_SESSIONS_ENV: "0"})
+    assert "事件后跟踪" not in dr.rules_text({POST_CATALYST_SESSIONS_ENV: "junk"})
+    on = dr.rules_text({POST_CATALYST_SESSIONS_ENV: "3"})
+    assert "催化剂窗口结束后 3 个交易日内" in on and "分数低于 7 不分析" in on

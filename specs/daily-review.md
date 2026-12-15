@@ -100,7 +100,11 @@ prompt):
   write (`TRADINGAGENTS_OHLCV_FALLBACK_LOG`, specs/ohlcv-fallback.md "Event
   log") for the review's date — `served` and `not_newer` symbol lists and
   `failed` (symbol → detail of its latest failure; a symbol served by a run
-  after that failure, by the events' `ts`, is not failed). The message gets a line `行情兜底：Alpaca 补了 …；补数失败：X（类型）`,
+  after that failure, by the events' `ts`, is not failed). The log is read
+  with undecodable bytes replaced: a damaged line is skipped, never the
+  review. While the post-catalyst follow-up is on
+  (`TRADINGAGENTS_POST_CATALYST_SESSIONS` > 0), the prompt's rules in force
+  name it as the exception to the below-threshold rule. The message gets a line `行情兜底：Alpaca 补了 …；补数失败：X（类型）`,
   prefixed ⚠️ when anything failed; the prompt says only `failed` is an issue.
 - `price_reads`: how many price reads were skipped (budget spent) or
   failed, and how many closes were filled from the quote (`quote_filled`,

@@ -742,7 +742,9 @@ def ohlcv_fallback_facts(day: date, path: str | None = None) -> dict | None:
     if not path:
         return None
     try:  # ~ expanded like the writer (tradingagents' stockstats_utils) does
-        text = Path(path).expanduser().read_text(encoding="utf-8")
+        # A damaged byte (a child killed mid-write) costs its line, never the
+        # append-only log's every later review.
+        text = Path(path).expanduser().read_bytes().decode("utf-8", errors="replace")
     except OSError:
         return None
     served: dict[str, str] = {}  # symbol -> its latest served ts
@@ -908,8 +910,29 @@ RULES_WITHOUT_CODE = (
 )
 
 
-def rules_text() -> str:
-    return "\n".join([f"- {text}" for _code, text in RULES_IN_EFFECT] + [f"- {text}" for text in RULES_WITHOUT_CODE])
+def _post_catalyst_sessions(env) -> int:
+    """The runner's post-catalyst follow-up setting as the analysis reads it
+    (0 when off or junk)."""
+    from pipeline.analysis_runner import POST_CATALYST_SESSIONS_ENV
+
+    try:
+        return max(0, int((env.get(POST_CATALYST_SESSIONS_ENV) or "0").strip() or 0))
+    except ValueError:
+        return 0
+
+
+def rules_text(env=None) -> str:
+    """The rules in force for the prompt; the below-threshold rule names its
+    post-catalyst exception while that follow-up is on."""
+    env = os.environ if env is None else env
+    lines = [f"- {text}" for _code, text in RULES_IN_EFFECT]
+    sessions = _post_catalyst_sessions(env)
+    if sessions:
+        lines.append(
+            f"- 例外（事件后跟踪，2026-12-15 起）：机会层股票为催化剂分析过以后，催化剂窗口结束后 {sessions} 个交易日内，"
+            "分数低于 7 也照常分析（只跑简报组，触发代码仍为 catalyst，研究摘要标「事件后跟踪」）——这是现行规则，不是违反门槛"
+        )
+    return "\n".join(lines + [f"- {text}" for text in RULES_WITHOUT_CODE])
 
 
 REVIEW_PROMPT = """你是一个交易研究流水线的复盘员。下面是 {date} 这一天的结构化事实（JSON），
