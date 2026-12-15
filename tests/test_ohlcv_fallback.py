@@ -58,7 +58,7 @@ def env(tmp_path, monkeypatch):
                                    "ohlcv_fallback_log": state["log"]}
     )
     # Per-process memos start empty for every test (one test = one "run").
-    monkeypatch.setattr(su, "_FAILED_FETCHES", set())
+    monkeypatch.setattr(su, "_FAILED_FETCHES", {})
     monkeypatch.setattr(su, "_LOGGED_EVENTS", set())
     monkeypatch.setattr(su.pd.Timestamp, "today", staticmethod(lambda: TODAY))
     monkeypatch.setattr(su.yf, "download", lambda *a, **k: _yahoo(state["yahoo"]))
@@ -468,3 +468,17 @@ def test_a_stalled_request_is_abandoned_at_the_deadline(keys, monkeypatch):
     finally:
         release.set()
     assert len(calls) == 2 and _time.monotonic() - started < 2.0
+
+
+@pytest.mark.unit
+def test_a_remembered_failure_still_logs_each_requested_date(env):
+    log = env["dir"] / "ohlcv_fallback.jsonl"
+    env["fallback"], env["yahoo"], env["log"] = "alpaca", TAIL, str(log)
+    env["alpaca"] = lambda: TimeoutError("Alpaca bars request exceeded 20s")
+    su.load_ohlcv_with_source("SNDK", "2026-11-24")
+    with pytest.raises(NoMarketDataError):  # 15 days stale, Alpaca not asked again
+        su.load_ohlcv_with_source("SNDK", CURR)
+    assert env["fetches"] == 1
+    assert [(r["date"], r["outcome"], r["detail"]) for r in _events(log)] == [
+        ("2026-11-24", "failed", "TimeoutError: Alpaca bars request exceeded 20s"),
+        (CURR, "failed", "TimeoutError: Alpaca bars request exceeded 20s")]

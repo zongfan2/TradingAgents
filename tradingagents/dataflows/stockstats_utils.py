@@ -206,10 +206,10 @@ def ohlcv_fallback_enabled() -> bool:
     return str(get_config().get("ohlcv_fallback") or "off").strip().lower() == OHLCV_FALLBACK_ALPACA
 
 
-#: Per process (one analysis run is one process): fallback cache files whose
-#: Alpaca read failed, so the run's many indicator calls do not each wait out
-#: the same failing request again.
-_FAILED_FETCHES: set[str] = set()
+#: Per process (one analysis run is one process): fallback cache file -> the
+#: detail of its failed Alpaca read, so the run's many indicator calls do not
+#: each wait out the same failing request again.
+_FAILED_FETCHES: dict[str, str] = {}
 #: Per process: (symbol, date, outcome) already written to the event log.
 _LOGGED_EVENTS: set[tuple[str, str, str]] = set()
 _EVENT_LOCK = threading.Lock()
@@ -293,9 +293,12 @@ def _fallback_ohlcv(
                 frame = cached
         if frame is None:
             with _EVENT_LOCK:
-                failed_before = cache_file in _FAILED_FETCHES
-            if failed_before:
-                return None  # this run's earlier read failed: logged then, not waited out again
+                failed_before = _FAILED_FETCHES.get(cache_file)
+            if failed_before is not None:
+                # This run's earlier read failed: not waited out again, but
+                # still one line for this requested date.
+                _log_fallback_event(canonical, curr_date, "failed", reason, detail=failed_before)
+                return None
             fetched = fetch_daily_ohlcv(canonical, start_date.to_pydatetime())
             fetched.to_csv(cache_file, index=False, encoding="utf-8")
             frame = fetched
@@ -308,7 +311,7 @@ def _fallback_ohlcv(
         detail = f"{type(exc).__name__}: {' '.join(str(exc).split())}"[:200]
         logger.warning("OHLCV fallback for %s failed (%s); keeping Yahoo (%s)", canonical, detail, reason)
         with _EVENT_LOCK:
-            _FAILED_FETCHES.add(cache_file)
+            _FAILED_FETCHES[cache_file] = detail
         _log_fallback_event(canonical, curr_date, "failed", reason, detail=detail)
         return None
     newest = frame["Date"].max()

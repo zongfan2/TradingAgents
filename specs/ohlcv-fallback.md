@@ -106,7 +106,9 @@ on an incomplete frame is appended to that file as one JSON line:
   (`detail` = exception class and message, at most 200 characters), `off`
   (the fallback is not configured), `ineligible` (not a US equity).
 - One line per (symbol, requested date, outcome) per process; a later run
-  of the same day writes its own line.
+  of the same day writes its own line. A read the run remembers as failed
+  still writes a `failed` line (with the first failure's detail) for each
+  further requested date.
 - The directory is created when needed; a write that fails is a warning,
   never a failed read. No path configured: nothing is written.
 - The daily review reads the day's lines (specs/daily-review.md R2).
