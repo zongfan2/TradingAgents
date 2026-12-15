@@ -228,7 +228,7 @@ def _log_fallback_event(
     config ``ohlcv_fallback_log`` file (specs/ohlcv-fallback.md "Event log").
     No path configured: nothing is written. Never raises."""
     try:
-        path = str(get_config().get("ohlcv_fallback_log") or "").strip()
+        path = os.path.expanduser(str(get_config().get("ohlcv_fallback_log") or "").strip())
         if not path:
             return
         day = pd.to_datetime(curr_date).date().isoformat()

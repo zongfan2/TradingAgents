@@ -482,3 +482,16 @@ def test_a_remembered_failure_still_logs_each_requested_date(env):
     assert [(r["date"], r["outcome"], r["detail"]) for r in _events(log)] == [
         ("2026-11-24", "failed", "TimeoutError: Alpaca bars request exceeded 20s"),
         (CURR, "failed", "TimeoutError: Alpaca bars request exceeded 20s")]
+
+
+@pytest.mark.unit
+def test_a_home_relative_log_path_is_the_same_file_for_writer_and_review(env, monkeypatch):
+    from pipeline import daily_review as dr
+
+    monkeypatch.setenv("HOME", str(env["dir"]))
+    env["fallback"], env["yahoo"], env["log"] = "alpaca", TAIL, "~/x/log.jsonl"
+    env["alpaca"] = lambda: TimeoutError("Alpaca bars request exceeded 20s")
+    su.load_ohlcv_with_source("SNDK", "2026-11-24")
+    assert _events(env["dir"] / "x" / "log.jsonl")[0]["outcome"] == "failed"
+    facts = dr.ohlcv_fallback_facts(datetime(2026, 11, 24).date(), "~/x/log.jsonl")
+    assert facts["failed"] == {"SNDK": "TimeoutError: Alpaca bars request exceeded 20s"}

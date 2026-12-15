@@ -110,7 +110,9 @@ on an incomplete frame is appended to that file as one JSON line:
   still writes a `failed` line (with the first failure's detail) for each
   further requested date.
 - The directory is created when needed; a write that fails is a warning,
-  never a failed read. No path configured: nothing is written.
+  never a failed read. No path configured: nothing is written. A leading
+  `~` is expanded, by the writer and by the daily review alike (a `.env`
+  value is never shell-expanded).
 - The daily review reads the day's lines (specs/daily-review.md R2).
 
 ## Configuration

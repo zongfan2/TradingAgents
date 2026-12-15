@@ -741,8 +741,8 @@ def ohlcv_fallback_facts(day: date, path: str | None = None) -> dict | None:
     path = path if path is not None else os.environ.get(OHLCV_FALLBACK_LOG_ENV, "").strip()
     if not path:
         return None
-    try:
-        text = Path(path).read_text(encoding="utf-8")
+    try:  # ~ expanded like the writer (tradingagents' stockstats_utils) does
+        text = Path(path).expanduser().read_text(encoding="utf-8")
     except OSError:
         return None
     served: dict[str, str] = {}  # symbol -> its latest served ts
