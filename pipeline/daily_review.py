@@ -729,6 +729,9 @@ def split_unpriced(stats: dict, previous: list[dict], keep: set[str],
     stats["unpriced_tickers"] = sorted(set(stats.get("unpriced_tickers") or []) | set(moved))
 
 
+#: An exception class name, as the event log's ``detail`` starts with one.
+_EXCEPTION_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+
 #: Analysis-time OHLCV fallback events (specs/ohlcv-fallback.md "Event log"),
 #: by the env var the analysis children read; unset = no fallback facts.
 OHLCV_FALLBACK_LOG_ENV = "TRADINGAGENTS_OHLCV_FALLBACK_LOG"
@@ -736,7 +739,8 @@ OHLCV_FALLBACK_LOG_ENV = "TRADINGAGENTS_OHLCV_FALLBACK_LOG"
 
 def ohlcv_fallback_facts(day: date, path: str | None = None) -> dict | None:
     """The day's fallback outcomes from the event log: ``served`` and
-    ``not_newer`` symbol lists, ``failed`` symbol -> detail. None when no log
+    ``not_newer`` symbol lists, ``failed`` symbol -> the exception class of
+    its latest failure (never the raw text). None when no log
     is configured or readable, or nothing was served, failed or not newer."""
     path = path if path is not None else os.environ.get(OHLCV_FALLBACK_LOG_ENV, "").strip()
     if not path:
@@ -765,7 +769,10 @@ def ohlcv_fallback_facts(day: date, path: str | None = None) -> dict | None:
         elif outcome == "not-newer":
             not_newer.add(symbol)
         elif outcome == "failed" and ts >= failed.get(symbol, ("", ""))[0]:
-            failed[symbol] = (ts, str(row.get("detail") or "")[:120])
+            # Only the exception class: the raw text can name a host
+            # (data.alpaca.markets), which the review's own check rejects.
+            kind = str(row.get("detail") or "").split(":", 1)[0].strip()
+            failed[symbol] = (ts, kind if _EXCEPTION_NAME.fullmatch(kind) else "unknown")
     # A failure stays unless a later run of the day served the symbol
     # (ISO-8601 UTC stamps compare as text).
     failed_now = {s: detail for s, (ts, detail) in failed.items() if not (s in served and served[s] > ts)}

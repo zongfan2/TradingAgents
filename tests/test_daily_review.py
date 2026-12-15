@@ -1380,7 +1380,7 @@ def test_the_days_fallback_events_become_a_fact_and_a_line(tmp_path, archive, mo
     ]
     log.write_text("\n".join(json.dumps(r) for r in rows) + "\nnot json\n", encoding="utf-8")
     assert dr.ohlcv_fallback_facts(DAY, str(log)) == {
-        "served": ["AMD", "MSFT"], "not_newer": ["SNDK"], "failed": {"MU": "TimeoutError: exceeded 20s"}}
+        "served": ["AMD", "MSFT"], "not_newer": ["SNDK"], "failed": {"MU": "TimeoutError"}}
     assert dr.ohlcv_fallback_facts(DAY, "") is None
     assert dr.ohlcv_fallback_facts(DAY, str(tmp_path / "absent.jsonl")) is None
 
@@ -1406,7 +1406,7 @@ def test_a_failure_after_the_days_last_serve_stays_failed(tmp_path):
     ]
     log.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
     facts = dr.ohlcv_fallback_facts(DAY, str(log))
-    assert facts["failed"] == {"MU": "TimeoutError: late"} and facts["served"] == ["AMD", "MU"]
+    assert facts["failed"] == {"MU": "TimeoutError"} and facts["served"] == ["AMD", "MU"]
 
 
 @pytest.mark.unit
@@ -1415,7 +1415,7 @@ def test_a_damaged_byte_in_the_fallback_log_costs_only_its_line(tmp_path):
     good = json.dumps({"ts": "2026-11-04T10:00:00Z", "symbol": "MU", "date": DAY.isoformat(),
                        "outcome": "failed", "detail": "TimeoutError: x"}).encode()
     log.write_bytes(good + b"\n" + b'{"symbol": "\xff\xfe' + b"\n")
-    assert dr.ohlcv_fallback_facts(DAY, str(log))["failed"] == {"MU": "TimeoutError: x"}
+    assert dr.ohlcv_fallback_facts(DAY, str(log))["failed"] == {"MU": "TimeoutError"}
 
 
 @pytest.mark.unit
@@ -1427,3 +1427,18 @@ def test_the_rules_name_the_post_catalyst_exception_only_while_it_is_on():
     assert "事件后跟踪" not in dr.rules_text({POST_CATALYST_SESSIONS_ENV: "junk"})
     on = dr.rules_text({POST_CATALYST_SESSIONS_ENV: "3"})
     assert "催化剂窗口结束后 3 个交易日内" in on and "分数低于 7 不分析" in on
+
+
+@pytest.mark.unit
+def test_a_failure_detail_naming_a_host_reaches_the_review_as_its_class_only(tmp_path):
+    from pipeline import research_digest as rd
+
+    log = tmp_path / "events.jsonl"
+    rows = [{"ts": "2026-11-04T10:00:00Z", "symbol": "MU", "date": DAY.isoformat(), "outcome": "failed",
+             "detail": "ConnectionError: HTTPSConnectionPool(host='data.alpaca.markets', port=443): Max retries"},
+            {"ts": "2026-11-04T10:00:00Z", "symbol": "AMD", "date": DAY.isoformat(), "outcome": "failed",
+             "detail": "see data.alpaca.markets"}]
+    log.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    facts = dr.ohlcv_fallback_facts(DAY, str(log))
+    assert facts["failed"] == {"AMD": "unknown", "MU": "ConnectionError"}
+    assert not rd._DOMAIN.search(json.dumps(facts))

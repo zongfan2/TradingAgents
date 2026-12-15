@@ -99,7 +99,8 @@ prompt):
   slot's OHLCV fallback outcomes from the event log the analysis children
   write (`TRADINGAGENTS_OHLCV_FALLBACK_LOG`, specs/ohlcv-fallback.md "Event
   log") for the review's date — `served` and `not_newer` symbol lists and
-  `failed` (symbol → detail of its latest failure; a symbol served by a run
+  `failed` (symbol → the exception class of its latest failure, never its
+  text — a host name in it would fail the review's own check; a symbol served by a run
   after that failure, by the events' `ts`, is not failed). The log is read
   with undecodable bytes replaced: a damaged line is skipped, never the
   review. While the post-catalyst follow-up is on

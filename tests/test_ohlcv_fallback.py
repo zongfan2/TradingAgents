@@ -494,4 +494,4 @@ def test_a_home_relative_log_path_is_the_same_file_for_writer_and_review(env, mo
     su.load_ohlcv_with_source("SNDK", "2026-11-24")
     assert _events(env["dir"] / "x" / "log.jsonl")[0]["outcome"] == "failed"
     facts = dr.ohlcv_fallback_facts(datetime(2026, 11, 24).date(), "~/x/log.jsonl")
-    assert facts["failed"] == {"SNDK": "TimeoutError: Alpaca bars request exceeded 20s"}
+    assert facts["failed"] == {"SNDK": "TimeoutError"}
