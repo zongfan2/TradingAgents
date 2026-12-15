@@ -46,6 +46,8 @@ _ENV_OVERRIDES = {
     "TRADINGAGENTS_DEEPSEEK_QUICK_THINKING": "deepseek_quick_thinking",
     # Opt-in source for an incomplete Yahoo OHLCV frame (specs/ohlcv-fallback.md).
     "TRADINGAGENTS_OHLCV_FALLBACK": "ohlcv_fallback",
+    # JSON-lines file each fallback decision is appended to; unset = no log.
+    "TRADINGAGENTS_OHLCV_FALLBACK_LOG": "ohlcv_fallback_log",
 }
 
 
@@ -180,6 +182,9 @@ DEFAULT_CONFIG = _apply_env_overrides({
     # "off" keeps upstream's Yahoo-only behavior; "alpaca" uses Alpaca SIP
     # daily bars when they are newer (specs/ohlcv-fallback.md).
     "ohlcv_fallback": "off",
+    # Where each incomplete-frame decision (served, failed, not newer, off,
+    # ineligible) is appended as one JSON line; "" writes nothing.
+    "ohlcv_fallback_log": "",
     # Data vendor configuration
     # Category-level configuration (default for all tools in category).
     # The configured value is the exact vendor chain — requests are NOT silently

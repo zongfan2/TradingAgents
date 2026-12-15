@@ -672,6 +672,116 @@ def _error_kinds(config: PipelineConfig, day: date) -> dict[str, int]:
     return dict(out)
 
 
+#: A scoreboard-window name (not one of the day's, not a benchmark) that read
+#: ``no-usable-close`` in each of this many previous reviews and again today is
+#: no longer priced: APGE and NUVL (2026-11-10's pool) failed every review from
+#: early December on, a daily ⚠ line and a review issue about nothing new.
+UNPRICED_AFTER_REVIEWS = 3
+
+
+def _previous_price_reads(config: PipelineConfig, day: date, count: int) -> list[dict]:
+    """``price_reads`` of the latest ``count`` queued reviews before ``day``,
+    newest first (a review without one reads as an empty dict)."""
+    try:
+        paths = sorted((config.state_dir / "daily_review").glob("*.queued.json"), reverse=True)
+    except OSError:
+        return []
+    out: list[dict] = []
+    for path in paths:
+        try:
+            reviewed = date.fromisoformat(path.name[: -len(".queued.json")])
+        except ValueError:
+            continue  # not a review's file
+        if reviewed >= day:
+            continue
+        try:
+            reads = (json.loads(path.read_text(encoding="utf-8")).get("facts") or {}).get("price_reads")
+        except (OSError, ValueError, AttributeError):
+            reads = None  # an unreadable review still counts: it vouches for nothing
+        out.append(reads if isinstance(reads, dict) else {})
+        if len(out) >= count:
+            break
+    return out
+
+
+def split_unpriced(stats: dict, previous: list[dict], keep: set[str],
+                   count: int = UNPRICED_AFTER_REVIEWS) -> None:
+    """Move long-unpriced names out of ``failed`` into ``unpriced_tickers``
+    (in place): read ``no-usable-close`` today and in each of the ``count``
+    previous reviews (failed so, or already unpriced there), and not in
+    ``keep`` (the benchmarks and the day's names, whose failure is always a
+    fault). Fewer than ``count`` previous reviews: nothing moves."""
+    failed = dict(stats.get("failed_tickers") or {})
+    if len(previous) < count:
+        return
+
+    def dead_in(reads: dict, ticker: str) -> bool:
+        return (ticker in (reads.get("unpriced_tickers") or [])
+                or (reads.get("failed_tickers") or {}).get(ticker) == "no-usable-close")
+
+    moved = sorted(t for t, why in failed.items()
+                   if why == "no-usable-close" and t not in keep
+                   and all(dead_in(reads, t) for reads in previous[:count]))
+    if not moved:
+        return
+    stats["failed_tickers"] = {t: why for t, why in failed.items() if t not in moved}
+    stats["failed"] = max(0, int(stats.get("failed") or 0) - len(moved))
+    stats["unpriced_tickers"] = sorted(set(stats.get("unpriced_tickers") or []) | set(moved))
+
+
+#: An exception class name, as the event log's ``detail`` starts with one.
+_EXCEPTION_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+
+#: Analysis-time OHLCV fallback events (specs/ohlcv-fallback.md "Event log"),
+#: by the env var the analysis children read; unset = no fallback facts.
+OHLCV_FALLBACK_LOG_ENV = "TRADINGAGENTS_OHLCV_FALLBACK_LOG"
+
+
+def ohlcv_fallback_facts(day: date, path: str | None = None) -> dict | None:
+    """The day's fallback outcomes from the event log: ``served`` and
+    ``not_newer`` symbol lists, ``failed`` symbol -> the exception class of
+    its latest failure (never the raw text). None when no log
+    is configured or readable, or nothing was served, failed or not newer."""
+    path = path if path is not None else os.environ.get(OHLCV_FALLBACK_LOG_ENV, "").strip()
+    if not path:
+        return None
+    try:  # ~ expanded like the writer (tradingagents' stockstats_utils) does
+        # A damaged byte (a child killed mid-write) costs its line, never the
+        # append-only log's every later review.
+        text = Path(path).expanduser().read_bytes().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    served: dict[str, str] = {}  # symbol -> its latest served ts
+    not_newer: set[str] = set()
+    failed: dict[str, tuple[str, str]] = {}  # symbol -> (latest failed ts, detail)
+    for line in text.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("date") != day.isoformat():
+            continue
+        symbol, outcome, ts = str(row.get("symbol") or ""), row.get("outcome"), str(row.get("ts") or "")
+        if not symbol:
+            continue
+        if outcome == "served":
+            served[symbol] = max(served.get(symbol, ""), ts)
+        elif outcome == "not-newer":
+            not_newer.add(symbol)
+        elif outcome == "failed" and ts >= failed.get(symbol, ("", ""))[0]:
+            # Only the exception class: the raw text can name a host
+            # (data.alpaca.markets), which the review's own check rejects.
+            kind = str(row.get("detail") or "").split(":", 1)[0].strip()
+            failed[symbol] = (ts, kind if _EXCEPTION_NAME.fullmatch(kind) else "unknown")
+    # A failure stays unless a later run of the day served the symbol
+    # (ISO-8601 UTC stamps compare as text).
+    failed_now = {s: detail for s, (ts, detail) in failed.items() if not (s in served and served[s] > ts)}
+    if not (served or not_newer or failed_now):
+        return None
+    return {"served": sorted(served), "not_newer": sorted(not_newer - set(served)),
+            "failed": dict(sorted(failed_now.items()))}
+
+
 def history_prices(config: PipelineConfig, day: date, fetch=None, stats: dict | None = None) -> dict:
     """Closes for the benchmarks, the day's names, then the scoreboard
     window's, newest day first (a spent budget skips the oldest). Only the
@@ -693,6 +803,9 @@ def build_facts(config: PipelineConfig, day: date, *, prices: dict | None = None
         price_stats = {}
         prices = history_prices(config, day, stats=price_stats)
     facts: dict[str, Any] = {"date": day.isoformat()}
+    if price_stats:
+        keep = set(BENCHMARKS.values()).union(*_day_tickers(config, day).values())
+        split_unpriced(price_stats, _previous_price_reads(config, day, UNPRICED_AFTER_REVIEWS), keep)
     if price_stats:  # a truncated or failed price read is a fact, not a quiet null
         facts["price_reads"] = {"skipped": price_stats.get("skipped", 0), "failed": price_stats.get("failed", 0),
                                 "quote_filled": price_stats.get("quote_filled", 0),
@@ -700,6 +813,11 @@ def build_facts(config: PipelineConfig, day: date, *, prices: dict | None = None
                                 # which reads failed and why a missing close was not filled (diagnosis)
                                 "failed_tickers": price_stats.get("failed_tickers", {}),
                                 "unfilled": price_stats.get("unfilled", {})}
+        if price_stats.get("unpriced_tickers"):
+            facts["price_reads"]["unpriced_tickers"] = price_stats["unpriced_tickers"]
+    fallback = ohlcv_fallback_facts(day)
+    if fallback is not None:
+        facts["ohlcv_fallback"] = fallback
     try:
         from pipeline.config import core_analysis_sessions
 
@@ -799,8 +917,29 @@ RULES_WITHOUT_CODE = (
 )
 
 
-def rules_text() -> str:
-    return "\n".join([f"- {text}" for _code, text in RULES_IN_EFFECT] + [f"- {text}" for text in RULES_WITHOUT_CODE])
+def _post_catalyst_sessions(env) -> int:
+    """The runner's post-catalyst follow-up setting as the analysis reads it
+    (0 when off or junk)."""
+    from pipeline.analysis_runner import POST_CATALYST_SESSIONS_ENV
+
+    try:
+        return max(0, int((env.get(POST_CATALYST_SESSIONS_ENV) or "0").strip() or 0))
+    except ValueError:
+        return 0
+
+
+def rules_text(env=None) -> str:
+    """The rules in force for the prompt; the below-threshold rule names its
+    post-catalyst exception while that follow-up is on."""
+    env = os.environ if env is None else env
+    lines = [f"- {text}" for _code, text in RULES_IN_EFFECT]
+    sessions = _post_catalyst_sessions(env)
+    if sessions:
+        lines.append(
+            f"- 例外（事件后跟踪，2026-12-15 起）：机会层股票为催化剂分析过以后，催化剂窗口结束后 {sessions} 个交易日内，"
+            "分数低于 7 也照常分析（只跑简报组，触发代码仍为 catalyst，研究摘要标「事件后跟踪」）——这是现行规则，不是违反门槛"
+        )
+    return "\n".join(lines + [f"- {text}" for text in RULES_WITHOUT_CODE])
 
 
 REVIEW_PROMPT = """你是一个交易研究流水线的复盘员。下面是 {date} 这一天的结构化事实（JSON），
@@ -812,6 +951,9 @@ quote_filled 是 Yahoo 日线尚未更新、用收盘后实时报价补上当天
 fills 每笔带 order_kind：entry 为入场，stop 为止损单成交，target 为止盈单成交，close 为分析给出的卖出，
 other 为其他来源（如人工），unknown 为查不到；止损和止盈是计划内的成交，不是异常；
 failed_tickers / unfilled 列出读取失败和未能补价的股票及原因，提到行情缺失时引用它们；
+unpriced_tickers 是连续多次复盘都读不到任何行情的历史名单股票（多半已退市或被收购），不算读取失败，不要当作问题报告；
+ohlcv_fallback 是盘前分析时 Yahoo 日线不完整、改用 Alpaca 日线补数的记录：served 为已补上，
+not_newer 为 Alpaca 也没有更新的数据（沿用 Yahoo），failed 为补数失败（该股当天的分析可能出错或用了旧价），只有 failed 需要当作问题；
 A股/港股的基准（510300.SS、2800.HK）的 unfilled 原因是 no-session，或 quote-trade-date 且日期早于当天的，
 多半是该市场当天休市，同市场个股的同类原因随之视为休市；基准正常时个股的这类原因多半是停牌或缺数据；
 美股（复盘只在美股交易日运行）出现这类原因则是数据故障；previous-close-missing 表示当天收盘有但前一日收盘缺失，涨跌算不出）；
@@ -979,6 +1121,15 @@ def render(day: date, facts: dict, review: dict | None) -> str:
     if reads.get("skipped") or reads.get("failed"):
         lines.append(f"⚠️ 行情读取不完整：跳过 {reads.get('skipped', 0)} 只、失败 {reads.get('failed', 0)} 只，相关涨跌与统计缺失"
                      + (f"；失败：{names(reads['failed_tickers'])}" if reads.get("failed_tickers") else ""))
+    fallback = facts.get("ohlcv_fallback") or {}
+    if fallback.get("served") or fallback.get("failed"):
+        parts = []
+        if fallback.get("served"):
+            parts.append("Alpaca 补了 " + "、".join(fallback["served"]))
+        if fallback.get("failed"):
+            parts.append("补数失败：" + "、".join(f"{t}（{why.split(':')[0] or '原因未知'}）"
+                                              for t, why in fallback["failed"].items()))
+        lines.append(("⚠️ " if fallback.get("failed") else "") + "行情兜底：" + "；".join(parts))
     unfilled = reads.get("unfilled") or {}
     # The quote's last trade on an earlier day: that market most likely did
     # not trade (a holiday) — a note, not a data fault.

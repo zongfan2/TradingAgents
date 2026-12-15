@@ -144,6 +144,14 @@ CORE_MOVE_TOTAL_PCT = 8.0
 #: Sessions read for the move (the HOLD is at most CORE_UNCHANGED_MAX_AGE old).
 _MOVE_SESSIONS = 15
 ANTHROPIC_BUDGET_ENV = "TRADINGAGENTS_ANTHROPIC_MONTHLY_BUDGET_USD"
+#: Post-catalyst follow-up (spec "Trigger rules"): an opportunity name the
+#: slot analysed for its catalyst keeps a brief-arm run for this many trading
+#: sessions after its catalyst window ended, whatever its score (0 = off).
+#: PANW 2026-11-20, DELL 11-27 and AVGO 12-11 fell below the trigger the
+#: session after their earnings and moved +29%, +20% and +8.7% unanalysed.
+POST_CATALYST_SESSIONS_ENV = "TRADINGAGENTS_POST_CATALYST_SESSIONS"
+#: ...when it had a catalyst-triggered run within this many calendar days.
+POST_CATALYST_LOOKBACK_DAYS = 14
 
 _AB_PAIRING_CHOICES = ("off", "paired")
 
@@ -164,8 +172,11 @@ class RunnerSettings:
     anthropic_monthly_budget_usd: float = DEFAULT_ANTHROPIC_MONTHLY_BUDGET_USD
     core_analysis_sessions: tuple[str, ...] = SESSIONS
     core_skip_unchanged: bool = False
+    post_catalyst_sessions: int = 0
 
     def __post_init__(self) -> None:
+        if self.post_catalyst_sessions < 0:
+            raise ValueError("post_catalyst_sessions must be >= 0")
         if self.analysis_job_concurrency <= 0:
             raise ValueError("analysis_job_concurrency must be greater than zero")
         if self.llm_routing is not None and self.llm_routing not in ROUTING_CHOICES:
@@ -216,6 +227,7 @@ def load_settings(
         ),
         core_analysis_sessions=core_analysis_sessions(env),
         core_skip_unchanged=raw(CORE_SKIP_UNCHANGED_ENV).lower() in {"1", "true", "yes", "on"},
+        post_catalyst_sessions=int(raw(POST_CATALYST_SESSIONS_ENV) or defaults.post_catalyst_sessions),
     )
 
 
@@ -291,6 +303,23 @@ class BriefInfo:
     catalyst_score: float | None = None
     abs_path: str | None = None
     brief_date: date | None = None
+    #: The last day of the brief's ``catalyst_window`` (None: "none" or unreadable).
+    catalyst_window_end: date | None = None
+
+
+def catalyst_window_end(value: object) -> date | None:
+    """The end of a brief's ``catalyst_window``: a date, or ``A..B`` (B);
+    ``none``, junk or a missing value is None."""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value or "").strip()
+    end = text.rsplit("..", 1)[-1].strip()
+    try:
+        return date.fromisoformat(end)
+    except ValueError:
+        return None
 
 
 def _frontmatter(path: str | Path) -> dict:
@@ -349,7 +378,8 @@ def inspect_ticker_brief(resolvers: Resolvers, ticker: str, date_iso: str) -> Br
         brief_date = date.fromisoformat(Path(path).stem)
     except ValueError:  # not a dated brief name: its day is unknown
         brief_date = None
-    return BriefInfo(verdict, _input_ref(path, rel, frontmatter), score, str(path), brief_date)
+    return BriefInfo(verdict, _input_ref(path, rel, frontmatter), score, str(path), brief_date,
+                     catalyst_window_end(frontmatter.get("catalyst_window")))
 
 
 # ---------------------------------------------------------------------------
@@ -427,6 +457,8 @@ def plan_jobs(
     macro: BriefInfo,
     inspect_ticker: Callable[[str], BriefInfo],
     untriggered: list[tuple[str, str, str, dict]] | None = None,
+    decision_rows: Sequence[Mapping] = (),
+    window_end_of: Callable[[Mapping], date | None] | None = None,
 ) -> list[RunJob]:
     """Trigger rules + eval-gating state table + pairing → the slot's jobs.
 
@@ -437,7 +469,10 @@ def plan_jobs(
       withholds the contaminated brief, never the coverage) — the caller
       first applies the cost cuts of :func:`select_core_runs`.
     - opportunity: brief present, eval non-``fail``, and the *brief's*
-      ``catalyst_score ≥ analysis_trigger_threshold``.
+      ``catalyst_score ≥ analysis_trigger_threshold`` — or, below it, a
+      post-catalyst follow-up (:func:`post_catalyst_due`, ``decision_rows``
+      is the ledger): a ``catalyst`` job flagged ``post-catalyst``, brief arm
+      only (never paired).
     - macro eval ``fail``: every brief-arm run is replaced by a single
       feeds-arm run flagged ``macro-fail`` — when it would have been paired,
       that run *is* the feeds arm, so no second shadow runs and the run is
@@ -520,6 +555,29 @@ def plan_jobs(
                 )
             continue
         if info.catalyst_score < threshold:
+            due = post_catalyst_due(ticker, info, session=session, slot_date=slot_date,
+                                    settings=settings, decision_rows=decision_rows,
+                                    window_end_of=window_end_of)
+            if due is not None:
+                since, ended = due
+                logger.info(
+                    "%s: post-catalyst follow-up — window ended %s (%d session(s) ago), score %.1f",
+                    ticker, ended.isoformat(), since, info.catalyst_score,
+                )
+                arms, paired, flags = arms_for(False)
+                catalyst.append(
+                    RunJob(
+                        ticker=ticker,
+                        trigger="catalyst",
+                        arms=arms,
+                        paired=paired,
+                        catalyst_score=info.catalyst_score,
+                        macro=macro,
+                        ticker_brief=info,
+                        flags=(*flags, "post-catalyst", *eval_flags(info)),
+                    )
+                )
+                continue
             logger.info(
                 "%s: brief catalyst_score %.1f < trigger %.1f — no auto-trigger",
                 ticker,
@@ -554,6 +612,70 @@ def plan_jobs(
     # Highest-conviction catalysts first — also the budget guard's keep order.
     catalyst.sort(key=lambda job: (-(job.catalyst_score or 0.0), job.ticker))
     return jobs + catalyst
+
+
+def post_catalyst_due(
+    ticker: str,
+    info: BriefInfo,
+    *,
+    session: str,
+    slot_date: date,
+    settings: RunnerSettings,
+    decision_rows: Sequence[Mapping],
+    window_end_of: Callable[[Mapping], date | None] | None = None,
+) -> tuple[int, date] | None:
+    """``(sessions since, window end)`` when a below-threshold opportunity name
+    is due a post-catalyst follow-up, else None. All must hold: the follow-up
+    is on (``post_catalyst_sessions`` > 0); the slot day's own brief is
+    served; the ticker had a scheduled ``catalyst`` row of this session in
+    the ``POST_CATALYST_LOOKBACK_DAYS`` before the slot; and the latest
+    catalyst window that ended before the slot — today's brief's, or one
+    recorded by the brief an earlier catalyst row served (``window_end_of``;
+    a brief written after the event may name the next event or ``none``) —
+    ended within ``post_catalyst_sessions`` weekdays (the slot day counted,
+    holidays too)."""
+    limit = settings.post_catalyst_sessions
+    if limit <= 0 or info.brief_date != slot_date:
+        return None
+    floor = (slot_date - timedelta(days=POST_CATALYST_LOOKBACK_DAYS)).isoformat()
+    today = slot_date.isoformat()
+    followed = [
+        row for row in decision_rows
+        if str(row.get("ticker") or "").upper() == ticker.upper()
+        and row.get("session") == session
+        and row.get("trigger") == "catalyst"
+        and isinstance(row.get("date"), str)
+        and floor <= row["date"] < today
+    ]
+    if not followed:
+        return None
+    ends = [info.catalyst_window_end] if info.catalyst_window_end is not None else []
+    if window_end_of is not None:
+        for row in followed:
+            try:
+                ends.append(window_end_of(row))
+            except Exception as exc:  # an unreadable earlier brief is no evidence
+                logger.warning("%s: earlier brief window unreadable (%s)", ticker, type(exc).__name__)
+    past = [end for end in ends if end is not None and end < slot_date]
+    if not past:
+        return None
+    ended = max(past)
+    since = _weekdays_between(ended, slot_date) + 1
+    return (since, ended) if since <= limit else None
+
+
+def recorded_window_end(ticker_brief_dir: Path, row: Mapping) -> date | None:
+    """The ``catalyst_window`` end of the ticker brief a ledger row served
+    (``inputs.ticker_brief.path``, relative to the brief directory); None for
+    no brief, an unsafe path, or a brief without a dated window."""
+    ref = (row.get("inputs") or {}).get("ticker_brief") if isinstance(row.get("inputs"), Mapping) else None
+    rel = ref.get("path") if isinstance(ref, Mapping) else None
+    if not isinstance(rel, str) or not rel:
+        return None
+    parts = Path(rel).parts
+    if Path(rel).is_absolute() or ".." in parts or len(parts) != 2:
+        return None
+    return catalyst_window_end(_frontmatter(Path(ticker_brief_dir) / rel).get("catalyst_window"))
 
 
 def build_manual_job(
@@ -888,6 +1010,9 @@ def write_config_digest(
         "core_skip_unchanged": settings.core_skip_unchanged,
         "execute_on_missing_eval": settings.execute_on_missing_eval,
         "run_timeout_seconds": settings.run_timeout_seconds,
+        # Only when on: an off follow-up leaves every existing digest unchanged.
+        **({"post_catalyst_sessions": settings.post_catalyst_sessions}
+           if settings.post_catalyst_sessions else {}),
         **(dict(analysis_config) if analysis_config is not None else effective_analysis_config()),
     }
     digest = sha256_text(json.dumps(snapshot, sort_keys=True, ensure_ascii=False))
@@ -1914,12 +2039,13 @@ def run_slot(
         jobs = [build_manual_job(manual, macro, inspect(manual))]
     else:
         pool_ref, core_tickers, opportunity_tickers = load_pool_inputs(config, session, slot_date)
+        ledger_rows = read_decision_rows(config.ledger_dir)
         core_run, core_skipped = select_core_runs(
             normalize_tickers(core_tickers, "core"),
             session=session,
             slot_date=slot_date,
             settings=settings,
-            decision_rows=read_decision_rows(config.ledger_dir),
+            decision_rows=ledger_rows,
             positions=load_positions(config.ledger_dir),
             inspect_ticker=inspect,
         )
@@ -1935,6 +2061,8 @@ def run_slot(
             macro=macro,
             inspect_ticker=inspect,
             untriggered=untriggered,
+            decision_rows=ledger_rows,
+            window_end_of=lambda row: recorded_window_end(config.ticker_brief_dir, row),
         )
         if not force:
             solo_done, paired_done = completed_coverage(
@@ -2077,6 +2205,8 @@ def _emit_trigger_funnel(
         if "macro-fail" in job.flags:
             code = "macro-fail-feeds-only"
             reason = "macro eval fail — feeds-only run"
+        elif job.trigger == "catalyst" and "post-catalyst" in job.flags:
+            code, reason = "catalyst", f"post-catalyst follow-up (catalyst_score {job.catalyst_score:g})"
         elif job.trigger == "catalyst":
             code, reason = "catalyst", f"catalyst_score {job.catalyst_score:g}"
         elif job.paired:

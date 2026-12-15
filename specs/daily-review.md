@@ -95,13 +95,34 @@ prompt):
 - analysis errors by kind (`llm_usage.error_kind`), with ERROR decisions
   that left no usage row (a run refused before any call, such as a 401)
   counted as `unrecorded`, and the day's fills;
+- `ohlcv_fallback` (2026-12-15, only when the day has any): the analysis
+  slot's OHLCV fallback outcomes from the event log the analysis children
+  write (`TRADINGAGENTS_OHLCV_FALLBACK_LOG`, specs/ohlcv-fallback.md "Event
+  log") for the review's date — `served` and `not_newer` symbol lists and
+  `failed` (symbol → the exception class of its latest failure, never its
+  text — a host name in it would fail the review's own check; a symbol served by a run
+  after that failure, by the events' `ts`, is not failed). The log is read
+  with undecodable bytes replaced: a damaged line is skipped, never the
+  review. While the post-catalyst follow-up is on
+  (`TRADINGAGENTS_POST_CATALYST_SESSIONS` > 0), the prompt's rules in force
+  name it as the exception to the below-threshold rule. The message gets a line `行情兜底：Alpaca 补了 …；补数失败：X（类型）`,
+  prefixed ⚠️ when anything failed; the prompt says only `failed` is an issue.
 - `price_reads`: how many price reads were skipped (budget spent) or
   failed, and how many closes were filled from the quote (`quote_filled`,
   named in `quote_filled_tickers`) — so an archived close from the quote is
   identifiable in `review.json` and in `prices/<day>/quote_filled.json`
   (R1); `failed_tickers` (name → why the read failed) and `unfilled` (name
   → why a missing day close, or the day's change, is not known) name them,
-  in the facts and the message. The reasons: `no-session` — a later session
+  in the facts and the message. **Unpriced names (2026-12-15):** a
+  scoreboard-window name — neither a benchmark nor one of the day's names —
+  that reads `no-usable-close` today and read so (or was already unpriced)
+  in each of the latest `UNPRICED_AFTER_REVIEWS` (3) queued reviews before
+  the day is moved out of `failed`/`failed_tickers` into `unpriced_tickers`
+  and kept out of the ⚠ line (APGE and NUVL, 2026-11-10's pool, failed
+  every review from early December: a daily warning and a review issue
+  about nothing new). Fewer than 3 earlier reviews, or one that does not
+  vouch for it, moves nothing; the day's own names always count as failed.
+  The prompt says unpriced names are not a problem to report. The reasons: `no-session` — a later session
   is listed and finished and the day has no row at all (most likely a
   holiday; a later session still running, or a listed day with an unusable
   close, is `later-bar` instead); `previous-close-missing` — the day is
