@@ -30,14 +30,17 @@ Per session slot, from the day's pool file:
   (11-27) and AVGO (12-11) fell below the trigger the session after their
   earnings and then moved +29%, +20% and +8.7% unanalysed. An opportunity
   member below the trigger still runs when all hold:
-  - the slot day's own brief is served (eval non-`fail`), and its
-    `catalyst_window` (a date, or `A..B` read as B) ended before the slot;
-  - the slot is within `post_catalyst_sessions` weekdays after that end (the
-    slot day counted, a weekday holiday too — a holiday week ends early);
+  - the slot day's own brief is served (eval non-`fail`);
   - the ticker had a scheduled `trigger: "catalyst"` ledger row of this
     session within the `POST_CATALYST_LOOKBACK_DAYS` (14) calendar days
     before the slot (the slot followed it for its catalyst; a follow-up's
-    own row counts).
+    own row counts);
+  - the latest `catalyst_window` end (a date, or `A..B` read as B) before
+    the slot — named by today's brief, or by the brief one of those earlier
+    rows served (`inputs.ticker_brief.path`: a brief written after the event
+    may name the next event or `none` instead) — is within
+    `post_catalyst_sessions` weekdays of the slot (the slot day counted, a
+    weekday holiday too — a holiday week ends early).
 
   It is a `catalyst` job (no new ledger trigger value) flagged
   `post-catalyst`, brief arm only — never paired (a macro `fail` slot runs
@@ -46,7 +49,10 @@ Per session slot, from the day's pool file:
   other unpaired catalyst runs, lowest score first. Its funnel reason reads
   `post-catalyst follow-up (catalyst_score N)`, and the config snapshot names
   `post_catalyst_sessions` only when it is on (an off setting changes no
-  digest).
+  digest). The ledger row carries no flag (no contract change): a follow-up
+  is a `catalyst` row whose `catalyst_score` is below the
+  `analysis_trigger_threshold` of its config snapshot — an aggregation by
+  trigger must split on that to keep threshold catalyst runs apart.
 - **manual**: webui/CLI can trigger any ticker anytime (`trigger: "manual"`).
   Manual runs are never auto-executed (adapter S5); executing one requires an
   explicit adapter invocation.
@@ -86,7 +92,8 @@ a re-collected brief with a stale predecessor eval — is `missing`.
   ticker is paired within `ceil(len/k)` slots for ANY k/len combination (a
   plain `×k` stride skips tickers whenever len divides the stride), and
   rotation needs no cross-day state file; (b) every catalyst-triggered
-  ticker. All other runs are `brief`-arm only. A rerun re-runs the **whole
+  ticker — except a post-catalyst follow-up (trigger rules above), which is
+  `brief`-arm only. All other runs are `brief`-arm only. A rerun re-runs the **whole
   pair** and mints the next pairing attempt (`pair_id` `a<k+1>`, ledger
   contract) — single arms are never re-run in isolation.
 - Both runs of a pair share `pair_id`, identical preset/config, and execute

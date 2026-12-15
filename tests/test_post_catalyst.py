@@ -198,3 +198,55 @@ def test_the_digest_marks_a_follow_up():
     assert "（事件后跟踪）" in followed.head()
     plain = rd._Ticker("AVGO", {"trigger": {**stage, "details": {"flags": []}}}, brief, date(2026, 12, 11))
     assert "事件后跟踪" not in plain.head()
+
+
+# ---------------------------------------------------------------------------
+# Review F1 (2026-12-15): a brief written after the event may name the next
+# event or "none"; the window then comes from the brief the earlier catalyst
+# run served.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("today_end", [None, date(2026, 11, 18)])  # "none" / the next event
+def test_the_window_can_come_from_the_brief_an_earlier_run_served(today_end):
+    rows = [_row("2026-08-05", "AVGO"), _row("2026-08-06", "AVGO")]
+    recorded = {"2026-08-05": date(2026, 8, 6), "2026-08-06": None}
+    due = ar.post_catalyst_due("AVGO", _info(today_end), session="us", slot_date=SLOT, settings=ON,
+                               decision_rows=rows, window_end_of=lambda row: recorded[row["date"]])
+    assert due == (1, date(2026, 8, 6))
+    # without the earlier briefs' windows there is nothing to follow
+    assert ar.post_catalyst_due("AVGO", _info(today_end), session="us", slot_date=SLOT, settings=ON,
+                                decision_rows=rows) is None
+
+
+@pytest.mark.unit
+def test_an_unreadable_earlier_window_is_no_evidence():
+    def boom(row):
+        raise OSError("gone")
+
+    assert ar.post_catalyst_due("AVGO", _info(None), session="us", slot_date=SLOT, settings=ON,
+                                decision_rows=[_row("2026-08-05", "AVGO")], window_end_of=boom) is None
+
+
+@pytest.mark.unit
+def test_the_recorded_window_is_read_from_the_brief_dir_only(tmp_path):
+    _brief(tmp_path / "AVGO" / "2026-08-05.md", score=9.0, window="2026-08-05..2026-08-06")
+    row = _row("2026-08-05", "AVGO")
+    row["inputs"]["ticker_brief"]["path"] = "AVGO/2026-08-05.md"
+    assert ar.recorded_window_end(tmp_path, row) == date(2026, 8, 6)
+    for path in ("../AVGO/2026-08-05.md", "/etc/passwd", "AVGO/x/2026-08-05.md", "", None):
+        row["inputs"]["ticker_brief"]["path"] = path
+        assert ar.recorded_window_end(tmp_path, row) is None
+    row["inputs"]["ticker_brief"] = None
+    assert ar.recorded_window_end(tmp_path, row) is None
+
+
+@pytest.mark.unit
+def test_a_slot_follows_up_when_todays_brief_names_the_next_event(tmp_path):
+    earlier = _row("2026-08-05", "AVGO")
+    earlier["inputs"]["ticker_brief"]["path"] = "AVGO/2026-08-05.md"
+    config = make_config(tmp_path)
+    _brief(config.ticker_brief_dir / "AVGO" / "2026-08-05.md", score=9.0, window="2026-08-05..2026-08-06")
+    config2, child, _emitted = _slot(tmp_path, settings=ON, ledger=[earlier], window="2026-11-18")
+    assert [s.arm for s in child.specs if s.ticker == "AVGO"] == ["brief"]

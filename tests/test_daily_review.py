@@ -1371,8 +1371,9 @@ def test_the_days_fallback_events_become_a_fact_and_a_line(tmp_path, archive, mo
     rows = [
         {"symbol": "MSFT", "date": DAY.isoformat(), "outcome": "served", "detail": None},
         {"symbol": "MU", "date": DAY.isoformat(), "outcome": "failed", "detail": "TimeoutError: exceeded 20s"},
-        {"symbol": "AMD", "date": DAY.isoformat(), "outcome": "failed", "detail": "TimeoutError: x"},
-        {"symbol": "AMD", "date": DAY.isoformat(), "outcome": "served"},  # a later run served it
+        {"ts": "2026-11-04T10:00:00Z", "symbol": "AMD", "date": DAY.isoformat(), "outcome": "failed",
+         "detail": "TimeoutError: x"},
+        {"ts": "2026-11-04T11:00:00Z", "symbol": "AMD", "date": DAY.isoformat(), "outcome": "served"},  # later run
         {"symbol": "SNDK", "date": DAY.isoformat(), "outcome": "not-newer"},
         {"symbol": "0700.HK", "date": DAY.isoformat(), "outcome": "ineligible"},
         {"symbol": "TSLA", "date": "2026-01-02", "outcome": "failed", "detail": "old"},
@@ -1391,3 +1392,18 @@ def test_the_days_fallback_events_become_a_fact_and_a_line(tmp_path, archive, mo
     text = dr.review_day(cfg, DAY, send=None, runner=lambda prompt, timeout_s: prompts.append(prompt) or review())
     assert '"ohlcv_fallback": {"served": ["AMD", "MSFT"]' in prompts[0]
     assert "⚠️ 行情兜底：Alpaca 补了 AMD、MSFT；补数失败：MU（TimeoutError）" in text
+
+
+@pytest.mark.unit
+def test_a_failure_after_the_days_last_serve_stays_failed(tmp_path):
+    log = tmp_path / "events.jsonl"
+    day = DAY.isoformat()
+    rows = [
+        {"ts": f"{day}T10:00:00Z", "symbol": "MU", "date": day, "outcome": "served"},
+        {"ts": f"{day}T14:00:00Z", "symbol": "MU", "date": day, "outcome": "failed", "detail": "TimeoutError: late"},
+        {"ts": f"{day}T10:00:00Z", "symbol": "AMD", "date": day, "outcome": "failed", "detail": "TimeoutError: early"},
+        {"ts": f"{day}T11:00:00Z", "symbol": "AMD", "date": day, "outcome": "served"},
+    ]
+    log.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    facts = dr.ohlcv_fallback_facts(DAY, str(log))
+    assert facts["failed"] == {"MU": "TimeoutError: late"} and facts["served"] == ["AMD", "MU"]

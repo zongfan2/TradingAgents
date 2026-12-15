@@ -406,12 +406,32 @@ def _client(*outcomes):
 OK = SimpleNamespace(data={"SNDK": [_bar(datetime(2026, 12, 4, 5, 0, tzinfo=timezone.utc), 102.46)]})
 
 
+def _api_error(status):
+    """alpaca-py's own APIError around a requests HTTPError with ``status``."""
+    import requests
+    from alpaca.common.exceptions import APIError
+
+    response = requests.Response()
+    response.status_code = status
+    return APIError('{"message": "x"}', requests.exceptions.HTTPError(response=response))
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("transient", [
     TimeoutError("read timed out"), ConnectionError("unreachable"), OSError("reset"),
-    type("APIError", (Exception,), {"status_code": 503})("bad gateway"),
+    pytest.param("requests-timeout", id="requests-ReadTimeout"),
+    pytest.param("requests-connection", id="requests-ConnectionError"),
+    pytest.param(503, id="alpaca-APIError-503"),
 ])
 def test_a_transient_failure_is_retried_once(keys, monkeypatch, transient):
+    import requests
+
+    if transient == "requests-timeout":
+        transient = requests.exceptions.ReadTimeout("read timed out")
+    elif transient == "requests-connection":
+        transient = requests.exceptions.ConnectionError("unreachable")
+    elif isinstance(transient, int):
+        transient = _api_error(transient)
     client, calls = _client(transient, OK)
     monkeypatch.setattr(ab, "_bars_client", lambda *a: client)
     frame = ab.fetch_daily_ohlcv("SNDK", datetime(2021, 12, 5))
@@ -420,10 +440,9 @@ def test_a_transient_failure_is_retried_once(keys, monkeypatch, transient):
 
 @pytest.mark.unit
 def test_a_refusal_is_not_retried_and_a_second_failure_raises(keys, monkeypatch):
-    forbidden = type("APIError", (Exception,), {"status_code": 403})("subscription does not permit")
-    client, calls = _client(forbidden, OK)
+    client, calls = _client(_api_error(403), OK)
     monkeypatch.setattr(ab, "_bars_client", lambda *a: client)
-    with pytest.raises(Exception, match="subscription"):
+    with pytest.raises(Exception, match="x"):
         ab.fetch_daily_ohlcv("SNDK", datetime(2021, 12, 5))
     assert len(calls) == 1
     client, calls = _client(TimeoutError("one"), TimeoutError("two"))

@@ -458,6 +458,7 @@ def plan_jobs(
     inspect_ticker: Callable[[str], BriefInfo],
     untriggered: list[tuple[str, str, str, dict]] | None = None,
     decision_rows: Sequence[Mapping] = (),
+    window_end_of: Callable[[Mapping], date | None] | None = None,
 ) -> list[RunJob]:
     """Trigger rules + eval-gating state table + pairing → the slot's jobs.
 
@@ -555,7 +556,8 @@ def plan_jobs(
             continue
         if info.catalyst_score < threshold:
             due = post_catalyst_due(ticker, info, session=session, slot_date=slot_date,
-                                    settings=settings, decision_rows=decision_rows)
+                                    settings=settings, decision_rows=decision_rows,
+                                    window_end_of=window_end_of)
             if due is not None:
                 since, ended = due
                 logger.info(
@@ -620,32 +622,60 @@ def post_catalyst_due(
     slot_date: date,
     settings: RunnerSettings,
     decision_rows: Sequence[Mapping],
+    window_end_of: Callable[[Mapping], date | None] | None = None,
 ) -> tuple[int, date] | None:
     """``(sessions since, window end)`` when a below-threshold opportunity name
     is due a post-catalyst follow-up, else None. All must hold: the follow-up
-    is on (``post_catalyst_sessions`` > 0); the slot day's own brief is served
-    and names a ``catalyst_window`` that ended before the slot; the slot is
-    within ``post_catalyst_sessions`` weekdays after that end (the slot day
-    counted, holidays too); and the ticker had a scheduled ``catalyst`` row of
-    this session in the ``POST_CATALYST_LOOKBACK_DAYS`` before the slot."""
+    is on (``post_catalyst_sessions`` > 0); the slot day's own brief is
+    served; the ticker had a scheduled ``catalyst`` row of this session in
+    the ``POST_CATALYST_LOOKBACK_DAYS`` before the slot; and the latest
+    catalyst window that ended before the slot — today's brief's, or one
+    recorded by the brief an earlier catalyst row served (``window_end_of``;
+    a brief written after the event may name the next event or ``none``) —
+    ended within ``post_catalyst_sessions`` weekdays (the slot day counted,
+    holidays too)."""
     limit = settings.post_catalyst_sessions
-    ended = info.catalyst_window_end
-    if limit <= 0 or ended is None or info.brief_date != slot_date or ended >= slot_date:
-        return None
-    since = _weekdays_between(ended, slot_date) + 1
-    if since > limit:
+    if limit <= 0 or info.brief_date != slot_date:
         return None
     floor = (slot_date - timedelta(days=POST_CATALYST_LOOKBACK_DAYS)).isoformat()
     today = slot_date.isoformat()
-    followed = any(
-        str(row.get("ticker") or "").upper() == ticker.upper()
+    followed = [
+        row for row in decision_rows
+        if str(row.get("ticker") or "").upper() == ticker.upper()
         and row.get("session") == session
         and row.get("trigger") == "catalyst"
         and isinstance(row.get("date"), str)
         and floor <= row["date"] < today
-        for row in decision_rows
-    )
-    return (since, ended) if followed else None
+    ]
+    if not followed:
+        return None
+    ends = [info.catalyst_window_end] if info.catalyst_window_end is not None else []
+    if window_end_of is not None:
+        for row in followed:
+            try:
+                ends.append(window_end_of(row))
+            except Exception as exc:  # an unreadable earlier brief is no evidence
+                logger.warning("%s: earlier brief window unreadable (%s)", ticker, type(exc).__name__)
+    past = [end for end in ends if end is not None and end < slot_date]
+    if not past:
+        return None
+    ended = max(past)
+    since = _weekdays_between(ended, slot_date) + 1
+    return (since, ended) if since <= limit else None
+
+
+def recorded_window_end(ticker_brief_dir: Path, row: Mapping) -> date | None:
+    """The ``catalyst_window`` end of the ticker brief a ledger row served
+    (``inputs.ticker_brief.path``, relative to the brief directory); None for
+    no brief, an unsafe path, or a brief without a dated window."""
+    ref = (row.get("inputs") or {}).get("ticker_brief") if isinstance(row.get("inputs"), Mapping) else None
+    rel = ref.get("path") if isinstance(ref, Mapping) else None
+    if not isinstance(rel, str) or not rel:
+        return None
+    parts = Path(rel).parts
+    if Path(rel).is_absolute() or ".." in parts or len(parts) != 2:
+        return None
+    return catalyst_window_end(_frontmatter(Path(ticker_brief_dir) / rel).get("catalyst_window"))
 
 
 def build_manual_job(
@@ -2032,6 +2062,7 @@ def run_slot(
             inspect_ticker=inspect,
             untriggered=untriggered,
             decision_rows=ledger_rows,
+            window_end_of=lambda row: recorded_window_end(config.ticker_brief_dir, row),
         )
         if not force:
             solo_done, paired_done = completed_coverage(

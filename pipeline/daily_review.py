@@ -745,9 +745,9 @@ def ohlcv_fallback_facts(day: date, path: str | None = None) -> dict | None:
         text = Path(path).read_text(encoding="utf-8")
     except OSError:
         return None
-    served: set[str] = set()
+    served: dict[str, str] = {}  # symbol -> its latest served ts
     not_newer: set[str] = set()
-    failed: dict[str, str] = {}
+    failed: dict[str, tuple[str, str]] = {}  # symbol -> (latest failed ts, detail)
     for line in text.splitlines():
         try:
             row = json.loads(line)
@@ -755,19 +755,22 @@ def ohlcv_fallback_facts(day: date, path: str | None = None) -> dict | None:
             continue
         if not isinstance(row, dict) or row.get("date") != day.isoformat():
             continue
-        symbol, outcome = str(row.get("symbol") or ""), row.get("outcome")
+        symbol, outcome, ts = str(row.get("symbol") or ""), row.get("outcome"), str(row.get("ts") or "")
         if not symbol:
             continue
         if outcome == "served":
-            served.add(symbol)
+            served[symbol] = max(served.get(symbol, ""), ts)
         elif outcome == "not-newer":
             not_newer.add(symbol)
-        elif outcome == "failed":
-            failed.setdefault(symbol, str(row.get("detail") or "")[:120])
-    failed = {s: d for s, d in failed.items() if s not in served}  # a later run of the day served it
-    if not (served or not_newer or failed):
+        elif outcome == "failed" and ts >= failed.get(symbol, ("", ""))[0]:
+            failed[symbol] = (ts, str(row.get("detail") or "")[:120])
+    # A failure stays unless a later run of the day served the symbol
+    # (ISO-8601 UTC stamps compare as text).
+    failed_now = {s: detail for s, (ts, detail) in failed.items() if not (s in served and served[s] > ts)}
+    if not (served or not_newer or failed_now):
         return None
-    return {"served": sorted(served), "not_newer": sorted(not_newer - served), "failed": dict(sorted(failed.items()))}
+    return {"served": sorted(served), "not_newer": sorted(not_newer - set(served)),
+            "failed": dict(sorted(failed_now.items()))}
 
 
 def history_prices(config: PipelineConfig, day: date, fetch=None, stats: dict | None = None) -> dict:

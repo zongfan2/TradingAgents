@@ -99,8 +99,8 @@ prompt):
   slot's OHLCV fallback outcomes from the event log the analysis children
   write (`TRADINGAGENTS_OHLCV_FALLBACK_LOG`, specs/ohlcv-fallback.md "Event
   log") for the review's date — `served` and `not_newer` symbol lists and
-  `failed` (symbol → detail; a symbol a later run of the day served is not
-  failed). The message gets a line `行情兜底：Alpaca 补了 …；补数失败：X（类型）`,
+  `failed` (symbol → detail of its latest failure; a symbol served by a run
+  after that failure, by the events' `ts`, is not failed). The message gets a line `行情兜底：Alpaca 补了 …；补数失败：X（类型）`,
   prefixed ⚠️ when anything failed; the prompt says only `failed` is an issue.
 - `price_reads`: how many price reads were skipped (budget spent) or
   failed, and how many closes were filled from the quote (`quote_filled`,
