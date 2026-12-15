@@ -375,6 +375,7 @@ axis at a time**, and let ≥ 2 weeks of slots accumulate before judging.
 | Knob | Default | Override |
 |---|---|---|
 | Analysis trigger (`catalyst_score ≥`) | 7.0 | `TRADINGAGENTS_TRIGGER_THRESHOLD` |
+| Post-catalyst follow-up (sessions after the catalyst window a followed name keeps a brief-arm run, whatever its score) | 0 (off) | `TRADINGAGENTS_POST_CATALYST_SESSIONS` (specs/analysis-runner.md "Trigger rules") |
 | Pool entry / exit score | 6.0 / 4.0 | code default (`pool_builder.LifecycleRules`) — no env |
 | Bollinger gate | 20-day window, 2.0σ, daily close ≤ upper band × 1.02, ≥ 60 daily bars (weekly leg effectively needs ~100) | code defaults (`pool_builder.GateRules`) |
 | Liquidity floor (20d avg dollar volume) | us $20M / cn 100M (listing currency) | `TRADINGAGENTS_MIN_AVG_DOLLAR_VOLUME_US` / `_CN` |
@@ -579,7 +580,9 @@ One ticker keeps failing while the rest of the slot works. `no usable market
 data` means Yahoo's OHLCV for it is missing recent sessions (e.g. after a
 split): set `TRADINGAGENTS_OHLCV_FALLBACK=alpaca` in `.env` so incomplete
 Yahoo frames are re-read from Alpaca daily bars (specs/ohlcv-fallback.md),
-and grep the runner's child logs for `OHLCV for <SYM> from Alpaca`. Other
+and set `TRADINGAGENTS_OHLCV_FALLBACK_LOG` so every decision lands in that
+JSON-lines file (`outcome` served / failed / not-newer, with the error in
+`detail`); the daily review prints the day's as `行情兜底：…`. Other
 causes: check that ticker's `error` in
 `~/.tradingagents/funnel/<session>/<date>/analysis_runner.out.json`.
 

@@ -7,6 +7,7 @@ later every run failed as stale. All network is faked here.
 """
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -50,10 +51,15 @@ ALPACA_DAYS = ["2026-11-19", "2026-11-20", "2026-12-02", "2026-12-03", "2026-12-
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     """Cache in tmp, a fixed 'today', a switchable fallback, counted fetches."""
-    state = {"fallback": "off", "yahoo": COMPLETE, "alpaca": lambda: _alpaca(ALPACA_DAYS), "fetches": 0}
+    state = {"fallback": "off", "yahoo": COMPLETE, "alpaca": lambda: _alpaca(ALPACA_DAYS), "fetches": 0,
+             "log": ""}
     monkeypatch.setattr(
-        su, "get_config", lambda: {"data_cache_dir": str(tmp_path), "ohlcv_fallback": state["fallback"]}
+        su, "get_config", lambda: {"data_cache_dir": str(tmp_path), "ohlcv_fallback": state["fallback"],
+                                   "ohlcv_fallback_log": state["log"]}
     )
+    # Per-process memos start empty for every test (one test = one "run").
+    monkeypatch.setattr(su, "_FAILED_FETCHES", set())
+    monkeypatch.setattr(su, "_LOGGED_EVENTS", set())
     monkeypatch.setattr(su.pd.Timestamp, "today", staticmethod(lambda: TODAY))
     monkeypatch.setattr(su.yf, "download", lambda *a, **k: _yahoo(state["yahoo"]))
 
@@ -306,3 +312,140 @@ def test_get_stock_data_keeps_upstream_behavior_on_an_empty_range(env, monkeypat
     with pytest.raises(NoMarketDataError, match="no rows"):
         yfm.get_YFin_data_online("SNDK", "2026-11-15", CURR)
     assert env["fetches"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Event log, per-run failure memo (specs/ohlcv-fallback.md "Event log")
+# ---------------------------------------------------------------------------
+
+
+def _events(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+
+@pytest.mark.unit
+def test_each_decision_is_logged_once_per_run(env):
+    log = env["dir"] / "logs" / "ohlcv_fallback.jsonl"
+    env["fallback"], env["yahoo"], env["log"] = "alpaca", TAIL, str(log)
+    su.load_ohlcv("SNDK", CURR)
+    su.load_ohlcv("SNDK", CURR)  # served again from the Alpaca cache: no second line
+    rows = _events(log)
+    assert [(r["symbol"], r["date"], r["outcome"], r["through"]) for r in rows] == [
+        ("SNDK", CURR, "served", CURR)]
+    assert rows[0]["reason"] == "no prices for 2026-12-03"
+
+
+@pytest.mark.unit
+def test_a_failed_read_is_logged_and_not_repeated_in_the_same_run(env):
+    log = env["dir"] / "ohlcv_fallback.jsonl"
+    env["fallback"], env["yahoo"], env["log"] = "alpaca", TAIL, str(log)
+    env["alpaca"] = lambda: TimeoutError("Alpaca bars request exceeded 20s")
+    for _ in range(3):
+        frame, source = su.load_ohlcv_with_source("SNDK", "2026-11-24")  # 2 weekdays short
+        assert source == "yahoo"
+    assert env["fetches"] == 1
+    rows = _events(log)
+    assert [(r["outcome"], r["detail"]) for r in rows] == [
+        ("failed", "TimeoutError: Alpaca bars request exceeded 20s")]
+
+
+@pytest.mark.unit
+def test_off_not_newer_and_ineligible_are_logged_and_no_path_writes_nothing(env):
+    log = env["dir"] / "events.jsonl"
+    env["yahoo"], env["log"] = TAIL, str(log)
+    su.load_ohlcv_with_source("SNDK", "2026-11-24")              # fallback off (2 weekdays short)
+    env["fallback"] = "alpaca"
+    su.load_ohlcv_with_source("0700.HK", "2026-11-24")           # not a US equity
+    env["alpaca"] = lambda: _alpaca(["2026-11-18", "2026-11-19"])
+    su.load_ohlcv_with_source("MU", "2026-11-24")                # bars not newer
+    assert [(r["symbol"], r["outcome"]) for r in _events(log)] == [
+        ("SNDK", "off"), ("0700.HK", "ineligible"), ("MU", "not-newer")]
+    env["log"] = ""
+    su.load_ohlcv_with_source("AMD", "2026-11-24")
+    assert len(_events(log)) == 3
+
+
+@pytest.mark.unit
+def test_an_unwritable_log_never_fails_the_read(env):
+    env["fallback"], env["yahoo"] = "alpaca", TAIL
+    blocker = env["dir"] / "file"
+    blocker.write_text("x")
+    env["log"] = str(blocker / "sub" / "log.jsonl")  # a directory under a file
+    frame, source = su.load_ohlcv_with_source("SNDK", CURR)
+    assert source == "alpaca"
+
+
+# ---------------------------------------------------------------------------
+# alpaca_bars: deadline and one retry
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def keys(monkeypatch):
+    monkeypatch.setenv("ALPACA_API_KEY_ID", "k")
+    monkeypatch.setenv("ALPACA_API_SECRET_KEY", "s")
+    monkeypatch.setattr(ab, "_sleep", lambda s: None)
+
+
+def _client(*outcomes):
+    """A bars client answering each call with the next outcome (raise or return)."""
+    calls = []
+
+    def get_stock_bars(request):
+        outcome = outcomes[len(calls)]
+        calls.append(request)
+        if callable(outcome):
+            return outcome()
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    return SimpleNamespace(get_stock_bars=get_stock_bars), calls
+
+
+OK = SimpleNamespace(data={"SNDK": [_bar(datetime(2026, 12, 4, 5, 0, tzinfo=timezone.utc), 102.46)]})
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("transient", [
+    TimeoutError("read timed out"), ConnectionError("unreachable"), OSError("reset"),
+    type("APIError", (Exception,), {"status_code": 503})("bad gateway"),
+])
+def test_a_transient_failure_is_retried_once(keys, monkeypatch, transient):
+    client, calls = _client(transient, OK)
+    monkeypatch.setattr(ab, "_bars_client", lambda *a: client)
+    frame = ab.fetch_daily_ohlcv("SNDK", datetime(2021, 12, 5))
+    assert len(calls) == 2 and frame["Close"].iloc[-1] == 102.46
+
+
+@pytest.mark.unit
+def test_a_refusal_is_not_retried_and_a_second_failure_raises(keys, monkeypatch):
+    forbidden = type("APIError", (Exception,), {"status_code": 403})("subscription does not permit")
+    client, calls = _client(forbidden, OK)
+    monkeypatch.setattr(ab, "_bars_client", lambda *a: client)
+    with pytest.raises(Exception, match="subscription"):
+        ab.fetch_daily_ohlcv("SNDK", datetime(2021, 12, 5))
+    assert len(calls) == 1
+    client, calls = _client(TimeoutError("one"), TimeoutError("two"))
+    monkeypatch.setattr(ab, "_bars_client", lambda *a: client)
+    with pytest.raises(TimeoutError, match="two"):
+        ab.fetch_daily_ohlcv("SNDK", datetime(2021, 12, 5))
+    assert len(calls) == 2
+
+
+@pytest.mark.unit
+def test_a_stalled_request_is_abandoned_at_the_deadline(keys, monkeypatch):
+    import threading
+    import time as _time
+
+    release = threading.Event()
+    client, calls = _client(lambda: release.wait(5) and OK, lambda: release.wait(5) and OK)
+    monkeypatch.setattr(ab, "_bars_client", lambda *a: client)
+    monkeypatch.setattr(ab, "REQUEST_DEADLINE_S", 0.2)
+    started = _time.monotonic()
+    try:
+        with pytest.raises(TimeoutError, match="exceeded"):
+            ab.fetch_daily_ohlcv("SNDK", datetime(2021, 12, 5))
+    finally:
+        release.set()
+    assert len(calls) == 2 and _time.monotonic() - started < 2.0

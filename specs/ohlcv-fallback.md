@@ -75,12 +75,48 @@ Both OHLCV readers follow the rule:
 - The fetched frame is cached next to the Yahoo file as
   `<SYM>-Alpaca-data-<start>-<end>.csv`, with the same day key and the same
   same-day refresh TTL. An empty or failed fetch is never cached.
+- **Deadline and retry (2026-12-15).** alpaca-py sets no request timeout,
+  and on 2026-12-14 a read from the server hung for minutes. Each bars
+  request runs on a daemon thread abandoned after `REQUEST_DEADLINE_S`
+  (20 s, DNS and connect included), so a stalled socket can neither hold the
+  run nor block the process's exit. A transient failure — a timeout, an
+  unreachable host (requests' errors are `OSError`s) or a 5xx — is retried
+  once after `RETRY_PAUSE_S` (2 s); anything else (a 403 refusal, no keys)
+  raises at once.
+- **One failed read per run.** A process (one analysis run) remembers the
+  cache files whose Alpaca read failed and does not read them again: a run
+  calls the loader once per indicator, and each call would otherwise wait
+  out the same failing request.
+
+### Event log (2026-12-15)
+
+On 2026-12-10 MU failed with `Yahoo Finance returned no rows` and the
+fallback did not rescue it, but the child run's warnings were discarded, so
+the cause could not be told. With `ohlcv_fallback_log` set, every decision
+on an incomplete frame is appended to that file as one JSON line:
+
+```json
+{"ts": "2026-12-10T10:56:02Z", "symbol": "MU", "date": "2026-12-10",
+ "outcome": "failed", "reason": "Yahoo Finance returned no rows",
+ "through": null, "detail": "TimeoutError: Alpaca bars request exceeded 20s", "pid": 4242}
+```
+
+- `outcome`: `served` (Alpaca rows used; `through` = their newest date),
+  `not-newer` (`through` = Alpaca's newest, kept Yahoo), `failed`
+  (`detail` = exception class and message, at most 200 characters), `off`
+  (the fallback is not configured), `ineligible` (not a US equity).
+- One line per (symbol, requested date, outcome) per process; a later run
+  of the same day writes its own line.
+- The directory is created when needed; a write that fails is a warning,
+  never a failed read. No path configured: nothing is written.
+- The daily review reads the day's lines (specs/daily-review.md R2).
 
 ## Configuration
 
 | Setting | Env var | Values | Default |
 |---|---|---|---|
 | `ohlcv_fallback` | `TRADINGAGENTS_OHLCV_FALLBACK` | `off`, `alpaca` | `off` |
+| `ohlcv_fallback_log` | `TRADINGAGENTS_OHLCV_FALLBACK_LOG` | a file path | `""` (no log) |
 
 ## Prior art
 
@@ -108,3 +144,9 @@ Both OHLCV readers follow the rule:
 4. Alpaca bars are cached for the day; an empty or failed fetch is not.
 5. The env var rejects any value other than `off`/`alpaca`.
 6. Tests are offline (`tests/test_ohlcv_fallback.py`).
+7. A stalled Alpaca request is abandoned at its deadline; a transient
+   failure is retried once, a refusal never; a run never repeats a failed
+   read.
+8. With a log path, each incomplete-frame decision is one JSON line per
+   (symbol, date, outcome) per process; without one, nothing is written; a
+   failing write never fails the read.

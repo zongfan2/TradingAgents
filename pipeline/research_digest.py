@@ -408,6 +408,10 @@ class _Ticker:
         # a failed run) is "triggered", never "not triggered" — other.
         if not isinstance(trigger, dict):
             raise TypeError("trigger stage")
+        details = trigger.get("details") if isinstance(trigger.get("details"), dict) else {}
+        # A post-catalyst follow-up (analysis-runner "Trigger rules"): its low
+        # score alone would not explain why it was analysed.
+        self.follow_up = "post-catalyst" in (details.get("flags") or [])
         if trigger.get("outcome") == "passed":
             self.trigger = "budget-dropped" if trigger.get("code") == "budget-dropped" else "triggered"
         else:
@@ -443,7 +447,8 @@ class _Ticker:
 
     def head(self) -> str:
         score = f"{self.score:.1f}" if self.score is not None else "–"
-        parts = [f"• {self.ticker} {score}", self.catalyst, "" if self.has_brief else "（无简报）"]
+        parts = [f"• {self.ticker} {score}", self.catalyst, "" if self.has_brief else "（无简报）",
+                 "（事件后跟踪）" if self.follow_up else ""]
         return " ".join(part for part in parts if part)
 
     def summary_input(self, plan: Any | None) -> str | None:

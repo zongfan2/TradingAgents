@@ -25,6 +25,28 @@ Per session slot, from the day's pool file:
 - **opportunity**: members whose day's ticker brief has
   `catalyst_score ≥ analysis_trigger_threshold` (default 7.0). Brief absent or
   eval `fail` ⇒ no auto-trigger.
+- **post-catalyst follow-up** (2026-12-15, user decision "D"; off until
+  `TRADINGAGENTS_POST_CATALYST_SESSIONS` > 0): PANW (2026-11-20), DELL
+  (11-27) and AVGO (12-11) fell below the trigger the session after their
+  earnings and then moved +29%, +20% and +8.7% unanalysed. An opportunity
+  member below the trigger still runs when all hold:
+  - the slot day's own brief is served (eval non-`fail`), and its
+    `catalyst_window` (a date, or `A..B` read as B) ended before the slot;
+  - the slot is within `post_catalyst_sessions` weekdays after that end (the
+    slot day counted, a weekday holiday too — a holiday week ends early);
+  - the ticker had a scheduled `trigger: "catalyst"` ledger row of this
+    session within the `POST_CATALYST_LOOKBACK_DAYS` (14) calendar days
+    before the slot (the slot followed it for its catalyst; a follow-up's
+    own row counts).
+
+  It is a `catalyst` job (no new ledger trigger value) flagged
+  `post-catalyst`, brief arm only — never paired (a macro `fail` slot runs
+  it as the feeds arm, like every run) — so its brief-arm decision is
+  execution-eligible by the state table. The budget guard drops it with the
+  other unpaired catalyst runs, lowest score first. Its funnel reason reads
+  `post-catalyst follow-up (catalyst_score N)`, and the config snapshot names
+  `post_catalyst_sessions` only when it is on (an off setting changes no
+  digest).
 - **manual**: webui/CLI can trigger any ticker anytime (`trigger: "manual"`).
   Manual runs are never auto-executed (adapter S5); executing one requires an
   explicit adapter invocation.

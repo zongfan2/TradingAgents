@@ -1,6 +1,9 @@
+import json
 import logging
 import os
+import threading
 import time
+from datetime import datetime, timezone
 from typing import Annotated
 
 import numpy as np
@@ -203,6 +206,57 @@ def ohlcv_fallback_enabled() -> bool:
     return str(get_config().get("ohlcv_fallback") or "off").strip().lower() == OHLCV_FALLBACK_ALPACA
 
 
+#: Per process (one analysis run is one process): fallback cache files whose
+#: Alpaca read failed, so the run's many indicator calls do not each wait out
+#: the same failing request again.
+_FAILED_FETCHES: set[str] = set()
+#: Per process: (symbol, date, outcome) already written to the event log.
+_LOGGED_EVENTS: set[tuple[str, str, str]] = set()
+_EVENT_LOCK = threading.Lock()
+
+
+def _log_fallback_event(
+    canonical: str,
+    curr_date: str,
+    outcome: str,
+    reason: str,
+    *,
+    through: pd.Timestamp | None = None,
+    detail: str | None = None,
+) -> None:
+    """One JSON line per (symbol, requested date, outcome) per process to the
+    config ``ohlcv_fallback_log`` file (specs/ohlcv-fallback.md "Event log").
+    No path configured: nothing is written. Never raises."""
+    try:
+        path = str(get_config().get("ohlcv_fallback_log") or "").strip()
+        if not path:
+            return
+        day = pd.to_datetime(curr_date).date().isoformat()
+        key = (canonical, day, outcome)
+        with _EVENT_LOCK:
+            if key in _LOGGED_EVENTS:
+                return
+            _LOGGED_EVENTS.add(key)
+        line = json.dumps(
+            {
+                "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "symbol": canonical,
+                "date": day,
+                "outcome": outcome,
+                "reason": reason,
+                "through": None if through is None else pd.Timestamp(through).date().isoformat(),
+                "detail": detail,
+                "pid": os.getpid(),
+            },
+            ensure_ascii=False,
+        )
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    except Exception as exc:
+        logger.warning("OHLCV fallback event not logged (%s)", type(exc).__name__)
+
+
 def _fallback_ohlcv(
     symbol: str,
     canonical: str,
@@ -222,11 +276,13 @@ def _fallback_ohlcv(
     """
     if not ohlcv_fallback_enabled():
         logger.warning("OHLCV for %s from Yahoo is incomplete (%s); no fallback configured", canonical, reason)
+        _log_fallback_event(canonical, curr_date, "off", reason)
         return None
     from .alpaca_bars import alpaca_symbol, fetch_daily_ohlcv
 
     if alpaca_symbol(canonical) is None:
         logger.info("OHLCV for %s from Yahoo is incomplete (%s); Alpaca cannot price it", canonical, reason)
+        _log_fallback_event(canonical, curr_date, "ineligible", reason)
         return None
     curr_date_dt = pd.to_datetime(curr_date)
     try:
@@ -236,6 +292,10 @@ def _fallback_ohlcv(
             if not cached.empty and "Close" in cached.columns:
                 frame = cached
         if frame is None:
+            with _EVENT_LOCK:
+                failed_before = cache_file in _FAILED_FETCHES
+            if failed_before:
+                return None  # this run's earlier read failed: logged then, not waited out again
             fetched = fetch_daily_ohlcv(canonical, start_date.to_pydatetime())
             fetched.to_csv(cache_file, index=False, encoding="utf-8")
             frame = fetched
@@ -245,8 +305,11 @@ def _fallback_ohlcv(
             raise NoMarketDataError(symbol, canonical, "no Alpaca bars on or before the requested date")
         _assert_ohlcv_not_stale(frame, curr_date, symbol, canonical)
     except Exception as exc:
-        detail = " ".join(str(exc).split())[:200] or type(exc).__name__
+        detail = f"{type(exc).__name__}: {' '.join(str(exc).split())}"[:200]
         logger.warning("OHLCV fallback for %s failed (%s); keeping Yahoo (%s)", canonical, detail, reason)
+        with _EVENT_LOCK:
+            _FAILED_FETCHES.add(cache_file)
+        _log_fallback_event(canonical, curr_date, "failed", reason, detail=detail)
         return None
     newest = frame["Date"].max()
     if yahoo_newest is not None and newest <= yahoo_newest:
@@ -254,8 +317,10 @@ def _fallback_ohlcv(
             "OHLCV fallback for %s is not newer than Yahoo (%s); keeping Yahoo (%s)",
             canonical, newest.date(), reason,
         )
+        _log_fallback_event(canonical, curr_date, "not-newer", reason, through=newest)
         return None
     logger.warning("OHLCV for %s from Alpaca daily bars through %s (Yahoo: %s)", canonical, newest.date(), reason)
+    _log_fallback_event(canonical, curr_date, "served", reason, through=newest)
     return frame
 
 

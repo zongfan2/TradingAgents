@@ -1300,3 +1300,94 @@ def test_a_failing_influencer_step_never_costs_the_review(tmp_path, archive, mon
     monkeypatch.setattr(influencer_calls, "shadow_summary", lambda config: (_ for _ in ()).throw(ValueError("x")))
     text = dr.review_day(cfg, DAY, send=None, runner=lambda prompt, timeout_s: review())
     assert "复盘模型不可用" not in text
+
+
+# ---------------------------------------------------------------------------
+# Long-unpriced names and the OHLCV fallback line (specs/daily-review.md)
+# ---------------------------------------------------------------------------
+
+
+def _queue_reads(cfg, day, reads):
+    path = cfg.state_dir / "daily_review" / f"{day.isoformat()}.queued.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"facts": {"date": day.isoformat(), "price_reads": reads},
+                                "review": None, "text": "t"}), encoding="utf-8")
+
+
+DEAD = {"failed": 2, "failed_tickers": {"APGE": "no-usable-close", "NUVL": "no-usable-close"}}
+
+
+@pytest.mark.unit
+def test_a_name_unpriced_for_several_reviews_is_not_a_failed_read():
+    stats = {"failed": 3, "failed_tickers": {"APGE": "no-usable-close", "NVDA": "no-usable-close",
+                                             "LITE": "TimeoutError"}}
+    previous = [DEAD, {"failed": 1, "failed_tickers": {"NUVL": "no-usable-close"}, "unpriced_tickers": ["APGE"]},
+                DEAD]
+    dr.split_unpriced(stats, previous, keep={"NVDA", "SPY"})
+    # APGE: dead in all three; NVDA is one of the day's names; LITE failed otherwise
+    assert stats == {"failed": 2, "failed_tickers": {"NVDA": "no-usable-close", "LITE": "TimeoutError"},
+                     "unpriced_tickers": ["APGE"]}
+
+
+@pytest.mark.unit
+def test_too_few_or_broken_previous_reviews_move_nothing():
+    for previous in ([DEAD, DEAD], [DEAD, {}, DEAD],
+                     [DEAD, {"failed_tickers": {"APGE": "TimeoutError"}}, DEAD]):
+        stats = {"failed": 1, "failed_tickers": {"APGE": "no-usable-close"}}
+        dr.split_unpriced(stats, previous, keep=set())
+        assert stats["failed"] == 1 and "unpriced_tickers" not in stats
+
+
+@pytest.mark.unit
+def test_previous_reads_are_the_latest_reviews_before_the_day(tmp_path):
+    cfg = config(tmp_path)
+    for back, reads in ((1, {"failed": 1}), (2, {"failed": 2}), (5, {"failed": 5}), (0, {"failed": 0})):
+        _queue_reads(cfg, DAY - timedelta(days=back), reads)
+    (cfg.state_dir / "daily_review" / "junk.queued.json").write_text("{")
+    assert [r.get("failed") for r in dr._previous_price_reads(cfg, DAY, 3)] == [1, 2, 5]
+
+
+@pytest.mark.unit
+def test_unpriced_names_leave_the_warning_line(tmp_path, archive, monkeypatch):
+    cfg = config(tmp_path)
+    slot(cfg)
+    for back in (1, 2, 3):
+        _queue_reads(cfg, DAY - timedelta(days=back), DEAD)
+
+    def dead(tickers, fetch=None, budget_s=0, *, first=(), stats=None, **k):
+        stats.update(skipped=0, failed=2, failed_tickers=dict(DEAD["failed_tickers"]))
+        return prices_for("NVDA", "FN")
+
+    monkeypatch.setattr(dr, "closes", dead)
+    prompts = []
+    text = dr.review_day(cfg, DAY, send=None, runner=lambda prompt, timeout_s: prompts.append(prompt) or review())
+    assert '"unpriced_tickers": ["APGE", "NUVL"]' in prompts[0] and '"failed": 0' in prompts[0]
+    assert "行情读取不完整" not in text
+
+
+@pytest.mark.unit
+def test_the_days_fallback_events_become_a_fact_and_a_line(tmp_path, archive, monkeypatch):
+    log = tmp_path / "ohlcv_fallback.jsonl"
+    rows = [
+        {"symbol": "MSFT", "date": DAY.isoformat(), "outcome": "served", "detail": None},
+        {"symbol": "MU", "date": DAY.isoformat(), "outcome": "failed", "detail": "TimeoutError: exceeded 20s"},
+        {"symbol": "AMD", "date": DAY.isoformat(), "outcome": "failed", "detail": "TimeoutError: x"},
+        {"symbol": "AMD", "date": DAY.isoformat(), "outcome": "served"},  # a later run served it
+        {"symbol": "SNDK", "date": DAY.isoformat(), "outcome": "not-newer"},
+        {"symbol": "0700.HK", "date": DAY.isoformat(), "outcome": "ineligible"},
+        {"symbol": "TSLA", "date": "2026-01-02", "outcome": "failed", "detail": "old"},
+    ]
+    log.write_text("\n".join(json.dumps(r) for r in rows) + "\nnot json\n", encoding="utf-8")
+    assert dr.ohlcv_fallback_facts(DAY, str(log)) == {
+        "served": ["AMD", "MSFT"], "not_newer": ["SNDK"], "failed": {"MU": "TimeoutError: exceeded 20s"}}
+    assert dr.ohlcv_fallback_facts(DAY, "") is None
+    assert dr.ohlcv_fallback_facts(DAY, str(tmp_path / "absent.jsonl")) is None
+
+    cfg = config(tmp_path)
+    slot(cfg)
+    monkeypatch.setenv(dr.OHLCV_FALLBACK_LOG_ENV, str(log))
+    monkeypatch.setattr(dr, "closes", lambda *a, stats=None, **k: prices_for("NVDA", "FN"))
+    prompts = []
+    text = dr.review_day(cfg, DAY, send=None, runner=lambda prompt, timeout_s: prompts.append(prompt) or review())
+    assert '"ohlcv_fallback": {"served": ["AMD", "MSFT"]' in prompts[0]
+    assert "⚠️ 行情兜底：Alpaca 补了 AMD、MSFT；补数失败：MU（TimeoutError）" in text
