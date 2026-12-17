@@ -12,9 +12,10 @@ Every stage of every ticker carries a ``provenance``:
 - ``recorded`` — from R1 events, reduced by
   :func:`pipeline.funnel_events.current_outcomes` (the supersession rule);
 - ``reconstructed`` — derived from files by a rule the component itself
-  applies deterministically (a watch member is never collected, a brief
-  below the trigger threshold is never evaluated, a cn decision is never
-  executed …);
+  applies deterministically (a watch member is never collected, an
+  opportunity brief below the trigger threshold is not evaluated unless the
+  slot's rows or events show a catalyst run was chosen for it, a cn decision
+  is never executed …);
 - ``unknown`` — the files show the ticker reached the stage but not why it
   stopped (``code`` is then ``null``): a code is never invented.
 
@@ -576,10 +577,27 @@ class _Slot:
                     _entry("excluded", "not-collected-watch", "watch layer is not collected"),
                 )
 
+    def _catalyst_chosen(self) -> set[str]:
+        """Tickers the slot's own rows/events show the runner chose for a
+        catalyst run. Below the threshold that is a post-catalyst follow-up,
+        which the evaluator had to evaluate: the low score explains no skip."""
+        chosen = {r.ticker for r in (*self.records, *self.superseded) if r.trigger == "catalyst"}
+        for (stage, ticker), result in current_outcomes(self.events).items():
+            if stage not in ("trigger", "decide") or ticker is None:
+                continue
+            # budget-dropped: only a catalyst job is ever dropped, after it triggered.
+            if (stage == "trigger" and result["code"] in ("catalyst", "budget-dropped")) or any(
+                "post-catalyst" in ((e.get("details") or {}).get("flags") or ())
+                for e in result["events"]
+            ):
+                chosen.add(ticker)
+        return chosen
+
     def _evaluate(self) -> None:
         out = self.stages["evaluate"]
         core, opportunity = self._layers()
         threshold = self.thresholds["trigger"]
+        chosen = self._catalyst_chosen()
         for layer, tickers in (("core", core), ("opportunity", opportunity)):
             stop = "info" if layer == "core" else "excluded"
             for ticker in tickers:
@@ -595,11 +613,19 @@ class _Slot:
                     reason = "eval fail — brief withheld" if layer == "core" else "eval fail"
                     out[ticker] = _entry(stop, "fail", reason, score=score)
                 elif layer == "opportunity" and score is not None and score < threshold:
-                    out[ticker] = _entry(
-                        "excluded", "skipped-below-threshold",
-                        f"brief catalyst_score {score:g} < trigger {threshold:g}",
-                        score=score, threshold=threshold,
-                    )
+                    low = f"brief catalyst_score {score:g} < trigger {threshold:g}"
+                    if ticker in chosen:
+                        out[ticker] = _entry(
+                            "info", None,
+                            f"{low}, but chosen for a catalyst run — no revision-bound eval "
+                            "on disk, the cause was not recorded",
+                            UNKNOWN, score=score, threshold=threshold,
+                        )
+                    else:
+                        out[ticker] = _entry(
+                            "excluded", "skipped-below-threshold", low,
+                            score=score, threshold=threshold,
+                        )
                 else:
                     out[ticker] = _entry(
                         "info", None, "no revision-bound eval on disk", UNKNOWN, score=score

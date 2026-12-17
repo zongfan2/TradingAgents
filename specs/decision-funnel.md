@@ -144,7 +144,18 @@ stage is `unknown` exactly when its `code` is null.
   `not-collected-watch`, a brief without a log row is `unknown`; evaluate —
   the revision-bound eval verdict, `skipped-absent` without a same-day
   brief, `skipped-below-threshold` for an opportunity brief under the
-  trigger; trigger — the decision rows (`core`, `core-pair`, `catalyst`,
+  trigger — unless the slot's own rows or events show the runner chose it
+  for a catalyst run anyway (a post-catalyst follow-up, analysis-runner.md
+  "Trigger rules", which the evaluator had to evaluate): a scheduled
+  `catalyst` decision row of the slot (any arm, `ERROR` included), a current
+  `trigger` event `catalyst` or `budget-dropped`, or a current
+  `trigger`/`decide` event flagged `post-catalyst`. The low score then
+  explains nothing, so without a revision-bound verdict the stage is `info`,
+  `unknown` (review of 1f39e99: an eval lost to a component timeout would
+  read as a skip); no verdict or backend attempt is inferred. Limit: the follow-up
+  rule itself is not re-run (its setting is not a slot input), so a
+  follow-up that left none of these traces still reads
+  `skipped-below-threshold`; trigger — the decision rows (`core`, `core-pair`, `catalyst`,
   `macro-fail-feeds-only` from the row's own macro verdict) or, for an
   untriggered opportunity ticker, `no-score` / `eval-fail` /
   `below-threshold` from its same-day brief (otherwise `unknown`: budget

@@ -648,3 +648,109 @@ def test_a_macro_fail_skip_shows_as_its_own_evaluate_code(tmp_path):
                 "not evaluated — macro eval fail, step 6 runs it feeds-only")
     snap = funnel.build_snapshot(config, "us", DAY)
     assert stage(snap, "DDD", "evaluate") == ("info", "macro-eval-fail", "recorded")
+
+
+SKIPPED = ("excluded", "skipped-below-threshold", "reconstructed")
+UNEXPLAINED = ("info", None, "unknown")
+
+
+def seed_low_scorers(config):
+    """Opportunity ORCL and LOWX, both with a score-4 brief and no eval."""
+    write_json(config.pool_dir / "us" / f"{D}.json", {
+        "as_of_date": D, "session": "us", "generated_at": f"{D}T09:30:00Z",
+        "generator": "test", "carried_forward": False, "core": [{"ticker": "AAA"}],
+        "opportunity": [member("ORCL", 7.0, "2026-10-20"), member("LOWX", 7.0, "2026-10-20")],
+        "watch": [], "removed": [],
+    })
+    write_brief(config, "ORCL", 4.0)
+    write_brief(config, "LOWX", 4.0)
+
+
+def orcl_decision(config, arm="brief", decision="HOLD", trigger="catalyst"):
+    write_decision(config, ticker="ORCL", trigger=trigger, arm=arm, decision=decision,
+                   date_iso=D, plan=None, plan_valid=decision != "ERROR", ticker_v="missing")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("arm, decision", [("brief", "HOLD"), ("brief", "ERROR"), ("feeds", "HOLD")])
+def test_a_low_score_does_not_explain_a_followed_up_ticker_without_an_eval(tmp_path, arm, decision):
+    """Finding F1 on 1f39e99: a catalyst decision below the trigger is a
+    post-catalyst follow-up, so a lost eval is unknown — never a skip."""
+    config = make_config(tmp_path)
+    seed_low_scorers(config)
+    assert stage(funnel.build_snapshot(config, "us", DAY), "ORCL", "evaluate") == SKIPPED
+    orcl_decision(config, arm, decision)
+    snap = json.loads(funnel.write_snapshot(config, "us", DAY).read_text(encoding="utf-8"))
+    assert stage(snap, "ORCL", "evaluate") == UNEXPLAINED
+    assert stage(snap, "ORCL", "trigger") == ("passed", "catalyst", "reconstructed")
+    assert ticker_map(snap)["ORCL"]["stop"]["stage"] == "decide"
+    assert stage(snap, "LOWX", "evaluate") == SKIPPED  # no follow-up evidence
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("event, details, expected", [
+    (("trigger", "passed", "catalyst"), {"flags": ["post-catalyst"]}, UNEXPLAINED),
+    (("trigger", "passed", "macro-fail-feeds-only"), {"flags": ["macro-fail", "post-catalyst"]}, UNEXPLAINED),
+    (("trigger", "excluded", "budget-dropped"), {"score": 4.0}, UNEXPLAINED),
+    (("decide", "excluded", "ERROR"), {"flags": ["post-catalyst"]}, UNEXPLAINED),
+    (("decide", "excluded", "ERROR"), {"flags": None}, SKIPPED),
+    (("trigger", "excluded", "below-threshold"), {"score": 4.0, "threshold": 7.0}, SKIPPED),
+])
+def test_follow_up_evidence_from_events_alone(tmp_path, event, details, expected):
+    config = make_config(tmp_path)
+    seed_low_scorers(config)
+    name, outcome, code = event
+    FunnelEvents(config.state_dir, "us", DAY, "analysis_runner").emit(
+        name, "ORCL", outcome, code, "x", **details)
+    snap = funnel.build_snapshot(config, "us", DAY)
+    assert snap["context"]["events"] == 1
+    assert stage(snap, "ORCL", "evaluate") == expected
+    assert stage(snap, "LOWX", "evaluate") == SKIPPED
+
+
+@pytest.mark.unit
+def test_superseded_trigger_events_and_manual_rows_are_no_follow_up_evidence(tmp_path):
+    config = make_config(tmp_path)
+    seed_low_scorers(config)
+    for outcome, code, flags in (("passed", "catalyst", ["post-catalyst"]),
+                                 ("excluded", "below-threshold", [])):
+        FunnelEvents(config.state_dir, "us", DAY, "analysis_runner").emit(
+            "trigger", "ORCL", outcome, code, "x", flags=flags)
+    orcl_decision(config, trigger="manual")
+    assert stage(funnel.build_snapshot(config, "us", DAY), "ORCL", "evaluate") == SKIPPED
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("outcome, code", [
+    ("passed", "pass"), ("excluded", "fail"), ("info", "eval-error"),
+    ("info", "macro-eval-fail"), ("excluded", "skipped-below-threshold"),
+])
+def test_recorded_evaluate_events_decide_a_follow_up_too(tmp_path, outcome, code):
+    config = make_config(tmp_path)
+    seed_low_scorers(config)
+    orcl_decision(config)
+    FunnelEvents(config.state_dir, "us", DAY, "ticker_evaluators").emit(
+        "evaluate", "ORCL", outcome, code, "x")
+    snap = funnel.build_snapshot(config, "us", DAY)
+    assert stage(snap, "ORCL", "evaluate") == (outcome, code, "recorded")
+
+
+@pytest.mark.unit
+def test_files_that_explain_a_follow_up_still_win(tmp_path):
+    """A revision-bound verdict or an absent brief is the answer; an eval of
+    another revision is not."""
+    config = make_config(tmp_path)
+    seed_low_scorers(config)
+    orcl_decision(config)
+
+    def evaluated():
+        return stage(funnel.build_snapshot(config, "us", DAY), "ORCL", "evaluate")
+
+    write_brief(config, "ORCL", 4.0, "warn")
+    assert evaluated() == ("passed", "warn", "reconstructed")
+    write_brief(config, "ORCL", 4.0, "fail")
+    assert evaluated() == ("excluded", "fail", "reconstructed")
+    write_brief(config, "ORCL", 4.0, "pass", tamper=True)
+    assert evaluated() == UNEXPLAINED
+    (config.ticker_brief_dir / "ORCL" / f"{D}.md").unlink()
+    assert evaluated() == ("excluded", "skipped-absent", "reconstructed")
