@@ -26,7 +26,9 @@ Per session slot, from the day's pool file:
   or stale positions snapshot, one dated after the slot, one taken before an
   earlier session's close, or one without a `positions` list proves no
   absence: the ticker runs ("Position state" below — the prompts and this skip
-  share one check). An explicit empty list does prove it.
+  share one check). An explicit empty list does prove it. The HOLD itself must
+  be an opinion: one decided on an `UNKNOWN` position never counts as
+  unchanged.
 - **opportunity**: members whose day's ticker brief has
   `catalyst_score ≥ analysis_trigger_threshold` (default 7.0). Brief absent or
   eval `fail` ⇒ no auto-trigger.
@@ -156,6 +158,13 @@ described. Every US run now states one of three states, read from
   a BUY/SELL result as `HOLD`, keeps the raw `pm_rating` and the Trader's
   plan, and the run line (and its funnel event) carries the flag
   `position-unknown-hold`.
+- Every run given `UNKNOWN` is also marked in the ledger: the runner sets
+  `position_unknown` (ledger contract) from the facts it handed the child, not
+  from the child's flag, which is set only when a BUY/SELL was held back. A
+  HOLD the agents answered themselves on `UNKNOWN` is no opinion either. The
+  marked row stays the ticker's latest decision and the slot's completed run,
+  but a later slot's core skip never relies on it, nor falls back to an older
+  HOLD (specs/llm-cost.md R6).
 - "Dated after the slot" compares `as_of`'s New York date with the slot date,
   so a same-day evening rerun (already the next day in UTC) keeps its
   snapshot, while a backfill of an earlier day can neither trade on today's
@@ -280,4 +289,7 @@ so the hashes describe what the run actually saw, not what is on disk later.
 5. Core skip-unchanged: an explicit empty `positions` list allows the skip, an
    absent one does not, nor does any snapshot whose state is `UNKNOWN` by
    its date; shares or open orders under either class-share spelling run the
-   ticker.
+   ticker. After a slot with an `UNKNOWN` position its HOLD, held back or the
+   agents' own, runs the ticker in the next slot even with a valid empty
+   snapshot, a quiet brief and no price move; a HOLD on a known position there
+   is skipped.

@@ -241,6 +241,13 @@ class DecisionRecord(ContractModel):
     decision: Decision
     plan: TradePlan | None = None
     plan_valid: bool
+    #: The run was given position state UNKNOWN, so its HOLD is no opinion on
+    #: the ticker (ledger contract; absent on older rows = false). Written only
+    #: when true: a row without the bit dumps as it did before the field existed,
+    #: because the funnel snapshot hashes these dumps, old slots' rows included.
+    #: Field-level on purpose: a wrap model serializer turns a nested NaN (an
+    #: invalid plan's conviction) into null, which no longer re-reads.
+    position_unknown: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @field_validator("run_id")
     @classmethod

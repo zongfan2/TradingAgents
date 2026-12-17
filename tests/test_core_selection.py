@@ -94,6 +94,20 @@ def test_unchanged_hold_is_skipped_and_every_doubt_runs():
 
 
 @pytest.mark.unit
+def test_a_hold_on_an_unknown_position_is_the_latest_decision_but_no_opinion():
+    unknown = {"position_unknown": True}
+    rows = [
+        row("AAA", "2026-08-05"), {**row("AAA", "2026-08-06"), **unknown},  # never the older HOLD -> run
+        {**row("BBB", "2026-08-05"), **unknown}, row("BBB", "2026-08-06"),  # a known HOLD since -> skip
+        row("CCC", "2026-08-06"), {**row("CCC", "2026-08-06", n=2), **unknown},  # latest attempt -> run
+        {**row("DDD", "2026-08-06"), "position_unknown": False},            # known -> skip
+        {**row("EEE", "2026-08-06"), **unknown, "decision": "ERROR"}, row("EEE", "2026-08-05"),  # ERROR ignored
+    ]
+    run_, skipped = select(["AAA", "BBB", "CCC", "DDD", "EEE"], rows, snapshot(), score=3.0)
+    assert run_ == ["AAA", "CCC"] and [s[0] for s in skipped] == ["BBB", "DDD", "EEE"]
+
+
+@pytest.mark.unit
 def test_age_counts_trading_days_across_the_weekend():
     # Monday slot, HOLD on the previous Tuesday = 4 trading days -> still skipped;
     # previous Monday = 5 -> runs.

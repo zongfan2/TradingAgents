@@ -94,8 +94,20 @@ validator").
   "decision": "BUY",                         // BUY | SELL | HOLD | ERROR
   "plan": { ...TradePlan... },               // null when decision is HOLD-without-plan or ERROR
   "plan_valid": true
+  // "position_unknown": true                // only when the run was given position state UNKNOWN; absent = false
 }
 ```
+
+`position_unknown` (optional, 2026-12-17; v1 stays compatible) records that the
+run was told the position state `UNKNOWN` (specs/analysis-runner.md "Position
+state"). The runner sets it on every such row, whatever the agents answered: a
+HOLD held back from a BUY/SELL and a HOLD the agents gave themselves both mean
+"no trade could be authorized", not an opinion on the ticker. The field is
+written only when true, so a row without it — every older row, and every row
+with a known position or none claimed (CN/HK) — reads false and dumps exactly
+as before. The row is otherwise an ordinary decision: it is the ticker's latest,
+and it counts as the slot's completed run. One reader acts on the field: the
+core skip never relies on such a HOLD (specs/llm-cost.md R6).
 
 `inputs` entries are null for whatever the run did not consume (feeds arm ⇒
 both briefs null; withheld/absent brief ⇒ null). Combined with the contracts'
@@ -258,6 +270,12 @@ runner checks those closes separately (above).
   (2026-11-29) its own legs exited more shares than it filled — the units
   changed, and legs only ever add fills, so no paper is computed again (a
   block stored open before stays as it was).
+  The entry id carries no `<n>`, so two runs of one ticker and day share it: a
+  same-day rerun that closes the first run's position also executed live and
+  carries the same `paper` block. It is one trade: the daily review counts it
+  once, on the run whose live `submitted` row placed the entry
+  (specs/daily-review.md `closed_paper`). The A/B paper column below stays a
+  per-row sum.
 - **Return anchor (no lookahead, no off-by-one)**: `d0` = the first regular-
   session close **at or after `decided_at`** in the ticker's own price
   calendar (a cn run finishing after the 09:30 open anchors to that same

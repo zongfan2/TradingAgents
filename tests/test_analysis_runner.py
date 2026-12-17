@@ -1581,6 +1581,67 @@ def test_a_trade_held_back_for_an_unknown_position_is_flagged(tmp_path):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(("as_of", "held_back", "unknown"), [
+    (None, True, True),                      # no snapshot: a BUY held back
+    (None, False, True),                     # ...and the agents' own HOLD
+    ("2026-08-05T12:00:00Z", True, True),    # stale
+    ("2026-08-05T12:00:00Z", False, True),
+    ("2026-08-07T05:00:00Z", False, False),  # a HOLD on a known FLAT position
+])
+def test_a_hold_on_an_unknown_position_never_skips_the_next_slots_core_run(tmp_path, as_of, held_back, unknown):
+    config = make_config(tmp_path)
+    write_pool(config, "us", SLOT, core=("AAA",))
+    if as_of is not None:
+        config.ledger_dir.mkdir(parents=True, exist_ok=True)
+        (config.ledger_dir / ar.POSITIONS_NAME).write_text(
+            json.dumps({"as_of": as_of, "equity": 100_000.0, "positions": []}), encoding="utf-8")
+
+    class HoldChild(FakeChild):
+        def __call__(self, spec, timeout):
+            result = super().__call__(spec, timeout)
+            result.payload["position_unknown_hold"] = held_back
+            return result
+
+    child = HoldChild(plans={"AAA": VALID_PLAN if held_back else None}, decisions={"AAA": "HOLD"})
+    _, (line,) = run(config, make_resolvers(None), child)
+    (row,) = ar.read_decision_rows(config.ledger_dir)
+    assert row["decision"] == "HOLD" and row.get("position_unknown", False) is unknown
+    assert ("position-unknown-hold" in (line["flags"] or [])) is held_back  # the child's flag is unchanged
+    # The marked row is still the slot's completed run.
+    outcome, _ = run(config, make_resolvers(None), child)
+    assert outcome.summary["skipped"] == ["AAA"] and len(child.specs) == 1
+
+    monday = date(2026, 8, 10)  # a valid empty snapshot, a quiet brief, no price move
+
+    def core_runs(rows):
+        return ar.select_core_runs(
+            ["AAA"], session="us", slot_date=monday, settings=ar.RunnerSettings(core_skip_unchanged=True),
+            decision_rows=rows,
+            positions=_snapshot().model_copy(update={"as_of": datetime(2026, 8, 10, 5, 0, tzinfo=timezone.utc)}),
+            inspect_ticker=lambda t: ar.BriefInfo("pass", catalyst_score=3.0, brief_date=monday),
+            price_move=lambda *_: (0.0, 0.0),
+        )[0]
+
+    older = {key: value for key, value in row.items() if key != "position_unknown"}
+    older.update(run_id="2026-08-06-us-AAA-brief-1", date="2026-08-06")
+    assert core_runs([older]) == []  # an unmarked HOLD skips, as before
+    assert core_runs([older, row]) == (["AAA"] if unknown else [])
+
+
+@pytest.mark.unit
+def test_every_run_given_an_unknown_position_is_marked_and_no_other(tmp_path):
+    config = make_config(tmp_path)  # no snapshot
+    write_pool(config, "us", SLOT, core=("AAA", "BAD"))
+    run(config, make_resolvers(None), FakeChild(fail=("BAD",)),
+        settings=ar.RunnerSettings(ab_pairing="paired", ab_core_pairs_per_slot=2))
+    records = read_records(config)
+    assert len(records) == 4 and all(r.position_unknown for r in records)  # both arms, BUY and ERROR too
+    write_pool(config, "cn", SLOT, core=("0700.HK",))
+    run(config, make_resolvers(None), FakeChild(), session="cn")  # no position claim for CN/HK
+    assert [r.position_unknown for r in read_records(config) if r.session == "cn"] == [False]
+
+
+@pytest.mark.unit
 def test_a_buy_without_price_reference_is_invalid(tmp_path):
     """The default fetcher answers (None, None) on any doubt: fail closed."""
     config = make_config(tmp_path)

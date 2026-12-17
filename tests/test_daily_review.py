@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 
 from pipeline import daily_review as dr
-from tests.test_execution_adapter import BUY_PLAN, write_decision
+from tests.test_execution_adapter import BUY_PLAN, SELL_PLAN, write_decision
 from tests.test_research_digest import (
     DAY,
     book,
@@ -1514,6 +1514,48 @@ def test_closed_paper_trades_are_counted_once_on_their_own_entry(tmp_path):
     assert "已平仓纸面交易：2 笔｜毛胜率 50.0%（1/2）｜盈利单平均 +10.00%｜全部平均 +3.50%" in text
     assert "3 笔缺入场成交，未计入" in text
     assert dr.closed_paper(cfg, DAY + timedelta(days=1))["n"] == 4  # LATER and FUTURE are known the next day
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("sell_first", [False, True])
+def test_a_same_day_buy_and_its_forced_sell_are_one_closed_trade(tmp_path, sell_first):
+    """Brief-1 buys, a forced brief-2 sells the same day: settle gives both runs
+    the same closed paper; the trade is the run's that submitted the entry."""
+    from pipeline import settle
+    from pipeline.execution_adapter import load_decision_records
+
+    cfg = config(tmp_path)
+    iso = "2026-11-02"
+    for n, plan in ((1, BUY_PLAN), (2, SELL_PLAN)):
+        write_decision(cfg, ticker="AAA", n=n, plan=plan, date_iso=iso)
+    base = {"session": "us", "ticker": "AAA", "dry_run": False}
+    entry_row = {**base, "run_id": f"{iso}-us-AAA-brief-1", "client_order_id": f"{iso}-us-AAA-entry"}
+    close_row = {**base, "run_id": f"{iso}-us-AAA-brief-2", "client_order_id": f"{iso}-us-AAA-close-1"}
+    fill = {"kind": "refresh", "broker_status": "filled", "filled_qty": 10}
+    entry_fill = {**entry_row, **fill, "written_at": f"{iso}T15:00:00Z", "filled_avg_price": 100.0}
+    orders = [{**entry_row, "kind": "submitted", "written_at": f"{iso}T14:45:00Z"}, entry_fill,
+              {**close_row, "kind": "submitted", "written_at": f"{iso}T17:00:00Z"},
+              {**close_row, **fill, "written_at": f"{iso}T17:05:00Z", "filled_avg_price": 110.0}]
+    papers = [settle.compute_paper(record, orders) for record in load_decision_records(cfg.ledger_dir)]
+    assert len(papers) == 2 and papers[0] == papers[1]
+    assert papers[0].closed and papers[0].realized_pnl == pytest.approx(100.0)
+    buy, sell = ({"run_id": f"{iso}-us-AAA-brief-{n}", "settled_at": "2026-11-03T10:00:00Z",
+                  "paper": paper.model_dump(mode="json")} for n, paper in enumerate(papers, 1))
+
+    def closed(outcome_rows, order_rows):
+        for name, rows in (("outcomes", outcome_rows), ("orders", order_rows)):
+            (cfg.ledger_dir / f"{name}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        facts = dr.closed_paper(cfg, DAY)
+        return facts["n"], facts["mean_return_pct"], facts["excluded"]
+
+    both = [sell, buy] if sell_first else [buy, sell]
+    assert closed(both, orders) == (1, 10.0, 0)
+    # Truly missing stays reported, once per entry: the entry's fill, its
+    # owner's outcome (the rerun's copy is never counted in its place), or any
+    # live entry at all.
+    assert closed(both, [row for row in orders if row is not entry_fill]) == (0, None, 1)
+    assert closed([sell], orders) == (0, None, 1)
+    assert closed(both, orders[2:]) == (0, None, 1)
 
 
 @pytest.mark.unit

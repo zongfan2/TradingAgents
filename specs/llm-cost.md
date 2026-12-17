@@ -157,7 +157,12 @@ caches common prefixes automatically. Behavior is otherwise unchanged
   its latest scheduled brief-arm decision (manual and ERROR rows
   ignored, latest attempt wins) is a HOLD at most 4 trading days old
   (weekdays since it, slot day included — so every core ticker gets a full
-  run at least weekly); it has no scheduled row today yet (a same-day rerun
+  run at least weekly) **and was decided on a known position**: a row with the
+  ledger's `position_unknown` (a HOLD only because the position state was
+  `UNKNOWN`, whether held back or answered by the agents) is still the latest
+  decision but authorizes no skip, and an older HOLD behind it is not used
+  instead — the ticker runs (rows without the field keep their old meaning);
+  it has no scheduled row today yet (a same-day rerun
   is left to the already-done rule); today's brief exists, its eval is
   `pass`/`warn` and its catalyst score is below the trigger threshold (no
   brief, no score or a failed/missing eval is doubt; so is an earlier day's

@@ -99,7 +99,7 @@ from pipeline.llm_usage import (
     month_spend,
     remaining_balance,
 )
-from pipeline.run_one import REPAIR_PROMPT, RESULT_SENTINEL, USAGE_SENTINEL
+from pipeline.run_one import REPAIR_PROMPT, RESULT_SENTINEL, USAGE_SENTINEL, position_unknown
 
 logger = logging.getLogger("pipeline.analysis_runner")
 
@@ -1131,7 +1131,9 @@ def select_core_runs(
     - ``core-unchanged`` (opt-in): every condition holds — a fresh positions
       snapshot shows no position in it; it has no scheduled row today yet;
       its latest scheduled brief-arm decision is a HOLD at most
-      ``CORE_UNCHANGED_MAX_AGE`` trading days old; today's brief exists, its
+      ``CORE_UNCHANGED_MAX_AGE`` trading days old, decided on a known position
+      (a ``position_unknown`` row is no opinion: it runs the ticker, and no
+      older HOLD stands in for it); today's brief exists, its
       eval is ``pass``/``warn`` and its catalyst score is below the trigger
       threshold; and its price has not moved since that HOLD (no session
       at or beyond ``CORE_MOVE_SESSION_PCT``, total below
@@ -1187,6 +1189,7 @@ def select_core_runs(
             or ticker in decided_today
             or row is None
             or row.get("decision") != "HOLD"
+            or row.get("position_unknown")
         ):
             run.append(ticker)
             continue
@@ -2010,6 +2013,9 @@ def _run_job_impl(
             "decision": decision,
             "plan": plan_dict,
             "plan_valid": plan_valid,
+            # From the facts given to the child, not its own flag: a HOLD the
+            # agents answered themselves on UNKNOWN is no opinion either.
+            "position_unknown": position_unknown(context),
         }
         record: DecisionRecord | None = None
         try:

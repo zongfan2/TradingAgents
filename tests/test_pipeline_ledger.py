@@ -304,6 +304,22 @@ def test_decision_record_lenient_parse_warns_on_unknown_field(caplog):
     assert "experimental_note" in caplog.text
 
 
+@pytest.mark.unit
+def test_position_unknown_is_written_only_when_true():
+    """An older row reads false and dumps unchanged (the funnel snapshot hashes
+    these dumps); a marked row keeps the bit through a write and a read."""
+    old = ledger.DecisionRecord.parse_lenient(decision_dict())
+    known = ledger.DecisionRecord.model_validate(decision_dict(position_unknown=False))
+    assert old.position_unknown is False and known == old
+    for record in (old, known):
+        assert "position_unknown" not in record.model_dump(mode="json", by_alias=True)
+        assert set(record.model_dump(mode="json")) == set(decision_dict())
+    marked = ledger.DecisionRecord.model_validate(decision_dict(position_unknown=True))
+    dumped = marked.model_dump(mode="json")
+    assert dumped == {**old.model_dump(mode="json"), "position_unknown": True}
+    assert ledger.DecisionRecord.model_validate(dumped) == marked
+
+
 def order_dict(**overrides):
     data = {
         "run_id": "2026-08-03-us-NVDA-brief-1",

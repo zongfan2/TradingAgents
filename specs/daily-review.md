@@ -174,8 +174,11 @@ prompt):
   row, outside `n`); `feeds_only` (names with only a feeds decision, outside
   every other count). Null when the ledger cannot be read;
 - `closed_paper` (2026-12-17): the paper trades recorded closed by the
-  **latest settlement** up to the day, one per
-  `run_id` whose latest outcome row has `paper.closed`. Settlement runs at the
+  **latest settlement** up to the day, one per entry order id among the runs
+  whose latest outcome row has `paper.closed`. Two runs of one ticker and day
+  share that id, and settle gives both the same closed `paper` (a BUY closed by
+  a forced rerun's SELL): the trade counts once, on the run that submitted the
+  entry, and the other run's copy is ignored whatever the row order. Settlement runs at the
   start of a slot, so a trade that exits during the day is normally recorded
   only by the next slot's: **today's exits may be missing**, with `n` 0 too.
   The prompt and the message line both say so, and the prompt sends the model
@@ -185,7 +188,8 @@ prompt):
   bracket-leg row is never the entry). Rows settled or written after the day
   are ignored, so a late review never reads the future. Gives `n`, `wins`,
   `win_rate_pct`, `mean_win_pct`, `mean_return_pct` (all closed trades, gross
-  of costs) and `excluded` (closed, but without a usable entry fill). No
+  of costs) and `excluded` (closed, but without a usable entry fill, or with no
+  closed outcome on the run that submitted the entry; once per entry id). No
   closed trade: `n` 0 and null rates; losers only: rate 0 and a null mean
   win; a ledger that cannot be read: null. The message shows this and the
   funnel as one line each. The prompt keeps the three apart and, while the

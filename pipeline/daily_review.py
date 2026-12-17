@@ -729,8 +729,10 @@ def return_stats(returns: list[float]) -> dict:
 
 def closed_paper(config: PipelineConfig, day: date) -> dict | None:
     """Gross returns of the paper trades the latest settlement up to ``day``
-    recorded closed, one per run, on the filled notional of the run's own live
-    entry; None when the ledger cannot be read. An exit of ``day`` itself is
+    recorded closed, one per entry order id, on the filled notional of the live
+    entry of the run that submitted it (a same-day rerun that closed it shares
+    the id and settles with the same ``paper``: a copy, not a trade); None when
+    the ledger cannot be read. An exit of ``day`` itself is
     normally settled by the next slot, so it may be missing: readers must be
     told. Rows are cut at the day, not at ``settled_at``: settle
     stamps its start, before the refresh that writes the fills it reads."""
@@ -746,17 +748,19 @@ def closed_paper(config: PipelineConfig, day: date) -> dict | None:
         return [r for r in rows if (at := _ny_date(r.get(stamp))) is not None and at <= day]
 
     states = latest_live_states(by_day(orders, "written_at"))
-    returns, excluded = [], 0
+    closed: dict[str, dict[str, dict]] = defaultdict(dict)  # entry id -> run_id -> its closed paper
     for run_id, outcome in latest_outcomes(by_day(outcomes, "settled_at")).items():
         paper = outcome.get("paper")
-        if not isinstance(paper, dict) or paper.get("closed") is not True:
-            continue
-        # The entry's own id: its bracket legs are ``<entry id>-stop|-target``.
-        entry = states.get(run_id.rsplit("-", 2)[0] + "-entry") or {}
+        if isinstance(paper, dict) and paper.get("closed") is True:
+            # The entry's own id: its bracket legs are ``<entry id>-stop|-target``.
+            closed[run_id.rsplit("-", 2)[0] + "-entry"][run_id] = paper
+    returns, excluded = [], 0
+    for entry_id, papers in closed.items():
+        entry = states.get(entry_id) or {}
         submitted, latest = entry.get("submitted") or {}, entry.get("latest") or {}
-        values = (paper.get("realized_pnl"), latest.get("filled_avg_price"), latest.get("filled_qty"))
-        if (submitted.get("run_id") != run_id
-                or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in values)
+        owned = papers.get(str(submitted.get("run_id"))) or {}  # never another run's copy
+        values = (owned.get("realized_pnl"), latest.get("filled_avg_price"), latest.get("filled_qty"))
+        if (not all(isinstance(v, (int, float)) and math.isfinite(v) for v in values)
                 or values[1] <= 0 or values[2] <= 0):
             excluded += 1
             continue

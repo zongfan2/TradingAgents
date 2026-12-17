@@ -423,7 +423,9 @@ makes cn slots catalyst-only (core tickers carry funnel code
 ticker whose last HOLD is ≤ 4 trading days old when nothing changed (no
 position, no catalyst ≥ trigger, and no price move since that HOLD: no
 session ≥ 5 %, total < 8 %) — funnel code `core-unchanged`; every core
-ticker still gets a full run at least weekly. Unknown price data (a
+ticker still gets a full run at least weekly. A HOLD given while the position
+state was `UNKNOWN` (ledger `position_unknown`) never counts, so the slot after
+a missing or stale positions snapshot runs those names. Unknown price data (a
 yfinance failure, a stale tape, a gap, a split) runs the ticker, so a
 data outage or a holiday raises core run volume. A session outside
 `TRADINGAGENTS_CORE_ANALYSIS_SESSIONS` also collects and evaluates no core
