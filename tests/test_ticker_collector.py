@@ -428,7 +428,12 @@ def test_a_formatting_variant_of_the_final_impact_is_written_canonically(dirs, l
     "**Impact**:bullish—tight spacing.",
     "**Impact**: mixed - a hyphen the validator accepts.",
     f"**Impact**: bearish — {REASON}",
+    "**Impact**:mixed–tight en dash.",
+    "**Impact**: bullish -- a double dash.",
+    "**Impact**: bullish — -2% margin is priced in - a post-print re-rating follows.",
     "**Impact**: bullish — the read is mixed: guide up, margin down; net impact: positive.",
+    "**Impact**: bullish — the read is mixed: better deliveries, softer margins.",
+    "**Impact**: bullish — mixed margins are priced in; bearish positioning helps.",
     f"**Impact**: mixed — {REASON}\n\n**Impact**: mixed — {REASON}",  # MU 2026-11-30: one read, repeated
 ])
 def test_a_line_the_validator_accepts_is_never_touched(dirs, ending):
@@ -514,10 +519,41 @@ def test_two_bad_final_impacts_fail_visibly_and_write_nothing(dirs):
 
 NO_REASON_ERROR = "the final Impact line has no real reason"
 MULTIPLE_ERROR = "brief has multiple different Impact lines"
+COMPOUND_ERROR = "the final Impact line joins its direction to another word"
+SECOND_VERDICT_ERROR = "the final Impact line gives a second verdict"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ending", [
+    "Impact: bullish-mixed — guide up, margin down.",
+    "**Impact:** Bullish-bearish — undecided.",
+    "**Impact**: **bullish**-leaning on the guide.",
+    "Impact: bullish — mixed — guide up, margin down.",
+    "**Impact:** bullish — good. Impact: mixed — downside.",
+    "Impact: bullish — guide - mixed - margin.",  # rewritten first, then rejected
+])
+def test_a_variant_with_a_compound_or_second_direction_is_never_written(dirs, ending):
+    brief_dir, pool_dir = dirs
+    summary, fake = collect_amd(pool_dir, brief_ending(ending), brief_ending(ending))
+    assert (summary.written, len(summary.failed), len(fake.calls)) == (0, 1, 2)
+    assert all_files(brief_dir) == ["collector.log"]
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(("ending", "error"), [
+    ("**Impact**: bullish-mixed — guide up, margin down.", COMPOUND_ERROR),
+    ("**Impact**: bullish-bearish — undecided.", COMPOUND_ERROR),
+    ("**Impact**: bullish-leaning on the guide.", COMPOUND_ERROR),
+    ("**Impact**: bullish- a hyphen spaced on one side.", COMPOUND_ERROR),
+    ("**Impact**: bullish -a hyphen spaced on one side.", COMPOUND_ERROR),
+    ("**Impact**: bullish — mixed — guide up, margin down.", SECOND_VERDICT_ERROR),
+    ("**Impact**:bullish—mixed—guide up, margin down.", SECOND_VERDICT_ERROR),
+    ("**Impact**: bullish - **Mixed** - guide up, margin down.", SECOND_VERDICT_ERROR),
+    ("**Impact**: bullish — mixed-bearish — guide up, margin down.", SECOND_VERDICT_ERROR),
+    ("**Impact**: bullish — mixed.", SECOND_VERDICT_ERROR),
+    ("**Impact**: bullish — good. Impact: mixed — downside.", SECOND_VERDICT_ERROR),
+    ("**Impact**: bullish — good. **Impact**: mixed on the downside.", SECOND_VERDICT_ERROR),
+    ("**Impact**: bullish — guide; bearish — caution.", SECOND_VERDICT_ERROR),
     ("**Impact**: bullish — <one-line rationale>", NO_REASON_ERROR),
     ("**Impact**: bullish -- <one-line rationale>", NO_REASON_ERROR),
     ("**Impact**: mixed — TBD", NO_REASON_ERROR),

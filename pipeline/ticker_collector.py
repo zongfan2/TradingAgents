@@ -536,6 +536,21 @@ _IMPACT_AMBIGUOUS_RE = re.compile(
     rf"\bimpact[*_]*\s*[:：]|^\W*(?:{_DIRECTIONS})\b|\b(?:{_DIRECTIONS})\b[*_]*\s*[—–:：|/]",
     re.IGNORECASE,
 )
+#: Right after a contract-form line's direction: a single ASCII hyphen without
+#: whitespace on both sides joins a compound (``bullish-mixed``), which the
+#: shared rule reads as ``bullish``. ``--`` is a dash.
+_COMPOUND_DIRECTION_RE = re.compile(r"-(?!-)|\s+-(?![\s-])")
+#: In a contract-form line's reason: an Impact label naming a direction, or a
+#: direction that opens a clause and is all of it or takes its own separator
+#: (``; bearish — …``). Narrower than the rewrite's guard above: prose such as
+#: "the read is mixed: …" stays valid.
+_SECOND_VERDICT_RE = re.compile(
+    rf"\bimpact[*_]*\s*[:：][\s*_]*(?:{_DIRECTIONS})\b"
+    r"|(?:^|[.;!?。；！？—–|]|--|\s-\s)[\s*_]*"
+    rf"(?:{_DIRECTIONS})(?:[-/|](?:{_DIRECTIONS}))*[*_]*"
+    r"(?:\s*(?:$|[.;!?。；！？—–:：|]|--)|\s+-\s)",
+    re.IGNORECASE,
+)
 _PLACEHOLDER_RATIONALES = frozenset({
     "one-line rationale", "one line rationale", "one-sentence reason", "your one-sentence reason",
     "your reason", "rationale", "reason", "tbd", "todo", "n/a", "none",
@@ -585,18 +600,31 @@ def _prepare(raw: str) -> str:
 
 def _impact_errors(text: str) -> list[str]:
     """R4 checks the shared validator does not make: a contract-form final
-    line whose reason is only a placeholder, and Impact-label lines that
-    differ from each other (exact repeats are one read). The messages are
-    fixed text: they reach the logs, so they never quote the brief."""
+    line with a compound direction, a second verdict or only a placeholder
+    for a reason, and Impact-label lines that differ from each other (exact
+    repeats are one read). The messages are fixed text: they reach the logs,
+    so they never quote the brief."""
     lines = [line.strip() for line in split_frontmatter(text)[1].splitlines() if line.strip()]
     errors: list[str] = []
     final = _IMPACT_RE.match(lines[-1]) if lines else None
-    # The match ends on the reason's first character; "--" leaves a dash there.
-    if final and _is_placeholder(lines[-1][final.end() - 1 :].lstrip("—–- ")):
-        errors.append(
-            "the final Impact line has no real reason — replace the placeholder "
-            "with one real sentence"
-        )
+    if final:
+        # The match ends on the reason's first character; "--" leaves a dash there.
+        reason = lines[-1][final.end() - 1 :].lstrip("—–- ")
+        if _COMPOUND_DIRECTION_RE.match(lines[-1][final.end(1) :]):
+            errors.append(
+                "the final Impact line joins its direction to another word with a hyphen "
+                "— use exactly one direction, then a spaced em dash"
+            )
+        elif _SECOND_VERDICT_RE.search(reason):
+            errors.append(
+                "the final Impact line gives a second verdict — keep one direction "
+                "and put any nuance in the reason's prose"
+            )
+        elif _is_placeholder(reason):
+            errors.append(
+                "the final Impact line has no real reason — replace the placeholder "
+                "with one real sentence"
+            )
     if len({line for line in lines if _IMPACT_LABEL_LINE_RE.match(line)}) > 1:
         errors.append(
             "brief has multiple different Impact lines — keep only one, as the last line"
