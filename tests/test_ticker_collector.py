@@ -428,6 +428,8 @@ def test_a_formatting_variant_of_the_final_impact_is_written_canonically(dirs, l
     "**Impact**:bullish—tight spacing.",
     "**Impact**: mixed - a hyphen the validator accepts.",
     f"**Impact**: bearish — {REASON}",
+    "**Impact**: bullish — the read is mixed: guide up, margin down; net impact: positive.",
+    f"**Impact**: mixed — {REASON}\n\n**Impact**: mixed — {REASON}",  # MU 2026-11-30: one read, repeated
 ])
 def test_a_line_the_validator_accepts_is_never_touched(dirs, ending):
     brief_dir, pool_dir = dirs
@@ -508,6 +510,39 @@ def test_two_bad_final_impacts_fail_visibly_and_write_nothing(dirs):
     assert "must end with a final" in failed.reason
     assert all_files(brief_dir) == ["collector.log"]
     assert f"{DATE} | us | AMD | - | - | failed" in collector_log(brief_dir)
+
+
+NO_REASON_ERROR = "the final Impact line has no real reason"
+MULTIPLE_ERROR = "brief has multiple different Impact lines"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("ending", "error"), [
+    ("**Impact**: bullish — <one-line rationale>", NO_REASON_ERROR),
+    ("**Impact**: bullish -- <one-line rationale>", NO_REASON_ERROR),
+    ("**Impact**: mixed — TBD", NO_REASON_ERROR),
+    ("**Impact**: bullish — ...", NO_REASON_ERROR),
+    (f"**Impact**: mixed — {REASON}\n\n{IMPACT_LINE}", MULTIPLE_ERROR),
+    (f"**Impact:** **Mixed** — {REASON}\n\n{IMPACT_LINE}", MULTIPLE_ERROR),
+    (f"- Impact: mixed — {REASON}\n\n{IMPACT_LINE}", MULTIPLE_ERROR),
+])
+def test_a_canonical_last_line_does_not_hide_a_missing_or_conflicting_read(dirs, caplog, ending, error):
+    brief_dir, pool_dir = dirs
+    bad = brief_ending(ending)
+    briefs.parse_ticker_brief(bad)  # the shared validator accepts it
+    with caplog.at_level("INFO"):
+        summary, fake = collect_amd(pool_dir, bad, bad)
+    assert (summary.written, len(fake.calls)) == (0, 2)
+    (failed,) = summary.failed
+    assert failed.reason.startswith("validation failed after retry") and error in failed.reason
+    for logged in (failed.reason, caplog.text, collector_log(brief_dir)):
+        assert REASON not in logged and "<one-line" not in logged
+    assert all_files(brief_dir) == ["collector.log"]
+
+    summary, fake = collect_amd(pool_dir, bad, brief_ending(IMPACT_LINE))
+    assert (summary.written, summary.outcomes[0].attempts) == (1, 2)
+    assert f"- {error}" in fake.prompts_for("AMD")[1]
+    assert (brief_dir / "AMD" / f"{DATE}.md").read_text(encoding="utf-8") == brief_ending(IMPACT_LINE)
 
 
 @pytest.mark.unit

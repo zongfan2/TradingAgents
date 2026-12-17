@@ -61,6 +61,16 @@ state is created or deleted anywhere.
     never infers or defaults a direction, never moves a line, and makes no
     extra backend call. The shared validator and the macro collector are
     unchanged.
+  - The collector's own validation, on each attempt, also rejects two briefs
+    the shared validator accepts: a final line in the contract's form whose
+    reason is only a placeholder (`**Impact**: bullish — <one-line
+    rationale>`, `TBD`, `...`), and a brief with Impact-label lines that
+    differ from each other, wherever they stand (`**Impact**: mixed — …`
+    above a final `**Impact**: bullish — …`). Exact repeats of one line carry
+    one read and stay valid (MU's 2026-11-30 brief). The reason's prose is
+    not judged: "the read is mixed: …" inside a real reason is valid. The
+    errors name the problem and never quote the brief. Only new collections
+    are checked; existing files are neither re-validated nor changed.
 - **R5 — Atomic + idempotent**: per-ticker temp+rename; existing same-day
   brief ⇒ skip unless `--force`.
 - **R6 — Partial success is success**: exit 0 when ≥ 1 requested brief was
@@ -96,5 +106,6 @@ job window's remainder, capped by the aggregate deadline.
 5. A final Impact line in one of R4's listed variants is written in the
    contract's form without a retry, on either attempt, and a `mixed` one still
    blocks the BUY downstream (execution-adapter S8c); an ambiguous, incomplete
-   or missing one gets the single retry, then fails visibly with nothing
-   written; a brief already in the contract's form is written byte for byte.
+   or missing one — a placeholder reason or differing Impact lines included —
+   gets the single retry, then fails visibly with nothing written; a brief
+   already in the contract's form is written byte for byte.

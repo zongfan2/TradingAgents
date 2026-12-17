@@ -583,17 +583,40 @@ def _prepare(raw: str) -> str:
     return normalize_final_impact(reconcile_sources_count(raw))
 
 
+def _impact_errors(text: str) -> list[str]:
+    """R4 checks the shared validator does not make: a contract-form final
+    line whose reason is only a placeholder, and Impact-label lines that
+    differ from each other (exact repeats are one read). The messages are
+    fixed text: they reach the logs, so they never quote the brief."""
+    lines = [line.strip() for line in split_frontmatter(text)[1].splitlines() if line.strip()]
+    errors: list[str] = []
+    final = _IMPACT_RE.match(lines[-1]) if lines else None
+    # The match ends on the reason's first character; "--" leaves a dash there.
+    if final and _is_placeholder(lines[-1][final.end() - 1 :].lstrip("—–- ")):
+        errors.append(
+            "the final Impact line has no real reason — replace the placeholder "
+            "with one real sentence"
+        )
+    if len({line for line in lines if _IMPACT_LABEL_LINE_RE.match(line)}) > 1:
+        errors.append(
+            "brief has multiple different Impact lines — keep only one, as the last line"
+        )
+    return errors
+
+
 def _validate(text: str, target: Path, generator: str) -> TickerBriefMeta:
     """Full collector-mode validation (R4): the ticker contract's hard
-    requirements, the word-bound quality gate, the generator match, and the
-    filename/directory cross-check — all errors merged into one
-    :class:`ContractError` so the retry prompt sees the complete list."""
+    requirements, the word-bound quality gate, the generator match, the
+    collector's own Impact checks, and the filename/directory cross-check —
+    all errors merged into one :class:`ContractError` so the retry prompt
+    sees the complete list."""
     errors: list[str] = []
     meta: TickerBriefMeta | None = None
     try:
         meta, _body = parse_ticker_brief(text, expected_generator=generator)
     except ContractError as exc:
         errors.extend(exc.errors)
+    errors.extend(_impact_errors(text))
     if meta is not None:
         try:
             validate_ticker_brief_path(target, meta)
