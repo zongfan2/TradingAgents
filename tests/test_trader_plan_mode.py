@@ -5,8 +5,8 @@ nor ``position_context`` set (they are NOT in ``DEFAULT_CONFIG``), the node
 must behave exactly as before — structured TraderProposal path, byte-identical
 prompt. That no-regression is pinned here; plan mode itself must emit the
 fenced-TradePlan instructions, include the market analyst's report for level
-anchoring, and inject the position block with the contract's maintain
-semantics only when a position context is supplied.
+anchoring, and inject the position block — with the contract's maintain
+semantics for a held ticker — only when a position context is supplied.
 """
 
 from __future__ import annotations
@@ -136,7 +136,9 @@ def test_plan_mode_injects_position_block_with_maintain_semantics():
     set_config(
         {
             "trade_plan_emit": True,
-            "position_context": "- qty: 12\n- avg_entry: 283.6\n- unrealized_pl: 114.7",
+            "position_context": (
+                "Position state: LONG\n- qty: 12\n- avg_entry: 283.6\n- unrealized_pl: 114.7"
+            ),
         }
     )
     captured = {}

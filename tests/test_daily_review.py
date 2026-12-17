@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 
 from pipeline import daily_review as dr
-from tests.test_execution_adapter import BUY_PLAN
+from tests.test_execution_adapter import BUY_PLAN, write_decision
 from tests.test_research_digest import (
     DAY,
     book,
@@ -1442,3 +1442,110 @@ def test_a_failure_detail_naming_a_host_reaches_the_review_as_its_class_only(tmp
     facts = dr.ohlcv_fallback_facts(DAY, str(log))
     assert facts["failed"] == {"AMD": "unknown", "MU": "ConnectionError"}
     assert not rd._DOMAIN.search(json.dumps(facts))
+
+
+@pytest.mark.unit
+def test_the_trader_pm_funnel_counts_the_days_scheduled_brief_decisions(tmp_path):
+    cfg = config(tmp_path)
+    iso = DAY.isoformat()
+    paired = decided(cfg, "AAA", "BUY", "Overweight")
+    paired["events"] = [{"code": "HOLD", "details": {"arm": "feeds", "run_id": f"{iso}-us-AAA-feeds-1",
+                                                     "pm_rating": "Hold"}},
+                        {"code": "BUY", "details": paired["details"]}]
+    write_decision(cfg, ticker="AAA", arm="feeds", plan=None, date_iso=iso)
+    write_decision(cfg, ticker="FFF", arm="feeds", date_iso=iso)
+    write_decision(cfg, ticker="GGG", plan=None, date_iso=iso)  # no decide event: its rating is unread
+    write_decision(cfg, ticker="III", trigger="manual", date_iso=iso)
+    write_decision(cfg, ticker="OLD", date_iso="2026-11-03")
+    write_slot(cfg, briefs={}, tickers=[
+        entry("AAA", decide=paired),
+        entry("BBB", decide=decided(cfg, "BBB", "BUY", "Buy", plan={**BUY_PLAN, "action": "HOLD"})),
+        entry("CCC", decide=decided(cfg, "CCC", "HOLD", "Hold")),  # the Trader's plan says BUY
+        entry("DDD", decide=decided(cfg, "DDD", "BUY", "Overweight", plan_valid=False)),
+        entry("EEE", decide=decided(cfg, "EEE", "ERROR", None, plan=None)),
+        entry("FFF", decide=stage("BUY", arm="feeds", pm_rating="Buy", run_id=f"{iso}-us-FFF-feeds-1")),
+        entry("HHH", decide=stage("ERROR", arm="brief", run_id=None)),  # its ledger append failed
+        {"ticker": "JUNK", "stages": {"decide": {"code": "BUY", "details": 1, "events": 3}}}])
+    funnel = dr.trader_pm_funnel(cfg, DAY)
+    assert funnel == {"n": 6, "pm_buy": 3, "trader_buy": 3, "both_buy_valid": 1, "mismatch": 2, "plan_invalid": 1,
+                      "errors": 1, "incomplete": 1, "unlinked": 1, "feeds_only": 1}
+    text = dr.render(DAY, {"date": iso, "trader_pm_funnel": funnel}, None)
+    assert ("今日 Trader/PM（美股定时简报组 6 只）：PM 看多 3｜Trader BUY 3｜双方 BUY 且计划有效 1（未过闸门）｜不一致 2"
+            "｜计划无效 1｜出错 1｜记录不全 2；另有仅 feeds 组 1 只") in text
+    path = cfg.ledger_dir / "decisions.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    rows[0]["decided_at"] = "2026-11-05T13:00:00Z"  # AAA decided after the day
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    assert dr.trader_pm_funnel(cfg, DAY)["both_buy_valid"] == 0
+
+
+def _trade(cfg, ticker, pnl, *, closed=True, dry_run=False, filled_at="2026-11-02T15:00:00Z",
+           settled_at="2026-11-04T10:00:00Z"):
+    """An entry of 10 shares at 100 with its filled target leg, and the run's outcome."""
+    entry_id = f"2026-11-02-us-{ticker}-entry"
+    base = {"run_id": f"2026-11-02-us-{ticker}-brief-1", "session": "us", "ticker": ticker, "dry_run": dry_run}
+    orders = [{**base, "kind": "submitted", "client_order_id": entry_id, "written_at": "2026-11-02T14:45:00Z"},
+              {**base, "kind": "refresh", "client_order_id": entry_id, "written_at": filled_at,
+               "broker_status": "filled", "filled_avg_price": 100.0, "filled_qty": 10},
+              {**base, "kind": "refresh", "client_order_id": f"{entry_id}-target", "broker_status": "filled",
+               "written_at": "2026-11-03T15:00:00Z", "filled_avg_price": 500.0, "filled_qty": 10}]
+    for name, rows in (("orders", orders), ("outcomes", [{"run_id": base["run_id"], "settled_at": settled_at,
+                                                          "paper": {"realized_pnl": pnl, "closed": closed}}])):
+        cfg.ledger_dir.mkdir(parents=True, exist_ok=True)
+        with open(cfg.ledger_dir / f"{name}.jsonl", "a", encoding="utf-8") as handle:
+            handle.writelines(json.dumps(r) + "\n" for r in rows)
+
+
+@pytest.mark.unit
+def test_closed_paper_trades_are_counted_once_on_their_own_entry(tmp_path):
+    cfg = config(tmp_path)
+    _trade(cfg, "WIN", 20.0, closed=False, settled_at="2026-11-03T10:00:00Z")
+    _trade(cfg, "WIN", 100.0)  # the same run, settled again: one trade
+    _trade(cfg, "LOSS", -30.0)
+    _trade(cfg, "HELD", 5.0, closed=False)
+    _trade(cfg, "LATER", 100.0, settled_at="2026-11-05T10:00:00Z")  # settled after the day
+    _trade(cfg, "DRY", 50.0, dry_run=True)
+    _trade(cfg, "EARLY", 50.0, filled_at="2026-11-02T13:00:00Z")  # a fill row before its own submission
+    _trade(cfg, "FUTURE", 50.0, filled_at="2026-11-05T15:00:00Z")  # a fill row after the day
+    facts = dr.closed_paper(cfg, DAY)
+    assert facts == {"n": 2, "wins": 1, "win_rate_pct": 50.0, "mean_win_pct": 10.0, "mean_return_pct": 3.5,
+                     "excluded": 3}
+    text = dr.render(DAY, {"date": DAY.isoformat(), "closed_paper": facts}, None)
+    assert "已平仓纸面交易：2 笔｜毛胜率 50.0%（1/2）｜盈利单平均 +10.00%｜全部平均 +3.50%" in text
+    assert "3 笔缺入场成交，未计入" in text
+    assert dr.closed_paper(cfg, DAY + timedelta(days=1))["n"] == 4  # LATER and FUTURE are known the next day
+
+
+@pytest.mark.unit
+def test_no_closed_trade_is_not_a_zero_win_rate(tmp_path):
+    cfg = config(tmp_path)
+
+    def line():
+        facts = {"date": DAY.isoformat(), "closed_paper": dr.closed_paper(cfg, DAY)}
+        return next(x for x in dr.render(DAY, facts, None).splitlines() if x.startswith("已平仓纸面交易"))
+
+    assert dr.closed_paper(cfg, DAY) is None and line().endswith("台账没有读到")
+    _trade(cfg, "HELD", 5.0, closed=False)
+    assert dr.closed_paper(cfg, DAY) == {"n": 0, "wins": 0, "win_rate_pct": None, "mean_win_pct": None,
+                                         "mean_return_pct": None, "excluded": 0}
+    assert "暂无可统计的交易（不是胜率 0）" in line()
+    _trade(cfg, "LOSS", -30.0)
+    assert dr.closed_paper(cfg, DAY)["win_rate_pct"] == 0.0 and "毛胜率 0.0%（0/1）｜无盈利单" in line()
+
+
+@pytest.mark.unit
+def test_the_prompt_keeps_direction_funnel_and_trades_apart(tmp_path, archive, monkeypatch):
+    cfg = config(tmp_path)
+    slot(cfg)
+    _trade(cfg, "WIN", 100.0)
+    monkeypatch.setattr(dr, "closes", lambda tickers, fetch=None, **k: prices_for("NVDA", "FN"))
+    prompts = []
+    text = dr.review_day(cfg, DAY, send=None, runner=lambda prompt, timeout_s: prompts.append(prompt) or review())
+    start = prompts[0].index('{"date"')
+    rules, facts = prompts[0][:start], json.loads(prompts[0][start:])
+    assert facts["closed_paper"]["n"] == 1 and facts["trader_pm_funnel"]["both_buy_valid"] == 1
+    assert "never trade profit" in facts["scoreboard"]["definition"]
+    for rule in ("scoreboard 只衡量方向判断", "n 为 0 表示还没有数据，不是胜率 0",
+                 "positions 为空列表表示当前空仓：这时不要提出只影响持仓提醒的优化"):
+        assert rule in rules
+    assert "今日 Trader/PM（美股定时简报组 1 只）" in text and "已平仓纸面交易：1 笔" in text

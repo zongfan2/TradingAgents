@@ -64,6 +64,33 @@ Both OHLCV readers follow the rule:
   series was incomplete: <reason>)`. Its other columns (dividends, splits)
   are absent in that case.
 
+### Plan validator (2026-12-17)
+
+On 2026-12-16 the MU graph was served fresh Alpaca bars, but the analysis
+runner then validated its BUY plan against its own Yahoo read, whose last
+closes were NaN. The runner's price reference (`default_ohlcv_fetcher`) now
+reads `load_finished_ohlcv`: the same loader, day caches and fallback as
+`load_ohlcv`, so the plan is checked on the series it was written from.
+
+- **Finished sessions only.** Rows end at the last session on or before the
+  analysis date whose market closed at least 30 minutes ago; an in-progress
+  bar is never a last close. For a pre-market run that is an earlier day, so
+  the child's cached frames are reused as they are, without a second download.
+- **Fails closed.** `load_ohlcv` may serve an incomplete Yahoo frame (rule 3);
+  the validator never does. After the fallback had its chance it raises when
+  the last session has no prices, when a US equity's newest bar is 2 or more
+  finished weekdays short, when a bar it needs had no Open, High or Low
+  (cleaning would fill it from a neighbouring session), or when fewer than 15
+  bars exist (ATR14 and its first previous close). The BUY plan is then
+  invalid (`reference data unusable`) and never executes.
+- The weekday rule allows one missing weekday (a market holiday), as rule 2
+  does: a Yahoo frame that omits the last session altogether, rather than
+  listing it without prices, is still accepted. It is not applied to other
+  markets (week-long CN/HK holidays); the 10-day stale guard covers those.
+- Reads are serialized in the runner: `yf.download` collects its result in
+  module globals, so two concurrent ticker jobs could swap prices.
+- Its event-log lines carry the analysis date, like the graph's.
+
 ### Alpaca details
 
 - Keys are resolved like the execution adapter's S7: `ALPACA_API_KEY` /
@@ -154,3 +181,7 @@ on an incomplete frame is appended to that file as one JSON line:
 8. With a log path, each incomplete-frame decision is one JSON line per
    (symbol, date, outcome) per process; without one, nothing is written; a
    failing write never fails the read.
+9. The plan validator's last close and ATR14 come from the frame the graph
+   was served (fallback rows included), never from an unfinished or
+   incomplete bar; without usable data it returns none and the BUY plan is
+   invalid.

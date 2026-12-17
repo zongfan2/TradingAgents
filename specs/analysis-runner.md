@@ -106,17 +106,53 @@ a re-collected brief with a stale predecessor eval — is `missing`.
 1. The trader prompt (upstream `trader.py`, extended) must output, after its
    free-text reasoning, a fenced JSON block matching the TradePlan schema,
    with levels explicitly anchored to the market analyst's technical report.
-   For a held ticker the prompt includes the position snapshot (qty, avg
-   entry, unrealized P&L, protective stops) from `positions.json` (ledger
-   contract; `as_of` older than 1 trading day ⇒ "position data unavailable"
-   is injected instead) and instructs: emit `add_intent` + `add_rationale`
+   Every US run's prompt carries the ticker's position state (next section);
+   for a held ticker it instructs: emit `add_intent` + `add_rationale`
    only on genuinely NEW information — a BUY without `add_intent` is a
    maintain and produces no order.
 2. The runner parses the block (one repair-reprompt on parse failure), then
-   runs the deterministic validator from the ledger contract (price/ATR checks
-   use the same yfinance data the market analyst saw).
+   runs the deterministic validator from the ledger contract. Its price/ATR
+   reference is read through the market analyst's own OHLCV loader — same
+   cache, same opt-in fallback — up to the last finished session
+   (ohlcv-fallback.md "Plan validator"); unusable data fails the plan.
 3. `plan_valid: false` ⇒ decision recorded as directional opinion; report
    flagged; never executed. HOLD ⇒ trivially valid, no levels.
+
+### Position state (2026-12-17)
+
+MSFT was sold on 2026-11-17. The runner injected a position block only for a
+held ticker, so on 11-24 nothing told the agents the position was gone, and
+the Portfolio Manager ruled on the 16 shares its memory of earlier decisions
+described. Every US run now states one of three states, read from
+`positions.json` (ledger contract) and nothing else:
+
+| State | When | Facts given |
+|---|---|---|
+| `LONG` | a fresh snapshot lists one position in the ticker with qty > 0 | `as_of`, qty, avg entry, unrealized P&L, tranches, protective stops |
+| `FLAT` | a fresh snapshot lists no shares of the ticker | `as_of`, qty 0 |
+| `UNKNOWN` | no snapshot, an unreadable or invalid one (one without a `positions` list included), one older than 1 trading day — also when it does not list the ticker — or an entry that is not a single long position | the reason, and `as_of` when there is one |
+
+- The Trader and the Portfolio Manager receive the same block, byte for byte,
+  followed by their own instructions for the state. Both are told that prior
+  decisions, lessons, plans and the debate are suggestions, never fills, and
+  that the snapshot wins any conflict.
+- `FLAT`: a BUY is a new entry; there is nothing to trim, add to or sell, so
+  staying out is HOLD. `UNKNOWN`: no trade can be authorized; the answer is
+  HOLD.
+- The Portfolio Manager approves the Trader's proposed action (a rating in
+  the same direction) or declines it (Hold); it does not substitute an order
+  of its own.
+- `UNKNOWN` is also enforced, not only asked for: `pipeline.run_one` records
+  a BUY/SELL result as `HOLD`, keeps the raw `pm_rating` and the Trader's
+  plan, and the run line (and its funnel event) carries the flag
+  `position-unknown-hold`.
+- Class shares match across spellings (broker `BRK.B`, pipeline `BRK-B`): a
+  spelling difference must never read as `FLAT`.
+- CN/HK tickers get no block — the snapshot covers the US broker account
+  only. Without the runner's config keys both agents' prompts are
+  byte-identical to upstream's.
+- The instruction texts are part of the config digest. The adapter's own
+  live-broker checks at submit time are unchanged and still decide.
 
 ### PM rating projection into execution intent
 
@@ -131,6 +167,7 @@ an unintended full liquidation or fall back to a Trader BUY.
 
 Preserve the Trader TradePlan unchanged. Normalized `HOLD` is ineligible;
 BUY/SELL still require agreement with the Trader plan and all adapter gates.
+With position state `UNKNOWN` (above) BUY and SELL also project to `HOLD`.
 For unrecognized legacy signals only, retain the existing earliest
 BUY/SELL/HOLD token, then plan-action, then HOLD fallback. This does not rewrite
 historical ledger records or add partial-close execution support.
@@ -203,3 +240,7 @@ so the hashes describe what the run actually saw, not what is on disk later.
    failure + repair path.
 3. Ledger rows validate against the contract schema; arm isolation of
    memory/results dirs verified.
+4. Position state: fresh held ⇒ `LONG`, fresh unlisted ⇒ `FLAT`; stale (held
+   or not), absent, invalid ⇒ `UNKNOWN`; the Trader and Portfolio Manager
+   prompts carry the same facts; an `UNKNOWN` run never yields BUY/SELL;
+   prompts without the runner's config keys are unchanged.

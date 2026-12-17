@@ -15,8 +15,8 @@ appends, contract validation of every emitted row, consumption-time inputs
 hashing (spawn-time re-resolution + mid-run drift flags), the config-digest
 snapshot (analysis-side effective config), TradePlan validator wiring, ERROR
 rows on child crash, the guarded ledger append, the sentinel result-line
-protocol + child group-kill, and the positions.json trader context (fresh vs
-stale).
+protocol + child group-kill, and the positions.json position state (LONG /
+FLAT / UNKNOWN).
 """
 
 from __future__ import annotations
@@ -1019,7 +1019,7 @@ def test_config_digest_snapshot_written_once_and_resolvable(tmp_path):
     assert snapshot["graph"]["quick_think_llm"] == DEFAULT_CONFIG["quick_think_llm"]
     assert set(snapshot["prompt_templates"]) == {
         "trader.trade_plan_instructions",
-        "trader.position_maintain_instructions",
+        "position_context.instructions",
         "run_one.repair_prompt",
     }
     assert snapshot["prompt_templates"]["trader.trade_plan_instructions"] == sha256_text(
@@ -1303,7 +1303,7 @@ def test_first_pair_ledger_failure_aborts_pair_without_orphan_row(tmp_path, monk
 
 
 # ---------------------------------------------------------------------------
-# positions.json → trader context (contract staleness rule)
+# positions.json → position state (specs/analysis-runner.md "Position state")
 # ---------------------------------------------------------------------------
 
 
@@ -1338,21 +1338,135 @@ def test_fresh_position_snapshot_reaches_the_child(tmp_path):
     child = FakeChild()
     run(config, make_resolvers(None), child)
     contexts = {spec.ticker: spec.position_context for spec in child.specs}
+    assert contexts["AAA"].startswith("Position state: LONG\n")
+    assert "- positions as_of: 2026-08-07T05:00:00Z" in contexts["AAA"]
     assert "- qty: 12" in contexts["AAA"]
     assert "- avg_entry: 283.6" in contexts["AAA"]
     assert "- unrealized_pl: 114.7" in contexts["AAA"]
     assert "268 (2026-08-06-us-AAA-entry)" in contexts["AAA"]
-    assert contexts["BBB"] is None  # flat ticker: no position block
+    # A ticker the fresh snapshot does not list is stated flat, not passed over.
+    assert contexts["BBB"] == (
+        "Position state: FLAT\n- positions as_of: 2026-08-07T05:00:00Z\n"
+        "- qty: 0 (no BBB shares are held)"
+    )
 
 
 @pytest.mark.unit
-def test_stale_position_snapshot_injects_unavailable(tmp_path):
+def test_both_arms_of_a_pair_get_the_same_position_facts(tmp_path):
     config = make_config(tmp_path)
     write_pool(config, "us", SLOT, core=("AAA",))
+    _write_positions(config, "2026-08-07T05:00:00Z")
+    child = FakeChild()
+    run(config, make_resolvers(None), child,
+        settings=ar.RunnerSettings(ab_pairing="paired", ab_core_pairs_per_slot=1))
+    assert [spec.arm for spec in child.specs] == ["brief", "feeds"]
+    assert len({spec.position_context for spec in child.specs}) == 1
+
+
+@pytest.mark.unit
+def test_stale_position_snapshot_is_unknown_for_held_and_unlisted_tickers(tmp_path):
+    config = make_config(tmp_path)
+    write_pool(config, "us", SLOT, core=("AAA", "BBB"))
     _write_positions(config, "2026-08-05T12:00:00Z")  # Wednesday; Thursday missed
     child = FakeChild()
     run(config, make_resolvers(None), child)
-    assert child.specs[0].position_context.startswith("position data unavailable")
+    contexts = {spec.ticker: spec.position_context for spec in child.specs}
+    for ticker in ("AAA", "BBB"):
+        assert contexts[ticker].startswith("Position state: UNKNOWN\n")
+        assert "2026-08-05T12:00:00Z" in contexts[ticker]
+        assert "qty" not in contexts[ticker]  # no stale numbers
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("content", [
+    None,  # no snapshot at all
+    "{broken",
+    '{"as_of": "2026-08-07T05:00:00", "equity": 1.0, "positions": []}',  # naive as_of
+    '{"as_of": "2026-08-07T05:00:00Z", "equity": 1.0}',  # no positions list: not "none held"
+])
+def test_an_absent_or_invalid_snapshot_is_unknown_never_flat(tmp_path, content):
+    config = make_config(tmp_path)
+    write_pool(config, "us", SLOT, core=("AAA",))
+    if content is not None:
+        config.ledger_dir.mkdir(parents=True, exist_ok=True)
+        (config.ledger_dir / ar.POSITIONS_NAME).write_text(content, encoding="utf-8")
+    child = FakeChild()
+    run(config, make_resolvers(None), child)
+    assert child.specs[0].position_context.startswith("Position state: UNKNOWN\n")
+
+
+def _snapshot(*held: tuple[str, float]) -> PositionsSnapshot:
+    return PositionsSnapshot(
+        as_of=datetime(2026, 8, 7, 5, 0, tzinfo=timezone.utc),
+        equity=100_000.0,
+        positions=[
+            PositionEntry(
+                ticker=ticker, qty=qty, avg_entry=100.0,
+                last_fill_at=datetime(2026, 8, 6, 15, 0, tzinfo=timezone.utc),
+                market_value=1050.0, unrealized_pl=50.0, tranches=1,
+            )
+            for ticker, qty in held
+        ],
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("held", "ticker", "state"), [
+    ((), "MSFT", "FLAT"),
+    ((("MSFT", 0.0),), "MSFT", "FLAT"),
+    ((("BRK.B", 5.0),), "BRK-B", "LONG"),  # the broker's spelling of a class share
+    ((("MSFT", -5.0),), "MSFT", "UNKNOWN"),
+    ((("MSFT", float("nan")),), "MSFT", "UNKNOWN"),
+    ((("MSFT", 5.0), ("MSFT", 7.0)), "MSFT", "UNKNOWN"),
+])
+def test_position_state_matrix(held, ticker, state):
+    text = ar.position_context_for(_snapshot(*held), ticker, SLOT)
+    assert text.splitlines()[0] == f"Position state: {state}"
+
+
+@pytest.mark.unit
+def test_a_cn_ticker_gets_no_position_claim():
+    """The snapshot is the US broker's: it cannot say a CN/HK name is flat."""
+    assert ar.position_context_for(_snapshot(), "0700.HK", SLOT) is None
+    assert ar.position_context_for(None, "600519.SS", SLOT) is None
+
+
+@pytest.mark.unit
+def test_a_trade_held_back_for_an_unknown_position_is_flagged(tmp_path):
+    config = make_config(tmp_path)
+    write_pool(config, "us", SLOT, core=("AAA", "BBB"))
+
+    class HeldBackChild(FakeChild):
+        def __call__(self, spec, timeout):
+            result = super().__call__(spec, timeout)
+            result.payload["position_unknown_hold"] = spec.ticker == "AAA"
+            return result
+
+    _, emitted = run(
+        config, make_resolvers(None), HeldBackChild(decisions={"AAA": "HOLD"})
+    )
+    lines = {line["ticker"]: line for line in emitted}
+    assert "position-unknown-hold" in lines["AAA"]["flags"]
+    assert lines["AAA"]["execute_eligible"] is False
+    assert "position-unknown-hold" not in (lines["BBB"]["flags"] or [])
+
+
+@pytest.mark.unit
+def test_a_buy_without_price_reference_is_invalid(tmp_path):
+    """The default fetcher answers (None, None) on any doubt: fail closed."""
+    config = make_config(tmp_path)
+    write_pool(config, "us", SLOT, core=("AAA",))
+    emitted = []
+    ar.run_slot(
+        "us", SLOT, config=config, settings=ar.RunnerSettings(ab_pairing="off"),
+        resolvers=make_resolvers(None), child_runner=FakeChild(),
+        ohlcv_fetcher=lambda ticker, on_date: (None, None),
+        clock=lambda: NOW, emit=emitted.append,
+    )
+    (record,) = read_records(config)
+    assert (record.decision, record.plan_valid) == ("BUY", False)
+    assert emitted[0]["execute_eligible"] is False
+    assert any("reference data unusable" in v for v in emitted[0]["violations"])
 
 
 @pytest.mark.unit
@@ -1408,7 +1522,7 @@ def test_position_context_honors_snapshot_next_session():
         ],
     )
     text = ar.position_context_for(snapshot, "NVDA", date(2026, 11, 27))
-    assert text is not None and text.startswith("- qty: 10")
+    assert text.startswith("Position state: LONG\n") and "- qty: 10" in text
 
 
 # ---------------------------------------------------------------------------

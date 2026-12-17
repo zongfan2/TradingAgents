@@ -245,7 +245,7 @@ def position_snapshot_stale(
     ``next_session`` is the snapshot's broker-calendar session after
     ``as_of`` (ledger contract): stale iff that session is earlier than the
     slot. Without it, sessions are approximated as weekdays — a holiday then
-    reads as a missed refresh, which degrades to "position data unavailable",
+    reads as a missed refresh, which degrades to position state UNKNOWN,
     never to stale numbers.
     """
     as_of_day = as_of.astimezone(timezone.utc).date()

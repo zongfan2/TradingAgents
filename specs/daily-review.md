@@ -158,7 +158,34 @@ prompt):
   under `n`) is named as a risk. Example, 2026-11-26: on 11-24 and 11-25 the
   review proposed an Underweight holding alert from a 5d mean of −7.34 %.
   That mean came from CAPR's −75 % crash in 3 of 37 rows; the median was
-  −2.86 % and the trimmed mean −3.27 %, against Hold's −1.19 % and −2.22 %;
+  −2.86 % and the trimmed mean −3.27 %, against Hold's −1.19 % and −2.22 %.
+  The scoreboard is **directional only**: it starts before any order could
+  fill and mixes the brief and feeds arms, so its `definition` and the prompt
+  say it is never trade profit or a win rate;
+- `trader_pm_funnel` (2026-12-17): the day's **scheduled US brief-arm**
+  decisions only — ledger rows dated the day, no manual run, none decided
+  after the day, the latest attempt per ticker — each linked by `run_id` to
+  its decide event for the raw PM rating. Counts: `n`; `pm_buy` (a rating the
+  runner projects to BUY: Buy or Overweight); `trader_buy` (the plan's own
+  action); `both_buy_valid` (both, with a valid plan — before any gate, quote
+  or risk check); `mismatch` (exactly one side says BUY); `plan_invalid`;
+  `errors`; `incomplete` (no rating or no plan recorded: that side is not
+  counted, nor a mismatch); `unlinked` (a brief decide event without a ledger
+  row, outside `n`); `feeds_only` (names with only a feeds decision, outside
+  every other count). Null when the ledger cannot be read;
+- `closed_paper` (2026-12-17): the paper trades closed so far, one per
+  `run_id` whose latest outcome row has `paper.closed`. Return = realized P&L
+  ÷ (average price × shares) of the run's own live entry order
+  (`<date>-<session>-<ticker>-entry`, submitted by that run; a dry run or a
+  bracket-leg row is never the entry). Rows settled or written after the day
+  are ignored, so a late review never reads the future. Gives `n`, `wins`,
+  `win_rate_pct`, `mean_win_pct`, `mean_return_pct` (all closed trades, gross
+  of costs) and `excluded` (closed, but without a usable entry fill). No
+  closed trade: `n` 0 and null rates; losers only: rate 0 and a null mean
+  win; a ledger that cannot be read: null. The message shows this and the
+  funnel as one line each. The prompt keeps the three apart and, while the
+  account is flat (`positions` read and empty), forbids proposals that only
+  tune holding alerts;
 - `influencer_shadow` ([influencer-signals.md](influencer-signals.md) R3):
   the shadow scores of influencer calls, refreshed just before (feed read,
   title extraction, one more price read) and left out when that step fails;
@@ -228,6 +255,34 @@ is queued (or when no trades channel is configured — the review is then only
 archived, with a warning). By hand, `python -m pipeline.daily_review run
 --date D` loads the repo `.env` first, like every job.
 
+### R4 — Offline replay comparison (research only, 2026-12-17)
+
+`python -m devtools.strategy_replay` compares entry filters on recorded
+plans, each trade on its own. It only reads the ledger and the ticker briefs,
+makes no network call and writes nothing. No order, quote, risk or eval rule
+reads it; the pretest behind it did not support relaxing a safeguard.
+
+- **Sample**: the ledger's pair selection, then per (date, ticker) the latest
+  scheduled US brief attempt, kept when it is an executable BUY (valid plan).
+- **Outcome**: the latest outcome's `execution_replay`. `session_closed`,
+  `session_unread`, no replay, unfilled, ambiguous, still open and unusable
+  rows are counted by state and never enter a rate. Return =
+  `realized_rr` × (`entry_zone[1]` − `stop`) ÷ `fill_price`, less an optional
+  round-trip `--cost-bps`.
+- **Variants**: `all`; `s8c_non_mixed` (the adapter's own S8c check on the
+  brief the run read: inside the brief directory, SHA-256 matching, Impact not
+  mixed); `s8c_non_mixed_1r` (and a first target of at least 1 R from the
+  limit); `no_brief_reference` (the run read no ticker brief — never merged
+  into the verified ones). A changed, missing or out-of-directory brief is
+  `unverified` and is only in `all`.
+- **Reading**: each variant over the whole period and before / from one split
+  date (default: the median decision date of the closed trades), with every
+  eval verdict and again without rows whose macro or ticker eval is `missing`.
+  The report carries the input files' SHA-256; `--until` drops later decisions
+  and later-settled outcomes, so a run can be repeated.
+- **Limits**: daily bars, no portfolio caps, and overlapping same-ticker
+  plans: a screen for ideas, never proof that a rule pays.
+
 ## Prior art (specs/README.md rule 6)
 
 - **freqtrade** — https://github.com/freqtrade/freqtrade @ `0789f5d5c3e7`,
@@ -269,3 +324,8 @@ archived, with a warning). By hand, `python -m pipeline.daily_review run
 7. Tests are offline (the broker is replaced in every test).
 8. A retry never calls the model again for a queued day; a holiday sends
    nothing; a day undone at midnight is still reviewed within 3 days.
+9. The directional scoreboard, the day's Trader / PM funnel and the closed
+   paper trades are separate facts; no closed trade never reads as a 0 % win
+   rate, and no row after the review's day is used.
+10. The replay comparison is read-only and offline, and never counts a
+    missing, unfilled, ambiguous or open replay as a win or a loss.

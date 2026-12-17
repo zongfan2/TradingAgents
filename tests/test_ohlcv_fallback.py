@@ -8,7 +8,7 @@ later every run failed as stale. All network is faked here.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from types import SimpleNamespace
 
 import pandas as pd
@@ -17,6 +17,7 @@ import pytest
 import tradingagents.dataflows.alpaca_bars as ab
 import tradingagents.dataflows.stockstats_utils as su
 import tradingagents.dataflows.y_finance as yfm
+from pipeline import analysis_runner as ar
 from tradingagents.dataflows.errors import NoMarketDataError, VendorNotConfiguredError
 
 TODAY = pd.Timestamp("2026-12-05")
@@ -495,3 +496,139 @@ def test_a_home_relative_log_path_is_the_same_file_for_writer_and_review(env, mo
     assert _events(env["dir"] / "x" / "log.jsonl")[0]["outcome"] == "failed"
     facts = dr.ohlcv_fallback_facts(datetime(2026, 11, 24).date(), "~/x/log.jsonl")
     assert facts["failed"] == {"SNDK": "TimeoutError"}
+
+
+# ---------------------------------------------------------------------------
+# The plan validator's price reference ("Plan validator", MU 2026-12-16)
+# ---------------------------------------------------------------------------
+
+RUN_DAY = date(2026, 12, 16)  # a Wednesday
+PRE_MARKET = datetime(2026, 12, 16, 11, 0, tzinfo=timezone.utc)  # 06:00 New York
+#: Twenty weekdays ending with the last finished session, 2026-12-15.
+DAYS = [day.strftime("%Y-%m-%d") for day in pd.bdate_range(end="2026-12-15", periods=20)]
+
+
+def _rising(days, first=100.0):
+    """Closes one apart (high = low = close), so every true range is 1."""
+    return [(day, first + i) for i, day in enumerate(days)]
+
+
+@pytest.fixture
+def mu(env, monkeypatch):
+    """``env`` on the MU run day, with counted Yahoo downloads."""
+    env["downloads"] = 0
+
+    def download(*args, **kwargs):
+        env["downloads"] += 1
+        return _yahoo(env["yahoo"])
+
+    monkeypatch.setattr(su.yf, "download", download)
+    monkeypatch.setattr(su.pd.Timestamp, "today", staticmethod(lambda: pd.Timestamp(RUN_DAY)))
+    env["yahoo"] = _rising(DAYS)
+    return env
+
+
+@pytest.mark.unit
+def test_the_validator_reads_the_fallback_bars_the_graph_was_served(mu):
+    """Yahoo lists the last two sessions without prices; the graph runs on
+    Alpaca's bars, and so does the plan check — from the same cached files,
+    without the in-progress bar Alpaca already shows."""
+    mu["fallback"] = "alpaca"
+    mu["yahoo"] = _rising(DAYS[:-2]) + [(day, None) for day in DAYS[-2:]]
+    mu["alpaca"] = lambda: _yahoo([*_rising(DAYS, first=200.0), ("2026-12-16", 900.0)]).reset_index()
+    frame, source = su.load_ohlcv_with_source("MU", RUN_DAY.isoformat())
+    assert source == "alpaca"
+
+    assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=PRE_MARKET) == (219.0, 1.0)
+    assert (mu["downloads"], mu["fetches"]) == (1, 1)  # nothing read twice
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("now", "last_close"), [
+    (PRE_MARKET, 119.0),
+    (datetime(2026, 12, 16, 15, 0, tzinfo=timezone.utc), 119.0),   # 10:00 New York
+    (datetime(2026, 12, 16, 21, 15, tzinfo=timezone.utc), 119.0),  # 16:15: not settled yet
+    (datetime(2026, 12, 16, 21, 45, tzinfo=timezone.utc), 500.0),  # 16:45
+])
+def test_an_in_progress_bar_is_never_the_last_close(mu, now, last_close):
+    mu["yahoo"] = [*_rising(DAYS), ("2026-12-16", 500.0)]
+    assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=now)[0] == last_close
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("fallback", "alpaca", "yahoo"), [
+    ("off", None, [*_rising(DAYS[:-1]), (DAYS[-1], None)]),                        # last session priceless
+    ("alpaca", TimeoutError("slow"), [*_rising(DAYS[:-1]), (DAYS[-1], None)]),     # ...and no rescue
+    ("alpaca", "not-newer", [*_rising(DAYS[:-1]), (DAYS[-1], None)]),
+    ("off", None, _rising(DAYS[:-2])),                                             # two weekdays short
+    ("off", None, _rising(DAYS[-14:])),                                            # no 14 true ranges
+    ("off", None, []),
+])
+def test_the_validator_fails_closed_on_unusable_bars(mu, fallback, alpaca, yahoo):
+    """``load_ohlcv`` would still serve most of these frames; a plan is never
+    validated on them."""
+    mu["fallback"], mu["yahoo"] = fallback, yahoo
+    if alpaca == "not-newer":
+        mu["alpaca"] = lambda: _yahoo(_rising(DAYS[:-1])).reset_index()
+    elif alpaca is not None:
+        mu["alpaca"] = lambda: alpaca
+    assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=PRE_MARKET) == (None, None)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("position", "usable"), [(-1, False), (-15, False), (-16, True)])
+def test_a_bar_whose_range_was_filled_is_not_used(mu, monkeypatch, position, usable):
+    """A close without a high is filled from the day before by the cleaning:
+    harmless outside the fifteen bars read, never inside them."""
+    frame = _yahoo(_rising(DAYS))
+    frame.iloc[position, frame.columns.get_loc("High")] = float("nan")
+    monkeypatch.setattr(su.yf, "download", lambda *a, **k: frame.copy())
+    expected = (119.0, 1.0) if usable else (None, None)
+    assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=PRE_MARKET) == expected
+
+
+@pytest.mark.unit
+def test_one_missing_weekday_is_a_holiday_and_other_markets_close_for_weeks(mu):
+    mu["yahoo"] = _rising(DAYS[:-1])
+    assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=PRE_MARKET) == (118.0, 1.0)
+    mu["yahoo"] = _rising(DAYS[:-4])  # four weekdays short: fine in Hong Kong, not in New York
+    assert ar.default_ohlcv_fetcher("0700.HK", RUN_DAY, now=PRE_MARKET) == (115.0, 1.0)
+    assert ar.default_ohlcv_fetcher("AMD", RUN_DAY, now=PRE_MARKET) == (None, None)
+
+
+@pytest.mark.unit
+def test_the_validators_log_line_carries_the_analysis_date(mu):
+    log = mu["dir"] / "events.jsonl"
+    mu["fallback"], mu["log"] = "alpaca", str(log)
+    mu["yahoo"] = [*_rising(DAYS[:-1]), (DAYS[-1], None)]
+    mu["alpaca"] = lambda: _yahoo(_rising(DAYS)).reset_index()
+    ar.default_ohlcv_fetcher("MU", RUN_DAY, now=PRE_MARKET)
+    assert [(r["date"], r["outcome"], r["through"]) for r in _events(log)] == [
+        ("2026-12-16", "served", "2026-12-15")]
+
+
+@pytest.mark.unit
+def test_concurrent_jobs_read_prices_one_at_a_time(monkeypatch):
+    """``yf.download`` shares module globals between threads."""
+    import threading
+    import time as _time
+    from concurrent.futures import ThreadPoolExecutor
+
+    guard, active, peak = threading.Lock(), [0], [0]
+
+    def slow_read(symbol, requested_date, last_day, bars):
+        with guard:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        _time.sleep(0.05)
+        with guard:
+            active[0] -= 1
+        return _yahoo(_rising(DAYS[-15:])).reset_index()
+
+    monkeypatch.setattr(su, "load_finished_ohlcv", slow_read)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(
+            lambda ticker: ar.default_ohlcv_fetcher(ticker, RUN_DAY, now=PRE_MARKET),
+            ("MU", "AMD", "NVDA"),
+        ))
+    assert results == [(114.0, 1.0)] * 3 and peak[0] == 1

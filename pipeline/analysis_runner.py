@@ -946,16 +946,14 @@ def effective_analysis_config(env_overrides: Mapping[str, str] | None = None) ->
 
     Covers what actually differentiates analysis runs: the graph's resolved
     LLM provider/models/knobs (env-switched — two runs under different
-    analysis LLMs must mint different digests) and the trader/repair prompt
-    texts the plans come from. The ``tradingagents`` import is lazy on
+    analysis LLMs must mint different digests) and the trader, position-state
+    and repair prompt texts the plans and rulings come from. The ``tradingagents`` import is lazy on
     purpose: ``DEFAULT_CONFIG`` applies ``TRADINGAGENTS_*`` overrides at
     import time, mirroring what the child subprocess will resolve from the
     same environment.
     """
-    from tradingagents.agents.trader.trader import (
-        POSITION_MAINTAIN_INSTRUCTIONS,
-        TRADE_PLAN_INSTRUCTIONS,
-    )
+    from tradingagents.agents.trader.trader import TRADE_PLAN_INSTRUCTIONS
+    from tradingagents.agents.utils.position_context import ALL_INSTRUCTIONS
     from tradingagents.default_config import DEFAULT_CONFIG, _apply_env_overrides
 
     graph_config = DEFAULT_CONFIG
@@ -977,7 +975,7 @@ def effective_analysis_config(env_overrides: Mapping[str, str] | None = None) ->
         },
         "prompt_templates": {
             "trader.trade_plan_instructions": sha256_text(TRADE_PLAN_INSTRUCTIONS),
-            "trader.position_maintain_instructions": sha256_text(POSITION_MAINTAIN_INSTRUCTIONS),
+            "position_context.instructions": sha256_text(ALL_INSTRUCTIONS),
             "run_one.repair_prompt": sha256_text(REPAIR_PROMPT),
         },
     }
@@ -1023,7 +1021,7 @@ def write_config_digest(
 
 
 # ---------------------------------------------------------------------------
-# positions.json → trader position context
+# positions.json → position state for the trader and portfolio manager
 # ---------------------------------------------------------------------------
 
 
@@ -1035,7 +1033,7 @@ def load_positions(ledger_dir: str | Path) -> PositionsSnapshot | None:
     except FileNotFoundError:
         return None
     except (OSError, ValueError, ValidationError) as exc:
-        logger.warning("positions.json unreadable (%s) — no position context this slot", exc)
+        logger.warning("positions.json unreadable (%s) — every position is UNKNOWN this slot", exc)
         return None
 
 
@@ -1200,31 +1198,55 @@ def _attempt_number(run_id: str) -> int:
 def position_context_for(
     snapshot: PositionsSnapshot | None, ticker: str, slot_date: date
 ) -> str | None:
-    """Rendered trader position block for a held ticker; ``None`` when flat."""
-    if snapshot is None:
+    """The ticker's LONG / FLAT / UNKNOWN position facts for the Trader and the
+    Portfolio Manager (spec "Position state"); ``None`` for a non-US ticker,
+    which the US broker snapshot says nothing about."""
+    if session_for_ticker(ticker) != "us":
         return None
-    entry = next(
-        (p for p in snapshot.positions if p.ticker.upper() == ticker.upper() and p.qty),
-        None,
+    from tradingagents.agents.utils.position_context import (
+        FLAT,
+        LONG,
+        UNKNOWN,
+        render_position_facts,
     )
-    if entry is None:
-        return None
+
+    def unknown(reason: str, *facts: str) -> str:
+        logger.warning("%s: position state UNKNOWN (%s) — no trade can be authorized", ticker, reason)
+        return render_position_facts(UNKNOWN, [*facts, f"- reason: {reason}"])
+
+    if snapshot is None:
+        return unknown("positions snapshot absent or invalid")
+    as_of = f"- positions as_of: {to_utc_iso(snapshot.as_of)}"
     if position_snapshot_stale(snapshot.as_of, slot_date, snapshot.next_session):
-        return (
-            "position data unavailable (positions snapshot as_of "
-            f"{to_utc_iso(snapshot.as_of)} is older than 1 trading day)"
-        )
+        return unknown("positions snapshot is older than 1 trading day", as_of)
+    if "positions" not in snapshot.model_fields_set:
+        return unknown("positions snapshot carries no positions list", as_of)
+    symbol = _broker_symbol(ticker)
+    entries = [p for p in snapshot.positions if _broker_symbol(p.ticker) == symbol and p.qty != 0]
+    if not entries:
+        return render_position_facts(FLAT, [as_of, f"- qty: 0 (no {ticker} shares are held)"])
+    entry = entries[0]
+    if len(entries) > 1 or not (math.isfinite(entry.qty) and entry.qty > 0):
+        return unknown("the snapshot does not show a single long position", as_of)
     stops = [leg for leg in entry.open_orders if leg.leg.lower() == "stop"]
     stop_text = ", ".join(f"{leg.price:g} ({leg.client_order_id})" for leg in stops) or "none"
-    return "\n".join(
+    return render_position_facts(
+        LONG,
         [
+            as_of,
             f"- qty: {entry.qty:g}",
             f"- avg_entry: {entry.avg_entry:g}",
             f"- unrealized_pl: {entry.unrealized_pl:g}",
             f"- tranches: {entry.tranches}",
             f"- protective stops: {stop_text}",
-        ]
+        ],
     )
+
+
+def _broker_symbol(ticker: str) -> str:
+    """Class shares are spelled BRK.B by the broker and BRK-B by Yahoo; taken
+    for two names, a held one would read as FLAT."""
+    return ticker.strip().upper().replace("-", ".")
 
 
 # ---------------------------------------------------------------------------
@@ -1463,42 +1485,58 @@ def make_child_runner(config: PipelineConfig) -> ChildRunner:
 OhlcvFetcher = Callable[[str, date], "tuple[float | None, float | None]"]
 
 
-def default_ohlcv_fetcher(ticker: str, on_date: date) -> tuple[float | None, float | None]:
-    """Daily last close ≤ date and ATR14 from the same yfinance series the
-    market analyst was served: symbol normalized identically and yfinance's
-    default dividend adjustment kept (``get_YFin_data_online`` uses
-    ``ticker.history`` defaults and ``stockstats_utils`` passes
-    ``auto_adjust=True`` — an unadjusted series here would shift the ATR14 /
-    last-close anchors around ex-dividend dates)."""
+_ATR_PERIOD = 14
+#: A daily bar is final this long after its market's close, not at the bell.
+_BAR_FINAL_DELAY = timedelta(minutes=30)
+#: One read at a time: ``yf.download`` collects its result in module globals,
+#: so two concurrent ticker jobs could be handed each other's prices.
+_OHLCV_LOCK = threading.Lock()
+
+
+def last_finished_day(ticker: str, on_date: date, now: datetime) -> date:
+    """The latest day ≤ ``on_date`` whose session, if it had one, is over in
+    the ticker's own market."""
+    from pipeline.settle import close_instant, market_hours
+
+    hours = market_hours(ticker)
+    day = on_date
+    while now < close_instant(day, hours) + _BAR_FINAL_DELAY:
+        day -= timedelta(days=1)
+    return day
+
+
+def default_ohlcv_fetcher(
+    ticker: str, on_date: date, *, now: datetime | None = None
+) -> tuple[float | None, float | None]:
+    """Last finished daily close ≤ date and ATR14, read through the loader that
+    served the market analyst — same caches, adjustment and opt-in fallback
+    (specs/ohlcv-fallback.md "Plan validator"). On 2026-12-16 a Yahoo read of
+    its own returned NaN for MU while the graph ran on fallback bars.
+    ``(None, None)`` — the BUY plan then fails validation — on any doubt."""
     try:
         import pandas as pd
-        import yfinance as yf
 
-        from tradingagents.dataflows.symbol_utils import normalize_symbol
+        from tradingagents.dataflows.stockstats_utils import load_finished_ohlcv
 
-        history = yf.Ticker(normalize_symbol(ticker)).history(
-            start=(on_date - timedelta(days=140)).isoformat(),
-            end=(on_date + timedelta(days=1)).isoformat(),
-            interval="1d",
-        )
-        if history is None or history.empty:
-            return None, None
-        history = history[[d.date() <= on_date for d in history.index]]
-        if history.empty:
-            return None, None
-        closes = history["Close"]
-        last_close = float(closes.iloc[-1])
-        prev_close = closes.shift(1)
+        last_day = last_finished_day(ticker, on_date, now or _utc_now())
+        with _OHLCV_LOCK:
+            # One bar more than the period: the first true range needs a previous close.
+            bars = load_finished_ohlcv(
+                ticker, on_date.isoformat(), last_day.isoformat(), _ATR_PERIOD + 1
+            )
+        prev_close = bars["Close"].shift(1)
         true_range = pd.concat(
             [
-                history["High"] - history["Low"],
-                (history["High"] - prev_close).abs(),
-                (history["Low"] - prev_close).abs(),
+                bars["High"] - bars["Low"],
+                (bars["High"] - prev_close).abs(),
+                (bars["Low"] - prev_close).abs(),
             ],
             axis=1,
         ).max(axis=1)
-        window = true_range.dropna().iloc[-14:]
-        atr14 = float(window.mean()) if len(window) else None
+        last_close = float(bars["Close"].iloc[-1])
+        atr14 = float(true_range.iloc[1:].mean())
+        if not all(math.isfinite(value) and value > 0 for value in (last_close, atr14)):
+            raise ValueError(f"unusable last close {last_close} or ATR14 {atr14}")
         return last_close, atr14
     except Exception as exc:
         logger.warning("OHLCV reference fetch failed for %s: %s", ticker, exc)
@@ -1844,6 +1882,7 @@ def _run_job_impl(
         plan_valid = False
         violations: list[str] = []
         repair_used = False
+        position_unknown_hold = False
         error = None
         pm_rating: str | None = None
         if result.returncode == 0 and isinstance(result.payload, dict):
@@ -1853,6 +1892,7 @@ def _run_job_impl(
             raw_decision = payload.get("decision")
             decision = raw_decision if raw_decision in ("BUY", "SELL", "HOLD") else "HOLD"
             repair_used = bool(payload.get("repair_used"))
+            position_unknown_hold = payload.get("position_unknown_hold") is True
             raw_plan = payload.get("plan")
             if raw_plan is not None:
                 plan_obj: TradePlan | None = None
@@ -1888,6 +1928,9 @@ def _run_job_impl(
                 # providers and is not an A/B contrast of information sources.
                 run_flags.append("llm-profile-switched")
             ran_profiles.add(profile.name)
+        if position_unknown_hold:
+            # The child held back a BUY/SELL (spec "Position state").
+            run_flags.append("position-unknown-hold")
         if arm == "brief":
             run_flags += _revision_drift_flags(fresh_macro, None if withhold else fresh_ticker)
         fields = {

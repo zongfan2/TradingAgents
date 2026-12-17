@@ -220,6 +220,18 @@ def normalize_decision(raw: object, plan: dict | None) -> str:
     return "HOLD"
 
 
+def position_unknown(position_context: str | None) -> bool:
+    """Whether the run was given a position text that establishes no position
+    (spec "Position state"). No text at all — a CN/HK ticker or a bare manual
+    run — is not a claim about the position."""
+    if not position_context:
+        return False
+    # Lazy like the graph: tradingagents reads the env apply_run_env sets.
+    from tradingagents.agents.utils.position_context import UNKNOWN, position_state
+
+    return position_state(position_context) == UNKNOWN
+
+
 # ---------------------------------------------------------------------------
 # The run
 # ---------------------------------------------------------------------------
@@ -267,6 +279,14 @@ def run_once(args, graph_factory: GraphFactory, usage: UsageCallback | None = No
     trader_text = str(final_state.get("trader_investment_plan") or "")
     plan, repair_used, plan_error = extract_with_repair(trader_text, graph.quick_thinking_llm)
 
+    decision = normalize_decision(signal, plan)
+    # An unknown position cannot authorize a trade, whatever the agents
+    # answered; the raw rating and the plan stay in the payload.
+    position_unknown_hold = decision in ("BUY", "SELL") and position_unknown(args.position_context)
+    if position_unknown_hold:
+        logger.warning("%s: %s recorded as HOLD — position state UNKNOWN", args.ticker, decision)
+        decision = "HOLD"
+
     report_dir = None
     try:
         report_dir = str(graph.save_reports(final_state, args.ticker))
@@ -278,7 +298,8 @@ def run_once(args, graph_factory: GraphFactory, usage: UsageCallback | None = No
         "date": args.date,
         "session": args.session,
         "arm": args.arm,
-        "decision": normalize_decision(signal, plan),
+        "decision": decision,
+        "position_unknown_hold": position_unknown_hold,
         # The raw PM rating (five-tier) before the BUY/SELL/HOLD projection —
         # for the decision funnel (spec decision-funnel R1).
         "pm_rating": " ".join(str(getattr(signal, "value", signal) or "").split())[:40] or None,
@@ -308,7 +329,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--position-context",
         default=None,
-        help="rendered position snapshot text injected into the trader prompt",
+        help="position facts for the trader and portfolio manager prompts; the first line "
+        "reads 'Position state: LONG' or 'Position state: FLAT', anything else is UNKNOWN",
     )
     parser.add_argument(
         "--withhold-ticker-brief",

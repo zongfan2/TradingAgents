@@ -301,7 +301,7 @@ def test_main_emits_exactly_one_json_line(child_env, capsys):
     rc = run_one.main(
         [
             "--ticker", "NVDA", "--date", "2026-08-07", "--session", "us",
-            "--arm", "brief", "--position-context", "- qty: 12",
+            "--arm", "brief", "--position-context", "Position state: LONG\n- qty: 12",
         ],
         graph_factory=factory,
     )
@@ -319,8 +319,35 @@ def test_main_emits_exactly_one_json_line(child_env, capsys):
     assert result["repair_used"] is False
     assert result["report_dir"] == "/reports/NVDA"
     # The graph factory received the position context; propagate saw the run.
-    assert factories == [("- qty: 12", False)]
+    assert factories == [("Position state: LONG\n- qty: 12", False)]
     assert graph.calls == [("NVDA", "2026-08-07", "stock")]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("context", "signal", "decision", "held_back"), [
+    ("Position state: UNKNOWN\n- reason: stale", "Buy", "HOLD", True),
+    ("Position state: UNKNOWN\n- reason: stale", "Sell", "HOLD", True),
+    ("Position state: UNKNOWN\n- reason: stale", "Hold", "HOLD", False),
+    ("- qty: 12", "Buy", "HOLD", True),  # names no state: not a known position
+    ("Position state: FLAT", "Buy", "BUY", False),
+    ("Position state: LONG\n- qty: 12", "Sell", "SELL", False),
+    (None, "Buy", "BUY", False),  # no claim at all (CN/HK, a bare manual run)
+])
+def test_an_unknown_position_cannot_authorize_a_trade(
+    child_env, capsys, context, signal, decision, held_back,
+):
+    """specs/analysis-runner.md "Position state": enforced on the result, not
+    only asked of the agents; the raw rating and the plan stay visible."""
+    argv = ["--ticker", "NVDA", "--date", "2026-08-07", "--session", "us", "--arm", "brief"]
+    if context is not None:
+        argv += ["--position-context", context]
+    graph = FakeGraph(fenced(VALID_PLAN), signal=signal)
+    assert run_one.main(argv, graph_factory=lambda ctx, debug: graph) == 0
+    result = parse_result_line(capsys.readouterr().out.strip())
+    assert result["decision"] == decision
+    assert result["position_unknown_hold"] is held_back
+    assert result["pm_rating"] == signal
+    assert result["plan"] == VALID_PLAN
 
 
 class _Rating(Enum):

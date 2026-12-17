@@ -523,6 +523,38 @@ holiday is archived without a review). The review as queued is kept in
 model call — delete it to have `run --date D` write a fresh review. By hand: `python -m pipeline.daily_review run --date D`;
 backfill the archive only: `python -m pipeline.daily_review archive --since D`.
 
+The message keeps three things apart: the model's reading of the directional
+scoreboard (never trade profit); `今日 Trader/PM`, what each side said in the
+day's scheduled US brief runs before any gate; and `已平仓纸面交易`, the gross
+win rate and average winner of the closed paper trades. `暂无可统计的交易`
+means no data, not a 0 % win rate.
+
+## 7d. Offline replay comparison (research only)
+
+Compares entry filters on the recorded US BUY plans (specs/daily-review.md
+R4). It reads the ledger and the ticker briefs, uses no network and writes
+nothing; nothing in the pipeline reads its output.
+
+```bash
+.venv/bin/python -m devtools.strategy_replay --until 2026-12-16 --cost-bps 10
+```
+
+`--split D` sets the first date of the later period (default: the closed
+trades' median date), `--json` prints the report as JSON, and `--ledger-dir` /
+`--ticker-brief-dir` point it at a copy. `--until` and the printed input
+SHA-256 values make a result repeatable. Read it in this order:
+
+1. `states`: only `closed` replays are in the rates; unfilled, ambiguous,
+   open, closed-market and missing ones are counted there and nowhere else.
+2. `closed_by_brief`: `unverified` briefs (missing or changed since the run)
+   are only in `all`; runs that read no brief have their own row,
+   `no_brief_reference`.
+3. A filter is worth a closer look only if it holds before and from the split
+   date, and in both `any_eval` and `without_missing_eval`.
+
+It replays each plan alone on daily bars, without portfolio caps, and one
+ticker's consecutive plans overlap. Never change a gate from it alone.
+
 ## 7b. LLM provider ladder (Claude → OpenAI → DeepSeek)
 
 With `TRADINGAGENTS_LLM_ROUTING=ladder` (specs/llm-provider-ladder.md) the

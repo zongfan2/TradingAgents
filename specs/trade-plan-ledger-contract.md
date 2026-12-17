@@ -42,9 +42,12 @@ BUY. In a daily re-analysis loop this is what prevents "still bullish" from
 silently compounding into an uncapped position. Plans come from the trader LLM, anchored to
 the market analyst's technical levels, then checked by the deterministic
 validator. Definitions used by the validator: **entry mid** = midpoint of
-`entry_zone`; **last close** = most recent daily close on or before the
-analysis date from the same OHLCV series the market analyst was served;
-**ATR14** = 14-period average true range on daily bars of that series.
+`entry_zone`; **last close** = close of the most recent *finished* session on
+or before the analysis date from the same OHLCV series the market analyst was
+served (an in-progress bar is never a close);
+**ATR14** = 14-period average true range on the finished daily bars of that
+series. When either cannot be established — the last finished session has no
+complete bar, or fewer than 15 finished bars exist — a BUY plan is invalid.
 
 - BUY: `stop < entry_zone[0] ≤ entry_zone[1] < min(targets)`; entry mid within
   ±10% of last close; stop distance (entry mid − stop) within
@@ -179,14 +182,16 @@ resolves to the full configuration that produced the run.
 ```
 
 Written (atomic rewrite) by every adapter `refresh` from live broker state.
-Readers: **decision context** — the runner injects a held ticker's
-snapshot into the trader prompt; and **coverage** — the pool builder appends
+Readers: **decision context** — the runner states every US ticker's position
+as `LONG`, `FLAT` or `UNKNOWN` in the trader and portfolio manager prompts
+(specs/analysis-runner.md "Position state"); and **coverage** — the pool builder appends
 every held name the core yaml does not list to the session's core layer
 (pool-data-contract rule 1, 2026-11-09), using a snapshot not refreshed on the run date with a
 warning rather than dropping coverage. The adapter itself never reads it (it
 checks live broker state at submit time), and an `as_of` older than 1
-trading day means the runner injects "position data unavailable" instead of
-stale numbers.
+trading day means the state is `UNKNOWN` — for a ticker it does not list too:
+a stale snapshot proves neither a position nor its absence. A snapshot
+without a `positions` list is `UNKNOWN` as well, never `FLAT`.
 
 `next_session` (optional, nullable) is the first US trading session strictly
 after `as_of`'s UTC date, from the broker calendar at write time; it must

@@ -642,7 +642,9 @@ def _scoreboard(config: PipelineConfig, day: date, prices: dict) -> dict:
                         if row[kind]:
                             buckets[h][kind][row[kind]].append((row["ticker"], excess))
         d -= timedelta(days=1)
-    return {"sessions": seen, "definition": "excess vs SPY over 1/3/5 sessions from the close before the decision",
+    return {"sessions": seen,
+            "definition": "directional only, never trade profit: excess vs SPY over 1/3/5 sessions from the close "
+                          "before the decision (overnight gap included), brief and feeds arms mixed",
             "horizons": {f"{h}d": {kind: {key: bucket_stats(v) for key, v in sorted(group.items())}
                                    for kind, group in buckets[h].items()} for h in HORIZONS}}
 
@@ -659,6 +661,105 @@ def bucket_stats(samples: list[tuple[str, float]]) -> dict:
             "median_excess_pct": round(statistics.median(values), 2),
             "trimmed_mean_excess_pct": round(sum(kept) / len(kept), 2),
             "tickers": len({t.upper() for t, _x in samples})}
+
+
+def _decide_details(config: PipelineConfig, day: date) -> list[dict]:
+    """``details`` of each us decide event of the day (the stage's own when
+    it lists no events)."""
+    out: list[dict] = []
+    for entry in _snapshot(config, "us", day):
+        stages = entry.get("stages")
+        decide = stages.get("decide") if isinstance(stages, dict) else None
+        if not isinstance(decide, dict):
+            continue
+        events = decide.get("events")
+        out += [e["details"] for e in (events if isinstance(events, list) and events else [decide])
+                if isinstance(e, dict) and isinstance(e.get("details"), dict)]
+    return out
+
+
+def trader_pm_funnel(config: PipelineConfig, day: date) -> dict[str, int] | None:
+    """What the PM and the Trader each said in the day's scheduled US
+    brief-arm decisions, before any gate (specs/daily-review.md R2); None
+    when the ledger cannot be read."""
+    from pipeline.execution_adapter import _latest_attempts, load_decision_records
+    from pipeline.run_one import normalize_decision
+
+    if _jsonl_rows(config.ledger_dir / "decisions.jsonl") is None:
+        return None
+    records = load_decision_records(config.ledger_dir)
+    scheduled = _latest_attempts([
+        r for r in records if r.session == "us" and r.date == day and r.trigger != "manual"
+        and r.decided_at.astimezone(NY).date() <= day])
+    brief = [r for r in scheduled if r.arm == "brief"]
+    details = _decide_details(config, day)
+    ratings = {str(d.get("run_id")): d.get("pm_rating") for d in details}
+    known = {r.run_id for r in records}
+    counts = dict.fromkeys(("pm_buy", "trader_buy", "both_buy_valid", "mismatch", "plan_invalid", "errors",
+                            "incomplete"), 0)
+    for r in brief:
+        if r.decision == "ERROR":
+            counts["errors"] += 1
+            continue
+        rating = ratings.get(r.run_id)
+        pm = normalize_decision(rating, None) if rating else None
+        trader = r.plan.action if r.plan is not None else None
+        counts["pm_buy"] += pm == "BUY"
+        counts["trader_buy"] += trader == "BUY"
+        counts["both_buy_valid"] += pm == trader == "BUY" and r.plan_valid
+        counts["plan_invalid"] += not r.plan_valid
+        if pm is None or trader is None:
+            counts["incomplete"] += 1
+        else:
+            counts["mismatch"] += (pm == "BUY") != (trader == "BUY")
+    return {"n": len(brief), **counts,
+            "unlinked": sum(1 for d in details if d.get("arm") == "brief" and str(d.get("run_id")) not in known),
+            "feeds_only": len({r.ticker for r in scheduled} - {r.ticker for r in brief})}
+
+
+def return_stats(returns: list[float]) -> dict:
+    """Count, win rate, mean winner and mean of all for trade returns in %:
+    no trade has null rates, losers only a rate of 0 and a null mean win."""
+    wins = [x for x in returns if x > 0]
+    return {"n": len(returns), "wins": len(wins),
+            "win_rate_pct": round(100 * len(wins) / len(returns), 1) if returns else None,
+            "mean_win_pct": round(statistics.fmean(wins), 2) if wins else None,
+            "mean_return_pct": round(statistics.fmean(returns), 2) if returns else None}
+
+
+def closed_paper(config: PipelineConfig, day: date) -> dict | None:
+    """Gross returns of the paper trades closed by ``day``, one per run, on
+    the filled notional of the run's own live entry; None when the ledger
+    cannot be read. Rows are cut at the day, not at ``settled_at``: settle
+    stamps its start, before the refresh that writes the fills it reads."""
+    from pipeline.execution_adapter import latest_live_states
+    from webui.aggregates import latest_outcomes
+
+    outcomes = _jsonl_rows(config.ledger_dir / "outcomes.jsonl")
+    orders = _jsonl_rows(config.ledger_dir / "orders.jsonl")
+    if outcomes is None or orders is None:
+        return None
+
+    def by_day(rows: list[dict], stamp: str) -> list[dict]:
+        return [r for r in rows if (at := _ny_date(r.get(stamp))) is not None and at <= day]
+
+    states = latest_live_states(by_day(orders, "written_at"))
+    returns, excluded = [], 0
+    for run_id, outcome in latest_outcomes(by_day(outcomes, "settled_at")).items():
+        paper = outcome.get("paper")
+        if not isinstance(paper, dict) or paper.get("closed") is not True:
+            continue
+        # The entry's own id: its bracket legs are ``<entry id>-stop|-target``.
+        entry = states.get(run_id.rsplit("-", 2)[0] + "-entry") or {}
+        submitted, latest = entry.get("submitted") or {}, entry.get("latest") or {}
+        values = (paper.get("realized_pnl"), latest.get("filled_avg_price"), latest.get("filled_qty"))
+        if (submitted.get("run_id") != run_id
+                or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in values)
+                or values[1] <= 0 or values[2] <= 0):
+            excluded += 1
+            continue
+        returns.append(100 * values[0] / (values[1] * values[2]))
+    return {**return_stats(returns), "excluded": excluded}
 
 
 def _error_kinds(config: PipelineConfig, day: date) -> dict[str, int]:
@@ -866,6 +967,12 @@ def build_facts(config: PipelineConfig, day: date, *, prices: dict | None = None
             facts["fills"] = [{**{k: f.get(k) for k in ("symbol", "side", "qty", "price", "transaction_time")},
                                "order_kind": kinds.get(str(f.get("order_id") or ""), "unknown")}
                               for f in fills if isinstance(f, dict)]
+    for key, read in (("trader_pm_funnel", trader_pm_funnel), ("closed_paper", closed_paper)):
+        try:
+            facts[key] = read(config, day)
+        except Exception as exc:  # a damaged ledger costs only this fact
+            logger.warning("daily review: %s unavailable (%s)", key, type(exc).__name__)
+            facts[key] = None
     facts["scoreboard"] = _scoreboard(config, day, prices)
     return facts
 
@@ -965,6 +1072,19 @@ brief_used 不为空表示分析用的是那一天的旧简报（当天简报缺
 按分析结论 decision、简报方向 impact、PM 评级 pm_rating 分组；每组有样本数 n、平均 mean_excess_pct、
 中位数 median_excess_pct、截尾均值 trimmed_mean_excess_pct（两端各去掉 10% 的样本，不足 10 个时不去）
 和不同股票数 tickers（同一只股票连续多天的样本相互重叠）；尚未走完的区间不计入）。
+
+下面三组数字含义不同，不得混用或互相推算：
+- scoreboard 只衡量方向判断：从决策前一日收盘起算（含隔夜跳空，当时还不能成交），简报组与 feeds 组混在一起，
+  不是交易盈亏，不要把它说成胜率或交易收益；
+- trader_pm_funnel 是今天美股定时简报组的决策（n 只，不含手动运行）：pm_buy 为 PM 原始评级看多（Buy 或 Overweight），
+  trader_buy 为 Trader 计划是 BUY，both_buy_valid 为双方都是 BUY 且计划有效（还没经过简报评估、行情和风控闸门，不等于下单），
+  mismatch 为只有一方是 BUY，plan_invalid 为计划无效，errors 为分析出错，incomplete 为评级或计划没有记录，
+  unlinked 为有决策事件但台账没有对应行，feeds_only 为只跑了 feeds 组的股票数（不计入前面各项）；
+- closed_paper 是截至今天已平仓的纸面交易：win_rate_pct 为毛胜率，mean_win_pct 为盈利单的平均收益率，
+  mean_return_pct 为全部已平仓交易的平均收益率，都按入场成交金额计算、未扣费用；excluded 为缺少入场成交、没有计入的笔数。
+  n 为 0 表示还没有数据，不是胜率 0；wins 为 0 而 n 大于 0 才是胜率 0。谈交易胜率和盈利单收益时只能引用这一组。
+trader_pm_funnel 或 closed_paper 为 null 表示台账没有读到。
+positions 为空列表表示当前空仓：这时不要提出只影响持仓提醒的优化，它不会改变新交易的胜率；没有 positions 字段表示持仓没有读到，不等于空仓。
 
 请用中文复盘：
 1. summary：两三句话总结今天的操作和结果。
@@ -1100,6 +1220,32 @@ def reviewed(call, prompt: str, clock=None) -> dict:
         return checked_review(call(prompt + REVIEW_RETRY_NOTE.format(reason=exc), timeout_s=left))
 
 
+def _trade_lines(facts: dict) -> list[str]:
+    """The Trader / PM funnel and the closed paper trades, one line each."""
+    lines = []
+    if "trader_pm_funnel" in facts:
+        f = facts["trader_pm_funnel"]
+        lines.append("今日 Trader/PM：决策台账没有读到" if f is None else (
+            f"今日 Trader/PM（美股定时简报组 {f['n']} 只）：PM 看多 {f['pm_buy']}｜Trader BUY {f['trader_buy']}"
+            f"｜双方 BUY 且计划有效 {f['both_buy_valid']}（未过闸门）｜不一致 {f['mismatch']}"
+            f"｜计划无效 {f['plan_invalid']}｜出错 {f['errors']}"
+            + (f"｜记录不全 {f['incomplete'] + f['unlinked']}" if f["incomplete"] + f["unlinked"] else "")
+            + (f"；另有仅 feeds 组 {f['feeds_only']} 只" if f["feeds_only"] else "")))
+    if "closed_paper" in facts:
+        p = facts["closed_paper"]
+        if p is None:
+            text = "台账没有读到"
+        elif not p["n"]:
+            text = "暂无可统计的交易（不是胜率 0）"
+        else:
+            winner = "无盈利单" if p["mean_win_pct"] is None else f"盈利单平均 {p['mean_win_pct']:+.2f}%"
+            text = (f"{p['n']} 笔｜毛胜率 {p['win_rate_pct']:.1f}%（{p['wins']}/{p['n']}）｜{winner}"
+                    f"｜全部平均 {p['mean_return_pct']:+.2f}%（按入场成交额，未扣费用）")
+        lines.append("已平仓纸面交易：" + text
+                     + (f"；{p['excluded']} 笔缺入场成交，未计入" if p and p["excluded"] else ""))
+    return lines
+
+
 def render(day: date, facts: dict, review: dict | None) -> str:
     """The Lark message (and the archived markdown body)."""
     lines = [f"🧭 每日复盘 · {day.isoformat()}"]
@@ -1113,6 +1259,7 @@ def render(day: date, facts: dict, review: dict | None) -> str:
     us = facts.get("us") or {}
     if us.get("benchmark_move_pct") is not None:
         lines.append(f"大盘：SPY {us['benchmark_move_pct']:+.2f}%")
+    lines += _trade_lines(facts)
     reads = facts.get("price_reads") or {}
     def names(found: dict) -> str:
         shown = "、".join(f"{t}（{why}）" for t, why in list(found.items())[:5])
