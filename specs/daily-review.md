@@ -173,8 +173,13 @@ prompt):
   counted, nor a mismatch); `unlinked` (a brief decide event without a ledger
   row, outside `n`); `feeds_only` (names with only a feeds decision, outside
   every other count). Null when the ledger cannot be read;
-- `closed_paper` (2026-12-17): the paper trades closed so far, one per
-  `run_id` whose latest outcome row has `paper.closed`. Return = realized P&L
+- `closed_paper` (2026-12-17): the paper trades recorded closed by the
+  **latest settlement** up to the day, one per
+  `run_id` whose latest outcome row has `paper.closed`. Settlement runs at the
+  start of a slot, so a trade that exits during the day is normally recorded
+  only by the next slot's: **today's exits may be missing**, with `n` 0 too.
+  The prompt and the message line both say so, and the prompt sends the model
+  to `fills` for today's exits. Return = realized P&L
   ÷ (average price × shares) of the run's own live entry order
   (`<date>-<session>-<ticker>-entry`, submitted by that run; a dry run or a
   bracket-leg row is never the entry). Rows settled or written after the day
@@ -326,6 +331,7 @@ reads it; the pretest behind it did not support relaxing a safeguard.
    nothing; a day undone at midnight is still reviewed within 3 days.
 9. The directional scoreboard, the day's Trader / PM funnel and the closed
    paper trades are separate facts; no closed trade never reads as a 0 % win
-   rate, and no row after the review's day is used.
+   rate, and no row after the review's day is used. The closed trades are
+   always stated as of the latest settlement, never as complete for today.
 10. The replay comparison is read-only and offline, and never counts a
     missing, unfilled, ambiguous or open replay as a win or a loss.

@@ -575,25 +575,125 @@ def test_the_validator_fails_closed_on_unusable_bars(mu, fallback, alpaca, yahoo
     assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=PRE_MARKET) == (None, None)
 
 
+NAN, INF = float("nan"), float("inf")
+
+
 @pytest.mark.unit
-@pytest.mark.parametrize(("position", "usable"), [(-1, False), (-15, False), (-16, True)])
-def test_a_bar_whose_range_was_filled_is_not_used(mu, monkeypatch, position, usable):
-    """A close without a high is filled from the day before by the cleaning:
-    harmless outside the fifteen bars read, never inside them."""
+@pytest.mark.parametrize(("position", "usable"), [(-1, False), (-2, False), (-15, False), (-16, True)])
+@pytest.mark.parametrize(("column", "value"), [
+    ("Open", NAN), ("High", NAN), ("Low", NAN),  # filled from a neighbouring session by the cleaning
+    ("Close", NAN),                              # its row dropped: the next true range spans two sessions
+    ("Close", INF), ("High", INF), ("Low", 0.0), ("Close", -5.0),
+    ("High", 50.0), ("Low", 500.0),              # below / above the bar's own close
+])
+def test_a_listed_bar_without_usable_prices_is_not_used(mu, monkeypatch, column, value, position, usable):
+    """Harmless before the fifteen bars read, never inside them."""
     frame = _yahoo(_rising(DAYS))
-    frame.iloc[position, frame.columns.get_loc("High")] = float("nan")
+    frame.iloc[position, frame.columns.get_loc(column)] = value
     monkeypatch.setattr(su.yf, "download", lambda *a, **k: frame.copy())
     expected = (119.0, 1.0) if usable else (None, None)
     assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=PRE_MARKET) == expected
 
 
 @pytest.mark.unit
-def test_one_missing_weekday_is_a_holiday_and_other_markets_close_for_weeks(mu):
-    mu["yahoo"] = _rising(DAYS[:-1])
-    assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=PRE_MARKET) == (118.0, 1.0)
-    mu["yahoo"] = _rising(DAYS[:-4])  # four weekdays short: fine in Hong Kong, not in New York
-    assert ar.default_ohlcv_fetcher("0700.HK", RUN_DAY, now=PRE_MARKET) == (115.0, 1.0)
+def test_the_rounding_of_adjusted_prices_is_not_an_impossible_bar(mu, monkeypatch):
+    """A dividend ratio can leave a high a few ulps under its own close."""
+    frame = _yahoo(_rising(DAYS))
+    frame["High"] *= 1 - 1e-12
+    frame["Low"] *= 1 + 1e-12
+    monkeypatch.setattr(su.yf, "download", lambda *a, **k: frame.copy())
+    assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=PRE_MARKET) == pytest.approx((119.0, 1.0))
+
+
+#: Yahoo lists the last two sessions without prices: the fallback is asked.
+YAHOO_TAIL = [*_rising(DAYS[:-2]), *((day, None) for day in DAYS[-2:])]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize(("position", "usable"), [(-1, False), (-2, False), (-15, False), (-16, True)])
+def test_a_hole_in_the_fallback_bars_is_not_used_either(mu, cached, position, usable):
+    rows = _rising(DAYS, first=200.0)
+    rows[position] = (rows[position][0], None)
+    mu["fallback"], mu["yahoo"] = "alpaca", YAHOO_TAIL
+    mu["alpaca"] = lambda: _yahoo(rows).reset_index()
+    if cached:  # the graph's read left both day files behind
+        assert su.load_ohlcv_with_source("MU", RUN_DAY.isoformat())[1] == "alpaca"
+    expected = (219.0, 1.0) if usable else (None, None)
+    assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=PRE_MARKET) == expected
+    assert mu["fetches"] == 1
+
+
+@pytest.mark.unit
+def test_a_yahoo_hole_never_rejects_a_complete_fallback_frame(mu):
+    rows = list(YAHOO_TAIL)
+    rows[-6] = (rows[-6][0], None)
+    mu["fallback"], mu["yahoo"] = "alpaca", rows
+    mu["alpaca"] = lambda: _yahoo(_rising(DAYS, first=200.0)).reset_index()
+    assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=PRE_MARKET) == (219.0, 1.0)
+
+
+@pytest.mark.unit
+def test_a_hole_between_priced_rows_changes_nothing_for_the_graph(mu):
+    """The graph is still served Yahoo without the row, and nobody asks
+    Alpaca; only the plan check refuses those bars."""
+    rows = _rising(DAYS)
+    rows[-5] = (rows[-5][0], None)
+    mu["fallback"], mu["yahoo"] = "alpaca", rows
+    frame, source = su.load_ohlcv_with_source("MU", RUN_DAY.isoformat())
+    assert source == "yahoo" and len(frame) == len(DAYS) - 1
+    assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=PRE_MARKET) == (None, None)
+    assert mu["fetches"] == 0
+
+
+@pytest.mark.unit
+def test_one_omitted_us_weekday_fails_without_asking_the_fallback(mu):
+    """A holiday or a missing session: without a calendar, the same thing.
+    The graph's own rule (two weekdays) is unchanged."""
+    mu["fallback"], mu["yahoo"] = "alpaca", _rising(DAYS[:-1])
+    assert su.load_ohlcv_with_source("MU", RUN_DAY.isoformat())[1] == "yahoo"
+    assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=PRE_MARKET) == (None, None)
+    assert mu["fetches"] == 0
+
+
+@pytest.mark.unit
+def test_fallback_bars_must_reach_the_last_finished_weekday_too(mu):
+    mu["fallback"], mu["yahoo"] = "alpaca", _rising(DAYS[:-2])
+    mu["alpaca"] = lambda: _yahoo(_rising(DAYS[:-1], first=200.0)).reset_index()  # newer, still one short
+    assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=PRE_MARKET) == (None, None)
+    assert mu["fetches"] == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("run_day", [date(2026, 12, 12), date(2026, 12, 13), date(2026, 12, 14)])
+@pytest.mark.parametrize(("newest", "expected"), [("2026-12-11", (117.0, 1.0)), ("2026-12-10", (None, None))])
+def test_a_weekend_rolls_back_to_friday(mu, run_day, newest, expected):
+    """Saturday, Sunday and Monday before the open all need Friday's bar."""
+    mu["yahoo"] = [row for row in _rising(DAYS) if row[0] <= newest]
+    now = datetime(run_day.year, run_day.month, run_day.day, 11, 0, tzinfo=timezone.utc)
+    assert ar.default_ohlcv_fetcher("MU", run_day, now=now) == expected
+
+
+@pytest.mark.unit
+def test_the_session_after_a_us_holiday_has_no_price_reference(mu):
+    """The documented cost: Thanksgiving (2026-11-26) reads as a missing bar."""
+    mu["yahoo"] = _rising([day.strftime("%Y-%m-%d") for day in pd.bdate_range(end="2026-11-25", periods=20)])
+    now = datetime(2026, 11, 27, 11, 0, tzinfo=timezone.utc)
+    assert ar.default_ohlcv_fetcher("MU", date(2026, 11, 27), now=now) == (None, None)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ticker", ["0700.HK", "600519.SS", "000001.SZ"])
+def test_cn_and_hk_are_exempt_from_the_weekday_rule_only(mu, ticker):
+    mu["yahoo"] = _rising(DAYS[:-4])  # these markets close for whole weeks
+    assert ar.default_ohlcv_fetcher(ticker, RUN_DAY, now=PRE_MARKET) == (115.0, 1.0)
     assert ar.default_ohlcv_fetcher("AMD", RUN_DAY, now=PRE_MARKET) == (None, None)
+
+
+@pytest.mark.unit
+def test_a_listed_hole_fails_a_cn_or_hk_plan_too(mu):
+    mu["yahoo"] = [*_rising(DAYS[:-4]), (DAYS[-4], None)]
+    assert ar.default_ohlcv_fetcher("0700.HK", RUN_DAY, now=PRE_MARKET) == (None, None)
 
 
 @pytest.mark.unit

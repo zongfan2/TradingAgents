@@ -21,7 +21,8 @@ Per session slot, from the day's pool file:
   except the cost cuts of specs/llm-cost.md R6: a session outside
   `TRADINGAGENTS_CORE_ANALYSIS_SESSIONS` runs no core jobs, and with
   `TRADINGAGENTS_CORE_SKIP_UNCHANGED=on` an unchanged recent HOLD with no
-  position is skipped (a held position is never skipped).
+  position is skipped (a held position is never skipped, and a positions
+  snapshot dated after the slot proves no absence: the ticker runs).
 - **opportunity**: members whose day's ticker brief has
   `catalyst_score ≥ analysis_trigger_threshold` (default 7.0). Brief absent or
   eval `fail` ⇒ no auto-trigger.
@@ -114,7 +115,9 @@ a re-collected brief with a stale predecessor eval — is `missing`.
    runs the deterministic validator from the ledger contract. Its price/ATR
    reference is read through the market analyst's own OHLCV loader — same
    cache, same opt-in fallback — up to the last finished session
-   (ohlcv-fallback.md "Plan validator"); unusable data fails the plan.
+   (ohlcv-fallback.md "Plan validator"); unusable data fails the plan: a
+   listed bar without usable prices, or a US series short of the last
+   finished weekday, a market holiday included.
 3. `plan_valid: false` ⇒ decision recorded as directional opinion; report
    flagged; never executed. HOLD ⇒ trivially valid, no levels.
 
@@ -130,7 +133,7 @@ described. Every US run now states one of three states, read from
 |---|---|---|
 | `LONG` | a fresh snapshot lists one position in the ticker with qty > 0 | `as_of`, qty, avg entry, unrealized P&L, tranches, protective stops |
 | `FLAT` | a fresh snapshot lists no shares of the ticker | `as_of`, qty 0 |
-| `UNKNOWN` | no snapshot, an unreadable or invalid one (one without a `positions` list included), one older than 1 trading day — also when it does not list the ticker — or an entry that is not a single long position | the reason, and `as_of` when there is one |
+| `UNKNOWN` | no snapshot, an unreadable or invalid one (one without a `positions` list included), one older than 1 trading day or dated after the slot — also when it does not list the ticker — or an entry that is not a single long position | the reason, and `as_of` when there is one |
 
 - The Trader and the Portfolio Manager receive the same block, byte for byte,
   followed by their own instructions for the state. Both are told that prior
@@ -146,6 +149,11 @@ described. Every US run now states one of three states, read from
   a BUY/SELL result as `HOLD`, keeps the raw `pm_rating` and the Trader's
   plan, and the run line (and its funnel event) carries the flag
   `position-unknown-hold`.
+- "Dated after the slot" compares `as_of`'s New York date with the slot date,
+  so a same-day evening rerun (already the next day in UTC) keeps its
+  snapshot, while a backfill of an earlier day can neither trade on today's
+  position nor read its absence as `FLAT`. This is the runner's rule only:
+  the shared staleness rule and the pool builder's coverage are unchanged.
 - Class shares match across spellings (broker `BRK.B`, pipeline `BRK-B`): a
   spelling difference must never read as `FLAT`.
 - CN/HK tickers get no block — the snapshot covers the US broker account
@@ -240,7 +248,7 @@ so the hashes describe what the run actually saw, not what is on disk later.
    failure + repair path.
 3. Ledger rows validate against the contract schema; arm isolation of
    memory/results dirs verified.
-4. Position state: fresh held ⇒ `LONG`, fresh unlisted ⇒ `FLAT`; stale (held
-   or not), absent, invalid ⇒ `UNKNOWN`; the Trader and Portfolio Manager
+4. Position state: fresh held ⇒ `LONG`, fresh unlisted ⇒ `FLAT`; stale or
+   dated after the slot (held or not), absent, invalid ⇒ `UNKNOWN`; the Trader and Portfolio Manager
    prompts carry the same facts; an `UNKNOWN` run never yields BUY/SELL;
    prompts without the runner's config keys are unchanged.

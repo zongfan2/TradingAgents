@@ -13,7 +13,7 @@ from stockstats import wrap
 from yfinance.exceptions import YFRateLimitError
 
 from .config import get_config
-from .symbol_utils import NoMarketDataError, normalize_symbol
+from .symbol_utils import NoMarketDataError, normalize_symbol, session_for_ticker
 from .utils import safe_ticker_component
 
 logger = logging.getLogger(__name__)
@@ -33,6 +33,10 @@ OHLCV_CACHE_TTL_SECONDS = 900
 # requested date is incomplete (specs/ohlcv-fallback.md): a normal pre-market
 # run misses 0 weekdays, a one-day market holiday 1.
 INCOMPLETE_MIN_MISSING_WEEKDAYS = 2
+
+# An adjusted High or Low may miss its own Open or Close by float rounding
+# (price × adjustment ratio); beyond this relative gap the bar is impossible.
+PRICE_ROUNDING = 1e-6
 
 # The only OHLCV fallback source (config ``ohlcv_fallback``); anything else
 # — the default "off" included — keeps the Yahoo-only behavior.
@@ -182,21 +186,28 @@ def priceless_tail(raw: pd.DataFrame, curr_date_dt: pd.Timestamp) -> list[pd.Tim
     return sorted(set(missing))
 
 
-def partial_bars(raw: pd.DataFrame, curr_date_dt: pd.Timestamp) -> list[pd.Timestamp]:
-    """Dates up to ``curr_date_dt`` with a Close but no Open, High or Low.
+def unusable_bars(raw: pd.DataFrame, curr_date_dt: pd.Timestamp) -> list[pd.Timestamp]:
+    """Dates up to ``curr_date_dt`` listed without four usable prices: an
+    Open, High, Low or Close that is missing, not finite or not positive, or a
+    High/Low inside the bar's other prices.
 
     Read from the frame as delivered, like :func:`priceless_tail`:
-    ``_clean_dataframe`` fills those prices from a neighbouring session.
+    ``_clean_dataframe`` fills a missing range price from a neighbouring
+    session and drops a row without a Close, so afterwards neither shows.
     """
     frame = _ensure_date_column(raw.reset_index() if "Date" not in raw.columns else raw)
-    if not {"Date", "Open", "High", "Low", "Close"} <= set(frame.columns):
+    if "Date" not in frame.columns:
         return []
     dates = pd.to_datetime(frame["Date"], errors="coerce")
     if getattr(dates.dt, "tz", None) is not None:
         dates = dates.dt.tz_localize(None)
-    prices = frame[["Open", "High", "Low", "Close"]].apply(pd.to_numeric, errors="coerce")
-    partial = prices["Close"].notna() & prices[["Open", "High", "Low"]].isna().any(axis=1)
-    keep = partial & dates.notna() & (dates.dt.normalize() <= curr_date_dt.normalize())
+    prices = frame.reindex(columns=["Open", "High", "Low", "Close"]).apply(pd.to_numeric, errors="coerce").astype(float)
+    usable = (np.isfinite(prices) & (prices > 0)).all(axis=1)
+    slack = 1 + PRICE_ROUNDING
+    possible = (prices["High"] * slack >= prices[["Open", "Low", "Close"]].max(axis=1)) & (
+        prices["Low"] <= prices[["Open", "Close"]].min(axis=1) * slack
+    )
+    keep = ~(usable & possible) & dates.notna() & (dates.dt.normalize() <= curr_date_dt.normalize())
     return sorted(set(dates[keep].dt.normalize()))
 
 
@@ -286,8 +297,9 @@ def _fallback_ohlcv(
     yahoo_newest: pd.Timestamp | None,
     reason: str,
     log_date: str | None = None,
-) -> pd.DataFrame | None:
-    """Alpaca daily bars for an incomplete Yahoo frame (specs/ohlcv-fallback.md).
+) -> tuple[pd.DataFrame, list[pd.Timestamp]] | None:
+    """Alpaca daily bars for an incomplete Yahoo frame (specs/ohlcv-fallback.md),
+    with the :func:`unusable_bars` of Alpaca's own rows.
 
     None — the caller keeps its Yahoo-only behavior — when the fallback is
     off, the symbol is not a US equity, the fetch fails, or the bars are not
@@ -323,6 +335,7 @@ def _fallback_ohlcv(
             fetched = fetch_daily_ohlcv(canonical, start_date.to_pydatetime())
             fetched.to_csv(cache_file, index=False, encoding="utf-8")
             frame = fetched
+        unusable = unusable_bars(frame, curr_date_dt)
         frame = _clean_dataframe(frame)
         frame = frame[frame["Date"] <= curr_date_dt]
         if frame.empty:
@@ -345,19 +358,16 @@ def _fallback_ohlcv(
         return None
     logger.warning("OHLCV for %s from Alpaca daily bars through %s (Yahoo: %s)", canonical, newest.date(), reason)
     _log_fallback_event(canonical, log_date, "served", reason, through=newest)
-    return frame
+    return frame, unusable
 
 
 class _LoadedOhlcv(NamedTuple):
-    """A served frame and what is wrong with the Yahoo rows behind it (both
-    lists are empty for fallback rows, whose bars are always whole)."""
+    """A served frame, its source, and the :func:`unusable_bars` of that
+    source's rows (never of the other's)."""
 
     frame: pd.DataFrame
     source: str
-    #: Sessions listed after the newest priced row without prices.
-    tail: list[pd.Timestamp]
-    #: Sessions whose Open, High or Low was filled by the cleaning.
-    partial: list[pd.Timestamp]
+    unusable: list[pd.Timestamp]
 
 
 def load_ohlcv(symbol: str, curr_date: str) -> pd.DataFrame:
@@ -387,30 +397,35 @@ def load_finished_ohlcv(
 
     The same loader, caches and fallback as ``load_ohlcv``, so the check runs
     on the series the analysis was served. Unlike it, never serves a frame
-    that stops short of the last finished session, a bar the cleaning filled,
-    or fewer than ``bars`` bars: raises NoMarketDataError instead.
+    that stops before the last finished weekday, a window with a listed but
+    unusable bar in it, or fewer than ``bars`` bars: raises NoMarketDataError
+    instead.
     """
-    from .alpaca_bars import alpaca_symbol
-
     canonical = normalize_symbol(symbol)
-    # ``last_day`` is finished and must be present, so completeness is judged
-    # from the day after it — the same count a pre-market graph run uses.
-    next_day = pd.to_datetime(last_day) + pd.Timedelta(days=1)
-    loaded = _load_ohlcv(symbol, last_day, due=next_day, log_date=requested_date)
+    day = pd.to_datetime(last_day).normalize()
+    # The fallback triggers count from the day after ``last_day``, as a
+    # pre-market graph run does: both reads then take the same source.
+    loaded = _load_ohlcv(symbol, last_day, due=day + pd.Timedelta(days=1), log_date=requested_date)
     frame = loaded.frame.sort_values("Date").drop_duplicates(subset="Date", keep="last")
     if frame.empty:
         raise NoMarketDataError(symbol, canonical, f"no priced rows on or before {last_day}")
-    # The weekday count only fits the US calendar: CN/HK close for whole weeks.
-    due = next_day if alpaca_symbol(canonical) is not None else frame["Date"].max()
-    reason = incomplete_reason(frame, loaded.tail, due)
-    if reason is not None:
-        raise NoMarketDataError(symbol, canonical, f"finished daily bars are incomplete: {reason}")
+    # No exchange calendar here: an omitted weekday may be a holiday or a
+    # missing session, so it fails (the price tape's rule). CN/HK close for
+    # whole weeks and are exempt; the 10-day stale guard covers them.
+    newest, expected = frame["Date"].iloc[-1].normalize(), pd.offsets.BDay().rollback(day)
+    if session_for_ticker(canonical) == "us" and newest < expected:
+        raise NoMarketDataError(
+            symbol, canonical,
+            f"newest finished bar is {newest.date()}, expected {expected.date()} (a missing session or a holiday)",
+        )
     if len(frame) < bars:
         raise NoMarketDataError(symbol, canonical, f"only {len(frame)} of {bars} finished daily bars")
     window = frame.tail(bars).reset_index(drop=True)
-    filled = [day for day in loaded.partial if day >= window["Date"].iloc[0]]
-    if filled:
-        raise NoMarketDataError(symbol, canonical, f"no Open, High or Low for {filled[-1].date()}")
+    holes = [hole for hole in loaded.unusable if hole >= window["Date"].iloc[0].normalize()]
+    if holes:
+        raise NoMarketDataError(
+            symbol, canonical, f"no usable Open, High, Low and Close for {holes[-1].date()} ({loaded.source})"
+        )
     return window
 
 
@@ -486,7 +501,7 @@ def _load_ohlcv(
                 log_date=log_date,
             )
             if fallback is not None:
-                return _LoadedOhlcv(fallback, OHLCV_FALLBACK_ALPACA, [], [])
+                return _LoadedOhlcv(fallback[0], OHLCV_FALLBACK_ALPACA, fallback[1])
             raise NoMarketDataError(
                 symbol, canonical, "Yahoo Finance returned no rows"
             )
@@ -494,7 +509,7 @@ def _load_ohlcv(
         data = downloaded
 
     tail = priceless_tail(data, curr_date_dt)
-    partial = partial_bars(data, curr_date_dt)
+    unusable = unusable_bars(data, curr_date_dt)
     data = _clean_dataframe(data)
 
     # Filter to curr_date to prevent look-ahead bias in backtesting
@@ -514,13 +529,13 @@ def _load_ohlcv(
             log_date=log_date,
         )
         if fallback is not None:
-            return _LoadedOhlcv(fallback, OHLCV_FALLBACK_ALPACA, [], [])
+            return _LoadedOhlcv(fallback[0], OHLCV_FALLBACK_ALPACA, fallback[1])
 
     # Reject a stale frame (latest row far older than curr_date) rather than
     # feeding year-old prices into indicators (#1021).
     _assert_ohlcv_not_stale(data, curr_date, symbol, canonical)
 
-    return _LoadedOhlcv(data, "yahoo", tail, partial)
+    return _LoadedOhlcv(data, "yahoo", unusable)
 
 
 def filter_financials_by_date(data: pd.DataFrame, curr_date: str) -> pd.DataFrame:

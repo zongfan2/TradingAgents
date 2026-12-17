@@ -527,7 +527,8 @@ The message keeps three things apart: the model's reading of the directional
 scoreboard (never trade profit); `今日 Trader/PM`, what each side said in the
 day's scheduled US brief runs before any gate; and `已平仓纸面交易`, the gross
 win rate and average winner of the closed paper trades. `暂无可统计的交易`
-means no data, not a 0 % win rate.
+means no data, not a 0 % win rate. That line is as of the latest settlement
+(the start of a slot): a trade that exited today usually appears the next day.
 
 ## 7d. Offline replay comparison (research only)
 
@@ -617,6 +618,12 @@ JSON-lines file (`outcome` served / failed / not-newer, with the error in
 `detail`); the daily review prints the day's as `行情兜底：…`. Other
 causes: check that ticker's `error` in
 `~/.tradingagents/funnel/<session>/<date>/analysis_runner.out.json`.
+
+**BUY plans invalid with `reference data unusable`.** The plan check found no
+price series it can trust (specs/ohlcv-fallback.md "Plan validator"); the
+runner's log names the reason per ticker. On the first US session after a
+market holiday this is expected for every ticker: the check has no exchange
+calendar, so it cannot tell the holiday from a missing session.
 
 **Component failure ≠ slot failure.** Every component failure/timeout is
 recorded in the status file and the slot continues, degrading per D12:

@@ -78,15 +78,32 @@ reads `load_finished_ohlcv`: the same loader, day caches and fallback as
   the child's cached frames are reused as they are, without a second download.
 - **Fails closed.** `load_ohlcv` may serve an incomplete Yahoo frame (rule 3);
   the validator never does. After the fallback had its chance it raises when
-  the last session has no prices, when a US equity's newest bar is 2 or more
-  finished weekdays short, when a bar it needs had no Open, High or Low
-  (cleaning would fill it from a neighbouring session), or when fewer than 15
-  bars exist (ATR14 and its first previous close). The BUY plan is then
+  the newest bar is not the last finished weekday's (below), when fewer than
+  15 priced bars exist (ATR14 and its first previous close), or when a listed
+  bar inside those 15, or after them, is unusable. The BUY plan is then
   invalid (`reference data unusable`) and never executes.
-- The weekday rule allows one missing weekday (a market holiday), as rule 2
-  does: a Yahoo frame that omits the last session altogether, rather than
-  listing it without prices, is still accepted. It is not applied to other
-  markets (week-long CN/HK holidays); the 10-day stale guard covers those.
+- **Unusable bar.** Judged on the rows as delivered, before cleaning: Open,
+  High, Low or Close is missing, not finite or ≤ 0, or High is below / Low is
+  above another price of the bar (beyond 1e-6 relative, the rounding of
+  adjusted prices). Cleaning would fill a missing range price from a
+  neighbouring session, and would drop a row without a Close, so that the next
+  true range spans two sessions. A bad bar before the 15 changes nothing.
+- The check covers Yahoo's and the fallback's rows alike, fresh or cached, and
+  each source answers for its own rows only: a Yahoo hole never rejects a
+  complete fallback frame. A hole between priced rows does not trigger the
+  fallback (the two triggers above are unchanged, and the graph was served
+  those Yahoo rows), so the plan is rejected, not checked on other bars.
+- **Last finished weekday.** There is no verified exchange calendar here, so
+  the rule is the price tape's (specs/price-tape.md): the newest bar must be
+  the latest finished weekday's (a weekend rolls back to Friday). A session
+  Yahoo omits altogether cannot be told from a holiday, so one missing weekday
+  fails too, where rule 2 lets the graph run on. The cost: the first session
+  after a US market holiday has no valid BUY plan. It makes no extra request:
+  one missing weekday is still not a reason to ask the fallback.
+- **CN/HK exception.** `.SS`, `.SZ` and `.HK` symbols skip the weekday rule
+  only (their markets close for whole weeks): a newest bar up to the stale
+  guard's 10 calendar days old is tolerated, so an omitted session can go
+  unseen there. Those plans never reach the execution adapter.
 - Reads are serialized in the runner: `yf.download` collects its result in
   module globals, so two concurrent ticker jobs could swap prices.
 - Its event-log lines carry the analysis date, like the graph's.
@@ -182,6 +199,7 @@ on an incomplete frame is appended to that file as one JSON line:
    (symbol, date, outcome) per process; without one, nothing is written; a
    failing write never fails the read.
 9. The plan validator's last close and ATR14 come from the frame the graph
-   was served (fallback rows included), never from an unfinished or
-   incomplete bar; without usable data it returns none and the BUY plan is
-   invalid.
+   was served (fallback rows included), never from an unfinished bar, across
+   a listed hole, or (CN/HK aside) from a series that stops before the last
+   finished weekday; without usable data it returns none and the BUY plan is
+   invalid. What the graph is served does not change.

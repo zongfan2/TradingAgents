@@ -728,9 +728,11 @@ def return_stats(returns: list[float]) -> dict:
 
 
 def closed_paper(config: PipelineConfig, day: date) -> dict | None:
-    """Gross returns of the paper trades closed by ``day``, one per run, on
-    the filled notional of the run's own live entry; None when the ledger
-    cannot be read. Rows are cut at the day, not at ``settled_at``: settle
+    """Gross returns of the paper trades the latest settlement up to ``day``
+    recorded closed, one per run, on the filled notional of the run's own live
+    entry; None when the ledger cannot be read. An exit of ``day`` itself is
+    normally settled by the next slot, so it may be missing: readers must be
+    told. Rows are cut at the day, not at ``settled_at``: settle
     stamps its start, before the refresh that writes the fills it reads."""
     from pipeline.execution_adapter import latest_live_states
     from webui.aggregates import latest_outcomes
@@ -1080,7 +1082,9 @@ brief_used 不为空表示分析用的是那一天的旧简报（当天简报缺
   trader_buy 为 Trader 计划是 BUY，both_buy_valid 为双方都是 BUY 且计划有效（还没经过简报评估、行情和风控闸门，不等于下单），
   mismatch 为只有一方是 BUY，plan_invalid 为计划无效，errors 为分析出错，incomplete 为评级或计划没有记录，
   unlinked 为有决策事件但台账没有对应行，feeds_only 为只跑了 feeds 组的股票数（不计入前面各项）；
-- closed_paper 是截至今天已平仓的纸面交易：win_rate_pct 为毛胜率，mean_win_pct 为盈利单的平均收益率，
+- closed_paper 是截至最近一次结算记为已平仓的纸面交易，不是截至今天收盘：结算在每个时段开始时进行，今天盘中平仓的交易
+  通常要到下一个时段才计入，可能不在其中（n 为 0 时也一样），今天的平仓看 fills 里 order_kind 为 stop、target、close 的成交；
+  win_rate_pct 为毛胜率，mean_win_pct 为盈利单的平均收益率，
   mean_return_pct 为全部已平仓交易的平均收益率，都按入场成交金额计算、未扣费用；excluded 为缺少入场成交、没有计入的笔数。
   n 为 0 表示还没有数据，不是胜率 0；wins 为 0 而 n 大于 0 才是胜率 0。谈交易胜率和盈利单收益时只能引用这一组。
 trader_pm_funnel 或 closed_paper 为 null 表示台账没有读到。
@@ -1220,6 +1224,11 @@ def reviewed(call, prompt: str, clock=None) -> dict:
         return checked_review(call(prompt + REVIEW_RETRY_NOTE.format(reason=exc), timeout_s=left))
 
 
+#: Ends the closed-trades line, with no trade counted too: an exit is recorded
+#: by the next slot's settlement, after the review of its own day.
+SETTLEMENT_NOTE = "截至最近一次结算，今天的平仓可能尚未计入"
+
+
 def _trade_lines(facts: dict) -> list[str]:
     """The Trader / PM funnel and the closed paper trades, one line each."""
     lines = []
@@ -1242,7 +1251,8 @@ def _trade_lines(facts: dict) -> list[str]:
             text = (f"{p['n']} 笔｜毛胜率 {p['win_rate_pct']:.1f}%（{p['wins']}/{p['n']}）｜{winner}"
                     f"｜全部平均 {p['mean_return_pct']:+.2f}%（按入场成交额，未扣费用）")
         lines.append("已平仓纸面交易：" + text
-                     + (f"；{p['excluded']} 笔缺入场成交，未计入" if p and p["excluded"] else ""))
+                     + (f"；{p['excluded']} 笔缺入场成交，未计入" if p and p["excluded"] else "")
+                     + ("" if p is None else "；" + SETTLEMENT_NOTE))
     return lines
 
 

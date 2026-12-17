@@ -46,8 +46,13 @@ validator. Definitions used by the validator: **entry mid** = midpoint of
 or before the analysis date from the same OHLCV series the market analyst was
 served (an in-progress bar is never a close);
 **ATR14** = 14-period average true range on the finished daily bars of that
-series. When either cannot be established — the last finished session has no
-complete bar, or fewer than 15 finished bars exist — a BUY plan is invalid.
+series. When either cannot be established a BUY plan is invalid: fewer than 15
+finished bars exist, a listed bar among those 15 lacks a usable Open, High, Low
+or Close, or the newest bar is not the latest finished weekday's. No exchange
+calendar is consulted, so a US market holiday fails that last rule as a missing
+session does. CN/HK symbols are exempt from it (week-long closures): their
+newest bar may be up to 10 calendar days old (specs/ohlcv-fallback.md "Plan
+validator").
 
 - BUY: `stop < entry_zone[0] ≤ entry_zone[1] < min(targets)`; entry mid within
   ±10% of last close; stop distance (entry mid − stop) within
@@ -190,7 +195,9 @@ every held name the core yaml does not list to the session's core layer
 warning rather than dropping coverage. The adapter itself never reads it (it
 checks live broker state at submit time), and an `as_of` older than 1
 trading day means the state is `UNKNOWN` — for a ticker it does not list too:
-a stale snapshot proves neither a position nor its absence. A snapshot
+a stale snapshot proves neither a position nor its absence. An `as_of` whose
+New York date is after the slot date (a backfill, a late rerun) is `UNKNOWN`
+too: it shows what was held later, not at the slot. A snapshot
 without a `positions` list is `UNKNOWN` as well, never `FLAT`.
 
 `next_session` (optional, nullable) is the first US trading session strictly

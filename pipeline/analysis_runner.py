@@ -1046,6 +1046,13 @@ def _weekdays_between(start: date, end: date) -> int:
     )
 
 
+def _snapshot_after_slot(snapshot: PositionsSnapshot, slot_date: date) -> bool:
+    """Whether the snapshot was taken on a later New York day than the slot's
+    (a backfill, a late rerun): it shows what was held then, not at the slot.
+    ``position_snapshot_stale`` only looks for snapshots that are too old."""
+    return session_date("us", snapshot.as_of) > slot_date
+
+
 PriceMove = Callable[[str, date, date], "tuple[float, float] | None"]
 
 
@@ -1094,7 +1101,7 @@ def select_core_runs(
       eval is ``pass``/``warn`` and its catalyst score is below the trigger
       threshold; and its price has not moved since that HOLD (no session
       at or beyond ``CORE_MOVE_SESSION_PCT``, total below
-      ``CORE_MOVE_TOTAL_PCT``). Any doubt (no or stale snapshot, no prior
+      ``CORE_MOVE_TOTAL_PCT``). Any doubt (no, stale or later snapshot, no prior
       decision, no brief, no score, eval ``fail``/missing, an unknown price
       move, an earlier day's brief served for today) runs it.
     """
@@ -1104,7 +1111,7 @@ def select_core_runs(
         return [], [(t, "core-session-off", reason, {}) for t in core_tickers]
     if not settings.core_skip_unchanged or positions is None or position_snapshot_stale(
         positions.as_of, slot_date, positions.next_session
-    ):
+    ) or _snapshot_after_slot(positions, slot_date):
         return list(core_tickers), []
     held = {p.ticker.upper() for p in positions.positions if p.qty or p.open_orders}
     # A ticker that already has a scheduled row today is left to the
@@ -1219,6 +1226,8 @@ def position_context_for(
     as_of = f"- positions as_of: {to_utc_iso(snapshot.as_of)}"
     if position_snapshot_stale(snapshot.as_of, slot_date, snapshot.next_session):
         return unknown("positions snapshot is older than 1 trading day", as_of)
+    if _snapshot_after_slot(snapshot, slot_date):
+        return unknown(f"positions snapshot was taken after the {slot_date.isoformat()} slot", as_of)
     if "positions" not in snapshot.model_fields_set:
         return unknown("positions snapshot carries no positions list", as_of)
     symbol = _broker_symbol(ticker)

@@ -1425,6 +1425,51 @@ def test_position_state_matrix(held, ticker, state):
 
 
 @pytest.mark.unit
+def test_a_snapshot_taken_after_the_slot_is_unknown_for_held_and_unlisted_tickers(tmp_path):
+    """A backfill reads today's positions.json: it proves neither a position
+    nor its absence on the earlier day."""
+    config = make_config(tmp_path)
+    write_pool(config, "us", SLOT, core=("AAA", "BBB"))
+    _write_positions(config, "2026-08-10T12:00:00Z")  # the Monday after the Friday slot
+    child = FakeChild()
+    run(config, make_resolvers(None), child)
+    contexts = {spec.ticker: spec.position_context for spec in child.specs}
+    for ticker in ("AAA", "BBB"):
+        assert contexts[ticker].startswith("Position state: UNKNOWN\n")
+        assert "taken after the 2026-08-07 slot" in contexts[ticker]
+        assert "qty" not in contexts[ticker]
+    # The shared staleness rule still only asks whether a snapshot is too old.
+    assert ar.position_snapshot_stale(datetime(2026, 8, 10, 12, 0, tzinfo=timezone.utc), SLOT) is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("as_of", "state"), [
+    (datetime(2026, 8, 8, 1, 0, tzinfo=timezone.utc), "FLAT"),     # 21:00 New York on the slot's own day
+    (datetime(2026, 8, 8, 5, 0, tzinfo=timezone.utc), "UNKNOWN"),  # 01:00 New York the next day
+])
+def test_a_later_snapshot_is_judged_by_its_new_york_day(as_of, state):
+    snapshot = _snapshot().model_copy(update={"as_of": as_of})
+    assert ar.position_context_for(snapshot, "MSFT", SLOT).startswith(f"Position state: {state}\n")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("as_of", "runs"), [
+    (datetime(2026, 8, 7, 5, 0, tzinfo=timezone.utc), []),
+    (datetime(2026, 8, 10, 12, 0, tzinfo=timezone.utc), ["AAA"]),
+])
+def test_a_snapshot_taken_after_the_slot_never_skips_a_core_run_as_flat(as_of, runs):
+    hold = {"run_id": "2026-08-06-us-AAA-brief-1", "ticker": "AAA", "date": "2026-08-06",
+            "session": "us", "arm": "brief", "trigger": "core", "decision": "HOLD"}
+    run_, _skipped = ar.select_core_runs(
+        ["AAA"], session="us", slot_date=SLOT, settings=ar.RunnerSettings(core_skip_unchanged=True),
+        decision_rows=[hold], positions=_snapshot().model_copy(update={"as_of": as_of}),
+        inspect_ticker=lambda t: ar.BriefInfo("pass", catalyst_score=3.0, brief_date=SLOT),
+        price_move=lambda *_: (0.0, 0.0),
+    )
+    assert run_ == runs
+
+
+@pytest.mark.unit
 def test_a_cn_ticker_gets_no_position_claim():
     """The snapshot is the US broker's: it cannot say a CN/HK name is flat."""
     assert ar.position_context_for(_snapshot(), "0700.HK", SLOT) is None

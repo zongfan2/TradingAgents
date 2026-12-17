@@ -1534,6 +1534,26 @@ def test_no_closed_trade_is_not_a_zero_win_rate(tmp_path):
 
 
 @pytest.mark.unit
+def test_the_closed_trades_line_is_stated_as_of_the_latest_settlement(tmp_path):
+    """A trade that exits today is settled by the next slot: the review of its
+    own day neither counts it nor reads as if nothing had closed."""
+    cfg = config(tmp_path)
+    note = "截至最近一次结算，今天的平仓可能尚未计入"
+
+    def line():
+        facts = {"date": DAY.isoformat(), "closed_paper": dr.closed_paper(cfg, DAY)}
+        return next(x for x in dr.render(DAY, facts, None).splitlines() if x.startswith("已平仓纸面交易"))
+
+    _trade(cfg, "EXIT", 100.0, closed=False)  # this morning's settlement: still open
+    _trade(cfg, "EXIT", 100.0, settled_at="2026-11-05T10:00:00Z")  # its exit, settled the next morning
+    assert dr.closed_paper(cfg, DAY)["n"] == 0
+    assert "暂无可统计的交易（不是胜率 0）" in line() and line().endswith(note)
+    _trade(cfg, "WIN", 100.0)
+    assert "：1 笔｜" in line() and line().endswith(note)
+    assert dr.closed_paper(cfg, DAY + timedelta(days=1))["n"] == 2
+
+
+@pytest.mark.unit
 def test_the_prompt_keeps_direction_funnel_and_trades_apart(tmp_path, archive, monkeypatch):
     cfg = config(tmp_path)
     slot(cfg)
@@ -1545,7 +1565,10 @@ def test_the_prompt_keeps_direction_funnel_and_trades_apart(tmp_path, archive, m
     rules, facts = prompts[0][:start], json.loads(prompts[0][start:])
     assert facts["closed_paper"]["n"] == 1 and facts["trader_pm_funnel"]["both_buy_valid"] == 1
     assert "never trade profit" in facts["scoreboard"]["definition"]
+    assert "截至今天已平仓" not in rules
     for rule in ("scoreboard 只衡量方向判断", "n 为 0 表示还没有数据，不是胜率 0",
+                 "closed_paper 是截至最近一次结算记为已平仓的纸面交易，不是截至今天收盘",
+                 "可能不在其中（n 为 0 时也一样）",
                  "positions 为空列表表示当前空仓：这时不要提出只影响持仓提醒的优化"):
         assert rule in rules
     assert "今日 Trader/PM（美股定时简报组 1 只）" in text and "已平仓纸面交易：1 笔" in text
