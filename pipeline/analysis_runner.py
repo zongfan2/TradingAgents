@@ -1046,11 +1046,45 @@ def _weekdays_between(start: date, end: date) -> int:
     )
 
 
-def _snapshot_after_slot(snapshot: PositionsSnapshot, slot_date: date) -> bool:
-    """Whether the snapshot was taken on a later New York day than the slot's
-    (a backfill, a late rerun): it shows what was held then, not at the slot.
-    ``position_snapshot_stale`` only looks for snapshots that are too old."""
-    return session_date("us", snapshot.as_of) > slot_date
+def _missed_close(snapshot: PositionsSnapshot, slot_date: date) -> date | None:
+    """The first weekday before the slot whose regular New York close came
+    after the snapshot (that session's fills may be missing), or None.
+
+    ``next_session`` excuses only the days strictly between ``as_of``'s UTC
+    date and itself: not the snapshot's own New York day, nor the UTC date of
+    an evening snapshot, already the next New York day. Any other weekday
+    counts as a session closing at 16:00, so a holiday or an early close can
+    only make the state UNKNOWN. Nothing is said about the slot day's fills.
+    """
+    from pipeline.settle import close_instant, market_hours
+
+    hours = market_hours("SPY")
+    utc_day = snapshot.as_of.astimezone(timezone.utc).date()
+    day = session_date("us", snapshot.as_of)
+    while day < slot_date:
+        no_session = day.weekday() >= 5 or (
+            snapshot.next_session is not None and utc_day < day < snapshot.next_session
+        )
+        if not no_session and snapshot.as_of < close_instant(day, hours):
+            return day
+        day += timedelta(days=1)
+    return None
+
+
+def _snapshot_doubt(snapshot: PositionsSnapshot, slot_date: date) -> str | None:
+    """Why the snapshot proves neither a position nor its absence at the slot,
+    or None when it does (spec "Position state"). The prompts and the core
+    skip share this check; ``position_snapshot_stale`` stays the shared rule."""
+    if position_snapshot_stale(snapshot.as_of, slot_date, snapshot.next_session):
+        return "positions snapshot is older than 1 trading day"
+    if session_date("us", snapshot.as_of) > slot_date:  # a backfill, a late rerun
+        return f"positions snapshot was taken after the {slot_date.isoformat()} slot"
+    missed = _missed_close(snapshot, slot_date)
+    if missed is not None:
+        return f"positions snapshot was taken before the {missed.isoformat()} close"
+    if "positions" not in snapshot.model_fields_set:  # absent is not "none held"
+        return "positions snapshot carries no positions list"
+    return None
 
 
 PriceMove = Callable[[str, date, date], "tuple[float, float] | None"]
@@ -1101,8 +1135,8 @@ def select_core_runs(
       eval is ``pass``/``warn`` and its catalyst score is below the trigger
       threshold; and its price has not moved since that HOLD (no session
       at or beyond ``CORE_MOVE_SESSION_PCT``, total below
-      ``CORE_MOVE_TOTAL_PCT``). Any doubt (no, stale or later snapshot, one
-      without a positions list, no prior decision, no brief, no score, eval
+      ``CORE_MOVE_TOTAL_PCT``). Any doubt (no snapshot, one in
+      :func:`_snapshot_doubt`, no prior decision, no brief, no score, eval
       ``fail``/missing, an unknown price move, an earlier day's brief served
       for today) runs it.
     """
@@ -1113,9 +1147,7 @@ def select_core_runs(
     if (
         not settings.core_skip_unchanged
         or positions is None
-        or "positions" not in positions.model_fields_set  # absent is not "none held"
-        or position_snapshot_stale(positions.as_of, slot_date, positions.next_session)
-        or _snapshot_after_slot(positions, slot_date)
+        or _snapshot_doubt(positions, slot_date) is not None
     ):
         return list(core_tickers), []
     held = {_broker_symbol(p.ticker) for p in positions.positions if p.qty or p.open_orders}
@@ -1229,12 +1261,9 @@ def position_context_for(
     if snapshot is None:
         return unknown("positions snapshot absent or invalid")
     as_of = f"- positions as_of: {to_utc_iso(snapshot.as_of)}"
-    if position_snapshot_stale(snapshot.as_of, slot_date, snapshot.next_session):
-        return unknown("positions snapshot is older than 1 trading day", as_of)
-    if _snapshot_after_slot(snapshot, slot_date):
-        return unknown(f"positions snapshot was taken after the {slot_date.isoformat()} slot", as_of)
-    if "positions" not in snapshot.model_fields_set:
-        return unknown("positions snapshot carries no positions list", as_of)
+    doubt = _snapshot_doubt(snapshot, slot_date)
+    if doubt is not None:
+        return unknown(doubt, as_of)
     symbol = _broker_symbol(ticker)
     entries = [p for p in snapshot.positions if _broker_symbol(p.ticker) == symbol and p.qty != 0]
     if not entries:

@@ -1364,16 +1364,20 @@ def test_both_arms_of_a_pair_get_the_same_position_facts(tmp_path):
 
 
 @pytest.mark.unit
-def test_stale_position_snapshot_is_unknown_for_held_and_unlisted_tickers(tmp_path):
+@pytest.mark.parametrize(("as_of", "reason"), [
+    ("2026-08-05T12:00:00Z", "older than 1 trading day"),  # Wednesday; Thursday missed
+    ("2026-08-06T10:00:00Z", "taken before the 2026-08-06 close"),  # Thursday 06:00 New York
+])
+def test_stale_position_snapshot_is_unknown_for_held_and_unlisted_tickers(tmp_path, as_of, reason):
     config = make_config(tmp_path)
     write_pool(config, "us", SLOT, core=("AAA", "BBB"))
-    _write_positions(config, "2026-08-05T12:00:00Z")  # Wednesday; Thursday missed
+    _write_positions(config, as_of)
     child = FakeChild()
     run(config, make_resolvers(None), child)
     contexts = {spec.ticker: spec.position_context for spec in child.specs}
     for ticker in ("AAA", "BBB"):
         assert contexts[ticker].startswith("Position state: UNKNOWN\n")
-        assert "2026-08-05T12:00:00Z" in contexts[ticker]
+        assert as_of in contexts[ticker] and reason in contexts[ticker]
         assert "qty" not in contexts[ticker]  # no stale numbers
 
 
@@ -1453,15 +1457,16 @@ def test_a_later_snapshot_is_judged_by_its_new_york_day(as_of, state):
     assert ar.position_context_for(snapshot, "MSFT", SLOT).startswith(f"Position state: {state}\n")
 
 
-def _core_runs(positions: PositionsSnapshot, ticker: str = "AAA") -> list[str]:
+def _core_runs(positions: PositionsSnapshot, ticker: str = "AAA", slot: date = SLOT) -> list[str]:
     """The core runs of a ticker that only its position can keep from being
     skipped: a HOLD yesterday, a quiet brief today, no price move."""
-    hold = {"run_id": f"2026-08-06-us-{ticker}-brief-1", "ticker": ticker, "date": "2026-08-06",
+    day = (slot - timedelta(days=1)).isoformat()
+    hold = {"run_id": f"{day}-us-{ticker}-brief-1", "ticker": ticker, "date": day,
             "session": "us", "arm": "brief", "trigger": "core", "decision": "HOLD"}
     run_, skipped = ar.select_core_runs(
-        [ticker], session="us", slot_date=SLOT, settings=ar.RunnerSettings(core_skip_unchanged=True),
+        [ticker], session="us", slot_date=slot, settings=ar.RunnerSettings(core_skip_unchanged=True),
         decision_rows=[hold], positions=positions,
-        inspect_ticker=lambda t: ar.BriefInfo("pass", catalyst_score=3.0, brief_date=SLOT),
+        inspect_ticker=lambda t: ar.BriefInfo("pass", catalyst_score=3.0, brief_date=slot),
         price_move=lambda *_: (0.0, 0.0),
     )
     assert run_ + [entry[0] for entry in skipped] == [ticker]
@@ -1475,6 +1480,60 @@ def _core_runs(positions: PositionsSnapshot, ticker: str = "AAA") -> list[str]:
 ])
 def test_a_snapshot_taken_after_the_slot_never_skips_a_core_run_as_flat(as_of, runs):
     assert _core_runs(_snapshot().model_copy(update={"as_of": as_of})) == runs
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("as_of", "next_session", "slot", "usable"), [
+    # Taken before the previous session's close: its fills are missing.
+    ("2026-08-06T10:00:00Z", None, "2026-08-07", False),
+    ("2026-08-06T10:00:00Z", "2026-08-07", "2026-08-07", False),
+    ("2026-08-06T19:59:00Z", "2026-08-07", "2026-08-07", False),
+    ("2026-08-06T20:00:00Z", "2026-08-07", "2026-08-07", True),
+    ("2026-08-07T12:20:00Z", "2026-08-10", "2026-08-10", False),  # Friday pre-market, Monday slot
+    # The slot's own New York day, as it is; after Friday's close for Monday.
+    ("2026-08-07T12:20:00Z", "2026-08-10", "2026-08-07", True),
+    ("2026-08-07T21:00:00Z", None, "2026-08-10", True),
+    ("2026-08-08T00:30:00Z", "2026-08-10", "2026-08-10", True),   # Friday evening, Saturday in UTC
+    # Wednesday 19:30 New York: next_session skips Thursday, its UTC date.
+    ("2026-12-17T00:30:04Z", "2026-12-18", "2026-12-17", True),
+    ("2026-12-17T00:30:04Z", "2026-12-18", "2026-12-18", False),
+    ("2026-12-17T00:30:04Z", None, "2026-12-18", False),
+    # Holidays after the snapshot's day: Labor Day, Thanksgiving.
+    ("2026-09-04T21:00:00Z", "2026-09-08", "2026-09-08", True),
+    ("2026-09-04T21:00:00Z", None, "2026-09-08", False),
+    ("2026-11-25T22:00:00Z", "2026-11-27", "2026-11-27", True),
+    ("2026-11-25T20:00:00Z", "2026-11-27", "2026-11-27", False),  # 15:00 New York
+    # Doubt is UNKNOWN: a holiday that is the UTC date, an early (13:00) close.
+    ("2026-11-26T01:00:00Z", "2026-11-27", "2026-11-27", False),
+    ("2026-11-27T19:00:00Z", "2026-11-30", "2026-11-30", False),
+    # 20:30Z is after the close in summer time and before it in winter time.
+    ("2026-03-05T20:30:00Z", "2026-03-06", "2026-03-06", False),
+    ("2026-03-12T20:30:00Z", "2026-03-13", "2026-03-13", True),
+    ("2026-10-30T20:30:00Z", "2026-11-02", "2026-11-02", True),
+    ("2026-11-05T20:30:00Z", "2026-11-06", "2026-11-06", False),
+    ("2026-11-05T21:00:00Z", "2026-11-06", "2026-11-06", True),
+])
+def test_an_earlier_days_snapshot_must_follow_every_close_before_the_slot(
+    as_of, next_session, slot, usable
+):
+    """One check for the prompts (held and unlisted tickers) and the core skip."""
+    payload = _snapshot(("MSFT", 5.0)).model_dump(mode="json")
+    snapshot = PositionsSnapshot.model_validate(
+        {**payload, "as_of": as_of, "next_session": next_session}
+    )
+    day = date.fromisoformat(slot)
+    for ticker, state in (("MSFT", "LONG"), ("AAA", "FLAT")):
+        text = ar.position_context_for(snapshot, ticker, day)
+        assert text.startswith(f"Position state: {state if usable else 'UNKNOWN'}\n")
+        assert ("- qty: " in text) is usable
+    assert _core_runs(snapshot, slot=day) == ([] if usable else ["AAA"])
+
+
+@pytest.mark.unit
+def test_the_missed_close_check_leaves_the_shared_stale_rule_alone():
+    thursday = datetime(2026, 8, 6, 10, 0, tzinfo=timezone.utc)
+    assert ar.position_snapshot_stale(thursday, SLOT) is False
+    assert ar.position_snapshot_stale(thursday, SLOT, next_session=SLOT) is False
 
 
 @pytest.mark.unit
@@ -1580,7 +1639,7 @@ def test_load_positions_rejects_out_of_window_next_session(tmp_path):
 @pytest.mark.unit
 def test_position_context_honors_snapshot_next_session():
     snapshot = PositionsSnapshot(
-        as_of=datetime(2026, 11, 25, 20, 0, tzinfo=timezone.utc),
+        as_of=datetime(2026, 11, 25, 22, 0, tzinfo=timezone.utc),  # after Wednesday's close
         next_session=date(2026, 11, 27),
         equity=100_000.0,
         positions=[

@@ -197,8 +197,10 @@ checks live broker state at submit time), and an `as_of` older than 1
 trading day means the state is `UNKNOWN` — for a ticker it does not list too:
 a stale snapshot proves neither a position nor its absence. An `as_of` whose
 New York date is after the slot date (a backfill, a late rerun) is `UNKNOWN`
-too: it shows what was held later, not at the slot. A snapshot
-without a `positions` list is `UNKNOWN` as well, never `FLAT`.
+too: it shows what was held later, not at the slot. So is one from an earlier
+New York day with a weekday's regular close between it and the slot day: that
+session's fills may be missing (specs/analysis-runner.md "Position state"). A
+snapshot without a `positions` list is `UNKNOWN` as well, never `FLAT`.
 
 `next_session` (optional, nullable) is the first US trading session strictly
 after `as_of`'s UTC date, from the broker calendar at write time; it must
@@ -208,7 +210,10 @@ cannot query the broker (Rule 2), so this field is how it counts trading
 days: the snapshot is stale iff `next_session` is earlier than the slot
 date. Null or absent (calendar unavailable, or a pre-field snapshot) ⇒ the
 runner falls back to counting weekdays, which can only over-report
-staleness around a holiday, never under-report it.
+staleness around a holiday, never under-report it. The field says nothing
+about `as_of`'s UTC date itself — for a New York evening snapshot already the
+next New York day — nor whether the snapshot's own session had closed; the
+runner checks those closes separately (above).
 
 ## outcomes.jsonl record (settle step only)
 
