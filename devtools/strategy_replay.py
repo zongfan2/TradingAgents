@@ -14,7 +14,7 @@ import os
 import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -95,14 +95,25 @@ def brief_state(record: DecisionRecord, config: PipelineConfig) -> str:
     return {None: "non-mixed", "mixed-brief": "mixed"}.get(reason, "unverified")
 
 
+def _stamped_by(value: object, until: date) -> bool:
+    """Whether a ledger timestamp falls on or before the UTC day ``until``;
+    a missing, malformed or naive one does not."""
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return moment.tzinfo is not None and moment.astimezone(timezone.utc).date() <= until
+    except (ValueError, OverflowError):
+        return False
+
+
 def compare(decision_rows: Sequence[Mapping], outcome_rows: Sequence[Mapping], config: PipelineConfig, *,
             until: date | None = None, split: date | None = None, cost_bps: float = 0.0) -> dict:
     """The whole report (specs/daily-review.md R4)."""
-    if until is not None:
-        outcome_rows = [r for r in outcome_rows if str(r.get("settled_at") or "9")[:10] <= until.isoformat()]
+    if until is not None:  # before any selection: a later rerun of an old slot must not replace its attempt
+        decision_rows = [r for r in decision_rows if str(r.get("date") or "9")[:10] <= until.isoformat()
+                         and _stamped_by(r.get("decided_at"), until)]
+        outcome_rows = [r for r in outcome_rows if _stamped_by(r.get("settled_at"), until)]
     outcomes = latest_outcomes(outcome_rows)
     records, unparseable = scheduled_buys(decision_rows)
-    records = [r for r in records if until is None or r.date <= until]
     states: Counter[str] = Counter()
     trades = []
     for record in records:
@@ -148,7 +159,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m devtools.strategy_replay", description=__doc__.splitlines()[0])
     parser.add_argument("--ledger-dir", help="default: the pipeline's ledger directory")
     parser.add_argument("--ticker-brief-dir", help="default: the pipeline's ticker brief directory")
-    parser.add_argument("--until", type=date.fromisoformat, help="ignore later decisions and later-settled outcomes")
+    parser.add_argument("--until", type=date.fromisoformat, help="ignore rows decided or settled after this UTC day")
     parser.add_argument("--split", type=date.fromisoformat, help="first date of the later period")
     parser.add_argument("--cost-bps", type=float, default=0.0, help="round-trip cost per trade, in basis points")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")

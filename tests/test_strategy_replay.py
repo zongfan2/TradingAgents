@@ -32,6 +32,17 @@ def settle(cfg, row, rr=None, settled="2026-11-20T10:00:00Z", **fields):
         handle.write(json.dumps({"run_id": row["run_id"], "settled_at": settled, "execution_replay": replay}) + "\n")
 
 
+def add_attempt(cfg, row, n, decided, **fields):
+    """Both arms of pair attempt ``n`` on ``row``'s slot, decided at ``decided``
+    (``write_decision`` stamps every row 2026-08-07); returns the brief row."""
+    slot = f"{row['date']}-us-{row['ticker']}"
+    arms = [{**row, "run_id": f"{slot}-{arm}-{n}", "pair_id": f"{slot}-a{n}", "arm": arm, "decided_at": decided,
+             **fields} for arm in ("brief", "feeds")]
+    with open(cfg.ledger_dir / "decisions.jsonl", "a", encoding="utf-8") as handle:
+        handle.writelines(json.dumps(arm) + "\n" for arm in arms)
+    return arms[0]
+
+
 def rows(cfg, name):
     return [json.loads(line) for line in (cfg.ledger_dir / f"{name}.jsonl").read_text().splitlines()]
 
@@ -137,6 +148,42 @@ def test_until_ignores_later_decisions_and_later_settlements(ledger):
     report = compare(cfg, until=date(2026, 11, 20))
     assert report["results"]["any_eval"]["all"]["whole"]["wins"] == 2
     assert compare(cfg, until=date(2026, 11, 3))["plans"] == 2
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("pair", [{}, {"pair_id": None}], ids=["paired", "unpaired"])
+@pytest.mark.parametrize("change", [{"decision": "HOLD", "plan": None}, {}], ids=["hold", "buy"])
+def test_a_later_rerun_of_an_old_slot_leaves_the_bounded_report_unchanged(ledger, pair, change):
+    cfg, _buy = ledger
+    until = date(2026, 11, 20)
+    slot = {**rows(cfg, "decisions")[0], "ticker": "AVGO"}
+    settle(cfg, add_attempt(cfg, slot, 1, "2026-11-02T14:00:00Z", **pair), 1.0)
+    bounded = compare(cfg, until=until)
+    assert bounded["states"] == {"closed": 5} and bounded["results"]["any_eval"]["all"]["whole"]["wins"] == 3
+    rerun = add_attempt(cfg, slot, 2, "2026-12-05T14:00:00Z", **pair, **change)
+    settle(cfg, rerun, -1.0, settled="2026-12-10T10:00:00Z")
+    assert compare(cfg, until=until) == bounded
+    assert compare(cfg)["results"]["any_eval"]["all"]["whole"]["wins"] == 2  # unbounded: the rerun counts
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stamp, kept", [
+    ("2026-11-20T23:59:59Z", True),
+    ("2026-11-21T00:00:00Z", False),
+    ("2026-11-21T07:30:00+08:00", True),  # still 11-20 in UTC
+    ("2026-11-20T20:00:00-05:00", False),  # already 11-21 in UTC
+    ("2026-11-20T12:00:00", False),
+    ("junk", False),
+    (None, False),
+])
+def test_until_is_an_inclusive_utc_day_for_both_timestamps(ledger, stamp, kept):
+    cfg, _buy = ledger
+    first = rows(cfg, "decisions")[0]
+    add_attempt(cfg, {**first, "ticker": "AVGO"}, 1, stamp)
+    settle(cfg, first, -1.0, settled=stamp)  # replaces the +10 % outcome only when kept
+    report = compare(cfg, until=date(2026, 11, 20))
+    assert (report["plans"], report["unparseable"]) == (4 + kept, 0)
+    assert report["results"]["any_eval"]["all"]["whole"]["wins"] == 2 - kept
 
 
 @pytest.mark.unit

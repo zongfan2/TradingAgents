@@ -542,8 +542,17 @@ nothing; nothing in the pipeline reads its output.
 
 `--split D` sets the first date of the later period (default: the closed
 trades' median date), `--json` prints the report as JSON, and `--ledger-dir` /
-`--ticker-brief-dir` point it at a copy. `--until` and the printed input
-SHA-256 values make a result repeatable. Read it in this order:
+`--ticker-brief-dir` point it at a copy.
+
+`--until D` reads only rows decided or settled by the end of D (UTC), so a
+later rerun of an old slot does not change the statistics. They repeat as long
+as the older ledger rows are unchanged, nothing is written with an earlier
+date, and the ticker briefs are still there unmodified. The printed SHA-256
+values cover the whole ledger files: they change as the ledger grows, even when
+the `--until` statistics stay the same. To repeat a run exactly, SHA-256
+included, keep a copy of the ledger and the briefs.
+
+Read the report in this order:
 
 1. `states`: only `closed` replays are in the rates; unfilled, ambiguous,
    open, closed-market and missing ones are counted there and nowhere else.

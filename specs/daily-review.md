@@ -283,8 +283,18 @@ reads it; the pretest behind it did not support relaxing a safeguard.
 - **Reading**: each variant over the whole period and before / from one split
   date (default: the median decision date of the closed trades), with every
   eval verdict and again without rows whose macro or ticker eval is `missing`.
-  The report carries the input files' SHA-256; `--until` drops later decisions
-  and later-settled outcomes, so a run can be repeated.
+- **Bound**: `--until D` filters the raw rows before any pair, attempt or
+  latest-outcome selection. It keeps decisions with a slot date and a
+  `decided_at` on or before D, and outcomes with a `settled_at` on or before D.
+  Both timestamps count by UTC day, D included; a missing, malformed or
+  zone-less one drops the row. A later forced rerun of an old slot therefore
+  changes nothing. Without `--until` every row is read.
+- **Repeatability**: the bounded statistics repeat while the ledger only grows
+  with rows stamped after D, its earlier rows are unchanged (no edits, no
+  backdated writes) and the ticker briefs those runs read are still present
+  with matching hashes. The printed SHA-256 values cover the whole input files,
+  later rows included: they identify the exact input and change as the ledger
+  grows, even when the bounded statistics do not.
 - **Limits**: daily bars, no portfolio caps, and overlapping same-ticker
   plans: a screen for ideas, never proof that a rule pays.
 
