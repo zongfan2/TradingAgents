@@ -375,7 +375,7 @@ axis at a time**, and let ≥ 2 weeks of slots accumulate before judging.
 | Knob | Default | Override |
 |---|---|---|
 | Analysis trigger (`catalyst_score ≥`) | 7.0 | `TRADINGAGENTS_TRIGGER_THRESHOLD` |
-| Post-catalyst follow-up (sessions after the catalyst window a followed name keeps a brief-arm run, whatever its score) | 0 (off) | `TRADINGAGENTS_POST_CATALYST_SESSIONS` (specs/analysis-runner.md "Trigger rules") |
+| Post-catalyst follow-up (sessions after the catalyst window a followed name keeps a brief-arm run, whatever its score) | 0 (off) | `TRADINGAGENTS_POST_CATALYST_SESSIONS` (specs/analysis-runner.md "Trigger rules"); step 5 evaluates those briefs too, so each follow-up adds one evaluation |
 | Pool entry / exit score | 6.0 / 4.0 | code default (`pool_builder.LifecycleRules`) — no env |
 | Bollinger gate | 20-day window, 2.0σ, daily close ≤ upper band × 1.02, ≥ 60 daily bars (weekly leg effectively needs ~100) | code defaults (`pool_builder.GateRules`) |
 | Liquidity floor (20d avg dollar volume) | us $20M / cn 100M (listing currency) | `TRADINGAGENTS_MIN_AVG_DOLLAR_VOLUME_US` / `_CN` |

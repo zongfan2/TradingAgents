@@ -447,7 +447,8 @@ class _Ticker:
 
     def head(self) -> str:
         score = f"{self.score:.1f}" if self.score is not None else "–"
-        parts = [f"• {self.ticker} {score}", self.catalyst, "" if self.has_brief else "（无简报）",
+        # No brief for the slot date: the run may still have read an earlier one.
+        parts = [f"• {self.ticker} {score}", self.catalyst, "" if self.has_brief else "（无当日简报）",
                  "（事件后跟踪）" if self.follow_up else ""]
         return " ".join(part for part in parts if part)
 

@@ -52,7 +52,10 @@ Per session slot, from the day's pool file:
   It is a `catalyst` job (no new ledger trigger value) flagged
   `post-catalyst`, brief arm only — never paired (a macro `fail` slot runs
   it as the feeds arm, like every run) — so its brief-arm decision is
-  execution-eligible by the state table. The budget guard drops it with the
+  execution-eligible by the state table. Step 5 evaluates its brief through
+  the same predicate (`post_catalyst_due`, macro-brief-evaluator.md "Scope",
+  2026-12-18); without that verdict the state table blocks execution. The
+  budget guard drops it with the
   other unpaired catalyst runs, lowest score first. Its funnel reason reads
   `post-catalyst follow-up (catalyst_score N)`, and the config snapshot names
   `post_catalyst_sessions` only when it is on (an off setting changes no

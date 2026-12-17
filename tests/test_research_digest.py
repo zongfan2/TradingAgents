@@ -419,7 +419,7 @@ def test_an_existing_brief_and_a_decision_without_a_brief_are_listed(tmp_path):
               decide=stage("HOLD", arm="feeds", pm_rating="Hold")),  # core: analysed on feeds
     ])
     text = build(cfg, "us")
-    assert "• AAPL – （无简报） → 不买（PM 中性）" in text
+    assert "• AAPL – （无当日简报） → 不买（PM 中性）" in text
     assert "• 近几日已分析且无新变化，不重复：MU 4.5" in text
 
 

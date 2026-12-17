@@ -77,10 +77,26 @@ dated catalyst.
   forward-dated claim.
 - No investment advice, no buy/sell language — information and market-implied
   readings only.
-- The brief ends with a final
-  `**Impact**: bullish|bearish|neutral|mixed — <one-line rationale>` line
-  giving the marginal 48h read on this name.
 - Total length 400–1200 words. Dense beats long.
+
+# Final line
+
+The last line of the brief is its Impact line: the marginal 48h read on
+{{TICKER}}. A brief whose last line is anything else is rejected. Pick ONE of
+these four openings, copy it character for character (without the backticks),
+and finish the same line with your reason:
+
+- `**Impact**: bullish —`
+- `**Impact**: bearish —`
+- `**Impact**: neutral —`
+- `**Impact**: mixed —`
+
+- Exactly one direction word, lowercase and not bold: no list of choices, no
+  second direction, no qualifier such as "slightly".
+- The reason is one real sentence about {{TICKER}} on that same line, never a
+  placeholder.
+- Write it once: no other Impact line anywhere in the brief, and nothing
+  after it — no note, source list, sign-off or code fence.
 
 # Output format (exactly this, starting at the frontmatter)
 
@@ -111,4 +127,4 @@ catalyst_window: <date or date range of the primary catalyst; none if none>
 ## Risks
 ...
 
-**Impact**: <bullish|bearish|neutral|mixed> — <one-line rationale>
+(here, as the very last line, your one Impact line exactly as "Final line" above requires)

@@ -99,7 +99,9 @@ line) was hard to read: the user asked why a name with no position was
 - **Tickers** — every ticker of the slot's own session (a wrong-session
   nominee is skipped: brief paths carry no session) with a brief for the
   slot date or a decision; a malformed row is skipped, never the digest —
-  grouped by outcome:
+  grouped by outcome. One without a brief for the slot date reads `（无当日简报）`:
+  the run may have been served an earlier one (contract staleness rule; AMD
+  on 2026-12-17), which the digest neither assumes nor shows.
   - **已分析**: the decision of the arm that trades (the brief arm's latest
     decide event when there is one; the stage keeps a paired ticker's
     strongest arm) in plain words, and whether an order follows decided by

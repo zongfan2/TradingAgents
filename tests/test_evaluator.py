@@ -77,7 +77,8 @@ def macro_text(*, date_str="2026-08-03", session="us", omit=(), extra=""):
     return _fm(fields, omit) + _sections(MACRO_SECTIONS, MACRO_IMPACT_SECTIONS, citations) + extra
 
 
-def ticker_text(*, date_str="2026-08-03", ticker="NVDA", session="us", catalyst_score=7.5):
+def ticker_text(*, date_str="2026-08-03", ticker="NVDA", session="us", catalyst_score=7.5,
+                catalyst_window="2026-08-27"):
     fields = {
         "as_of_date": date_str,
         "ticker": ticker,
@@ -87,7 +88,7 @@ def ticker_text(*, date_str="2026-08-03", ticker="NVDA", session="us", catalyst_
         "sources_count": 5,
         "catalyst_score": catalyst_score,
         "catalyst_type": "earnings",
-        "catalyst_window": "2026-08-27",
+        "catalyst_window": catalyst_window,
     }
     citations = " ".join(f"[S](https://example.com/t{i})" for i in range(5))
     body = _sections(TICKER_SECTIONS, (), citations)
@@ -1344,3 +1345,247 @@ def test_macro_eval_fail_flag_needs_batch_mode(batch_dirs, capsys):
         main(["some-brief.md", "--macro-eval-fail"])
     assert exc.value.code == 2
     assert "--macro-eval-fail requires --batch-tickers" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Post-catalyst follow-ups (spec "Scope"; the rule is analysis-runner.md's):
+# ORCL, 2026-12-17 — score 4, today's brief names no window, the brief its
+# 12-14 catalyst run read names 12-14..12-15. Step 6 ran it, step 5 skipped it.
+# ---------------------------------------------------------------------------
+
+ORCL_DAY = "2026-12-17"  # a Thursday
+
+
+def _orcl(day, score, window, ticker="ORCL"):
+    return ticker_text(date_str=day, ticker=ticker, catalyst_score=score, catalyst_window=window)
+
+
+def _ledger_row(day="2026-12-14", ticker="ORCL", session="us", trigger="catalyst"):
+    return {
+        "run_id": f"{day}-{session}-{ticker}-brief-1", "date": day, "session": session,
+        "ticker": ticker, "arm": "brief", "trigger": trigger, "decision": "HOLD",
+        "inputs": {"ticker_brief": {"path": "ORCL/2026-12-14.md"}},
+    }
+
+
+def _write_ledger(ledger_dir, *rows):
+    path = ledger_dir / "decisions.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return path
+
+
+@pytest.fixture()
+def orcl_slot(batch_dirs, tmp_path, monkeypatch):
+    pool_dir, brief_dir = batch_dirs
+    ledger_dir = tmp_path / "ledger"
+    ledger_dir.mkdir()
+    monkeypatch.setenv("TRADINGAGENTS_LEDGER_DIR", str(ledger_dir))
+    monkeypatch.setenv("TRADINGAGENTS_POST_CATALYST_SESSIONS", "3")
+    _write_pool(pool_dir, "us", ORCL_DAY, opportunity=("ORCL",))
+    write_brief(brief_dir / "ORCL", "2026-12-14.md", _orcl("2026-12-14", 9.0, "2026-12-14..2026-12-15"))
+    write_brief(brief_dir / "ORCL", f"{ORCL_DAY}.md", _orcl(ORCL_DAY, 4.0, "none"))
+    _write_ledger(ledger_dir, _ledger_row())
+    return pool_dir, brief_dir, ledger_dir
+
+
+def _orcl_batch(tmp_path, capsys, runner, **kwargs):
+    """(exit code, final-line summary, funnel events by ticker, stderr)."""
+    from pipeline.funnel_events import FunnelEvents
+
+    events = FunnelEvents(tmp_path / "state", "us", ORCL_DAY, "ticker_evaluators")
+    rc = batch_tickers("us", date_str=ORCL_DAY, runner=runner, funnel=events, **kwargs)
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out.strip().splitlines()[-1])
+    by_ticker = {e["ticker"]: (e["outcome"], e["code"], e["reason"]) for e in events.emitted}
+    assert len(by_ticker) == len(events.emitted)  # one event per ticker: no stray skip
+    return rc, summary, by_ticker, captured.err
+
+
+def _step_6(brief_dir, ledger_dir):
+    """(jobs, untriggered codes, settings) step 6 plans from the same files,
+    read with the runner's own revision-bound verdict reader."""
+    from datetime import date
+
+    from pipeline import analysis_runner as ar
+    from tradingagents.dataflows.brief_evals import get_eval_verdict
+
+    resolvers = ar.Resolvers(
+        macro_resolver=lambda day, session: "",
+        ticker_resolver=lambda ticker, day: str(brief_dir / ticker / f"{day}.md"),
+        verdict_reader=get_eval_verdict,
+    )
+    settings = ar.load_settings()
+    untriggered = []
+    jobs = ar.plan_jobs(
+        session="us", slot_date=date.fromisoformat(ORCL_DAY), core_tickers=(),
+        opportunity_tickers=("ORCL",), settings=settings, macro=ar.BriefInfo("pass"),
+        inspect_ticker=lambda ticker: ar.inspect_ticker_brief(resolvers, ticker, ORCL_DAY),
+        untriggered=untriggered, decision_rows=ar.read_decision_rows(ledger_dir),
+        window_end_of=lambda row: ar.recorded_window_end(brief_dir, row),
+    )
+    return jobs, [code for _ticker, code, _reason, _details in untriggered], settings
+
+
+@pytest.mark.unit
+def test_batch_evaluates_the_follow_up_step_6_will_run(orcl_slot, tmp_path, capsys):
+    from pipeline.analysis_runner import execution_eligible
+
+    _pool_dir, brief_dir, ledger_dir = orcl_slot
+    runner = FakeRunner(judgment())
+    rc, summary, events, _err = _orcl_batch(tmp_path, capsys, runner)
+
+    assert (rc, runner.calls) == (EXIT_OK, 1)
+    assert (summary["requested"], summary["ok"]) == (1, 1)
+    assert (summary["post_catalyst"], summary["below_threshold"]) == (1, 0)
+    assert events == {"ORCL": ("passed", "pass", "eval pass (post-catalyst follow-up)")}
+    brief = brief_dir / "ORCL" / f"{ORCL_DAY}.md"
+    assert read_eval(brief)["brief_sha256"] == sha256_text(brief.read_text(encoding="utf-8"))
+    # Step 6, on the same files: the follow-up now carries its own verdict.
+    (job,), _codes, settings = _step_6(brief_dir, ledger_dir)
+    assert (job.arms, job.flags, job.ticker_brief.verdict) == (("brief",), ("post-catalyst",), "pass")
+    assert execution_eligible("brief", job.trigger, "pass", job.ticker_brief.verdict, settings)
+
+
+@pytest.mark.unit
+def test_a_failed_follow_up_evaluation_never_becomes_executable(orcl_slot, tmp_path, capsys):
+    from pipeline.analysis_runner import execution_eligible
+
+    _pool_dir, brief_dir, ledger_dir = orcl_slot
+    rc, summary, events, _err = _orcl_batch(tmp_path, capsys, FakeRunner(BackendError("boom")))
+    assert rc == EXIT_ERROR  # the batch's only job: the existing wipeout rule
+    assert (summary["requested"], summary["backend_failed"], summary["below_threshold"]) == (1, 1, 0)
+    assert events == {
+        "ORCL": ("info", "eval-error", "evaluation backend failed (post-catalyst follow-up)")
+    }
+    assert not (brief_dir / "ORCL" / f"{ORCL_DAY}.eval.json").exists()
+    (job,), _codes, settings = _step_6(brief_dir, ledger_dir)
+    assert "ticker-eval-missing" in job.flags
+    assert not execution_eligible("brief", job.trigger, "pass", job.ticker_brief.verdict, settings)
+
+
+@pytest.mark.unit
+def test_a_follow_up_brief_that_fails_its_evaluation_is_not_followed(orcl_slot, tmp_path, capsys):
+    _pool_dir, brief_dir, ledger_dir = orcl_slot
+    failing = judgment(scores=dict.fromkeys(SCORE_DIMENSIONS, 1.0))
+    rc, summary, events, _err = _orcl_batch(tmp_path, capsys, FakeRunner(failing))
+    assert (rc, summary["verdicts"]) == (EXIT_OK, {"fail": 1})
+    assert events == {"ORCL": ("excluded", "fail", "eval fail (post-catalyst follow-up)")}
+    jobs, codes, _settings = _step_6(brief_dir, ledger_dir)
+    assert (jobs, codes) == ([], ["eval-fail"])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("case", [
+    "unset", "zero", "expired", "no-ledger", "no-earlier-brief", "other-ticker", "core-run",
+    "manual-run", "other-session", "beyond-look-back",
+])
+def test_batch_still_skips_a_low_score_that_is_no_follow_up(orcl_slot, tmp_path, capsys, monkeypatch, case):
+    _pool_dir, brief_dir, ledger_dir = orcl_slot
+    earlier = brief_dir / "ORCL" / "2026-12-14.md"
+    if case == "unset":
+        monkeypatch.delenv("TRADINGAGENTS_POST_CATALYST_SESSIONS")
+    elif case == "zero":
+        monkeypatch.setenv("TRADINGAGENTS_POST_CATALYST_SESSIONS", "0")
+    elif case == "expired":  # ended Friday 12-11: the slot is the fourth session after it
+        earlier.write_text(_orcl("2026-12-14", 9.0, "2026-12-10..2026-12-11"), encoding="utf-8")
+    elif case == "no-ledger":
+        (ledger_dir / "decisions.jsonl").unlink()
+    elif case == "no-earlier-brief":
+        earlier.unlink()
+    else:
+        _write_ledger(ledger_dir, {
+            "other-ticker": _ledger_row(ticker="DELL"),
+            "core-run": _ledger_row(trigger="core"),
+            "manual-run": _ledger_row(trigger="manual"),
+            "other-session": _ledger_row(session="cn"),
+            "beyond-look-back": _ledger_row(day="2026-12-02"),
+        }[case])
+    runner = FakeRunner()
+    rc, summary, events, err = _orcl_batch(tmp_path, capsys, runner)
+    assert (rc, runner.calls) == (EXIT_OK, 0)
+    assert (summary["requested"], summary["post_catalyst"], summary["below_threshold"]) == (0, 0, 1)
+    assert events["ORCL"][:2] == ("excluded", "skipped-below-threshold")
+    assert "warning" not in err
+    assert not (brief_dir / "ORCL" / f"{ORCL_DAY}.eval.json").exists()
+    assert _step_6(brief_dir, ledger_dir)[:2] == ([], ["below-threshold"])  # the same scope
+
+
+@pytest.mark.unit
+def test_batch_macro_eval_fail_covers_the_follow_up_without_a_backend_call(orcl_slot, tmp_path, capsys):
+    _pool_dir, brief_dir, _ledger_dir = orcl_slot
+    runner = FakeRunner()
+    rc, summary, events, _err = _orcl_batch(tmp_path, capsys, runner, macro_eval_fail=True)
+    assert (rc, runner.calls) == (EXIT_OK, 0)
+    assert (summary["macro_eval_fail"], summary["requested"]) == (True, 1)
+    assert (summary["post_catalyst"], summary["below_threshold"]) == (1, 0)
+    assert events["ORCL"][:2] == ("info", "macro-eval-fail")
+    assert not (brief_dir / "ORCL" / f"{ORCL_DAY}.eval.json").exists()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad", ["junk-setting", "negative-setting", "undecodable-ledger"])
+def test_unusable_follow_up_inputs_cost_only_the_follow_ups(orcl_slot, tmp_path, capsys, monkeypatch, bad):
+    pool_dir, brief_dir, ledger_dir = orcl_slot
+    _write_pool(pool_dir, "us", ORCL_DAY, core=("NVDA",), opportunity=("AMD", "ORCL"))
+    for ticker, score in (("NVDA", 2.0), ("AMD", 8.0)):
+        write_brief(brief_dir / ticker, f"{ORCL_DAY}.md", _orcl(ORCL_DAY, score, "2026-12-22", ticker))
+    if bad == "undecodable-ledger":
+        (ledger_dir / "decisions.jsonl").write_bytes(b"\xff\xfe\n")
+    else:
+        monkeypatch.setenv(
+            "TRADINGAGENTS_POST_CATALYST_SESSIONS", "three" if bad == "junk-setting" else "-1")
+    runner = FakeRunner(judgment(), judgment())
+    rc, summary, events, err = _orcl_batch(tmp_path, capsys, runner)
+    assert (rc, runner.calls, summary["ok"]) == (EXIT_OK, 2, 2)
+    assert {t: code for t, (_outcome, code, _reason) in events.items()} == {
+        "NVDA": "pass", "AMD": "pass", "ORCL": "skipped-below-threshold"}
+    assert "post-catalyst" in err  # said so, beside the offline price-tape warnings
+
+
+@pytest.mark.unit
+def test_the_follow_up_ignores_other_runner_settings_and_junk_ledger_lines(
+    orcl_slot, tmp_path, capsys, monkeypatch
+):
+    _pool_dir, _brief_dir, ledger_dir = orcl_slot
+    monkeypatch.setenv("TRADINGAGENTS_MAX_RUNS_PER_SLOT", "junk")
+    monkeypatch.setenv("TRADINGAGENTS_AB_PAIRING", "junk")
+    (ledger_dir / "decisions.jsonl").write_text(
+        "{not json\n[]\n" + json.dumps(_ledger_row()) + "\n", encoding="utf-8")
+    rc, summary, _events, _err = _orcl_batch(tmp_path, capsys, FakeRunner(judgment()))
+    assert (rc, summary["post_catalyst"], summary["ok"]) == (EXIT_OK, 1, 1)
+
+
+@pytest.mark.unit
+def test_the_runners_predicate_decides_and_the_ledger_is_read_at_most_once(
+    orcl_slot, tmp_path, capsys, monkeypatch
+):
+    from pipeline import analysis_runner as ar
+
+    pool_dir, brief_dir, _ledger_dir = orcl_slot
+    _write_pool(pool_dir, "us", ORCL_DAY, opportunity=("AMD", "DELL", "ORCL"))
+    write_brief(brief_dir / "AMD", f"{ORCL_DAY}.md", _orcl(ORCL_DAY, 8.0, "2026-12-22", "AMD"))
+    write_brief(brief_dir / "DELL", f"{ORCL_DAY}.md", _orcl(ORCL_DAY, 3.0, "none", "DELL"))
+    reads, asked = [], []
+    read_rows = ar.read_decision_rows
+    monkeypatch.setattr(ar, "read_decision_rows", lambda path: reads.append(path) or read_rows(path))
+    monkeypatch.setattr(ar, "post_catalyst_due", lambda ticker, info, **kwargs: asked.append(ticker))
+    _rc, summary, _events, _err = _orcl_batch(tmp_path, capsys, FakeRunner(judgment()))
+    assert asked == ["DELL", "ORCL"]  # never the at-threshold AMD
+    assert (summary["requested"], summary["below_threshold"]) == (1, 2)  # its "no" stands
+    assert len(reads) == 1
+
+    reads.clear()
+    monkeypatch.setenv("TRADINGAGENTS_POST_CATALYST_SESSIONS", "0")
+    _orcl_batch(tmp_path, capsys, FakeRunner())  # AMD's eval is up to date
+    assert reads == []
+
+
+@pytest.mark.unit
+def test_a_broken_low_score_brief_is_still_refused_visibly(orcl_slot, tmp_path, capsys):
+    _pool_dir, brief_dir, _ledger_dir = orcl_slot
+    write_brief(brief_dir / "ORCL", f"{ORCL_DAY}.md",
+                _orcl(ORCL_DAY, 4.0, "none").replace("## Risks", "## Hazards"))
+    runner = FakeRunner()
+    rc, summary, events, _err = _orcl_batch(tmp_path, capsys, runner)
+    assert (rc, runner.calls, summary["refused"]) == (EXIT_OK, 0, 1)
+    assert events == {"ORCL": ("info", "eval-error", "evaluation refused")}

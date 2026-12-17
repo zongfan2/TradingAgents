@@ -13,12 +13,14 @@ import threading
 import time
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from pipeline import ticker_collector
-from pipeline.common import TemplateError
+from pipeline.common import TemplateError, sha256_file
 from pipeline.contracts import briefs
+from pipeline.contracts.base import ContractError
 from pipeline.ticker_collector import (
     NO_SEED_BLOCK,
     SEED_HEADER,
@@ -369,6 +371,187 @@ def test_reconciled_sources_count_still_enforces_the_citation_floor(dirs):
     assert summary.written == 0
     assert "only 4 distinct citation URLs" in summary.failed[0].reason
     assert not (brief_dir / "NVDA" / f"{DATE}.md").exists()
+
+
+# ---------------------------------------------------------------------------
+# Final Impact line (R4, AC5) — AMD 2026-12-17 was rejected twice over it
+# ---------------------------------------------------------------------------
+
+IMPACT_LINE = "**Impact**: bullish — strong dated catalyst inside two weeks."
+NO_IMPACT = "The setup stays constructive into the print."
+#: Punctuation, a link and a minus sign the rewrite must leave alone.
+REASON = "Guide beat per [Src](https://example.com/AMD/src0); margin -2% vs 45–50% guided: *watch*."
+
+
+def brief_ending(ending, *, ticker="AMD", **knobs):
+    """A contract-valid brief whose final Impact line is replaced."""
+    text = make_ticker_brief(ticker=ticker, **knobs)
+    assert text.endswith(f"\n{IMPACT_LINE}\n")
+    return text.removesuffix(f"{IMPACT_LINE}\n") + ending + "\n"
+
+
+def collect_amd(pool_dir, *outputs, **kwargs):
+    write_pool(pool_dir, core=(), opportunity=(("AMD", "product", "new accelerator"),))
+    fake = FakeBackend({"AMD": list(outputs)})
+    return collect_all("us", as_of=AS_OF, runner=fake, **kwargs), fake
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("line", "direction"), [
+    (f"**Impact:** mixed — {REASON}", "mixed"),
+    (f"Impact: mixed — {REASON}", "mixed"),
+    (f"**Impact**：bullish — {REASON}", "bullish"),
+    (f"**Impact：** bearish — {REASON}", "bearish"),
+    (f"Impact：Neutral — {REASON}", "neutral"),
+    (f"**Impact**: **bullish** — {REASON}", "bullish"),
+    (f"**Impact:** **Mixed** – {REASON}", "mixed"),
+    (f"**Impact**: BEARISH - {REASON}", "bearish"),
+    (f"  **Impact:** Bullish—{REASON}  ", "bullish"),
+])
+def test_a_formatting_variant_of_the_final_impact_is_written_canonically(dirs, line, direction):
+    brief_dir, pool_dir = dirs
+    raw = brief_ending(line, sources_count=5)  # miscounted too: both rewrites apply
+    with pytest.raises(ContractError, match="must end with a final"):
+        briefs.parse_ticker_brief(raw)  # the shared validator stays strict
+    summary, fake = collect_amd(pool_dir, raw)
+    assert (summary.written, summary.outcomes[0].attempts, len(fake.calls)) == (1, 1, 1)
+    written = (brief_dir / "AMD" / f"{DATE}.md").read_text(encoding="utf-8")
+    trailing = "  " if line.endswith("  ") else ""
+    assert written == brief_ending(f"**Impact**: {direction} — {REASON}{trailing}")
+    briefs.parse_ticker_brief(written)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ending", [
+    IMPACT_LINE,
+    f"{IMPACT_LINE}\n\n  ",
+    "**Impact**:bullish—tight spacing.",
+    "**Impact**: mixed - a hyphen the validator accepts.",
+    f"**Impact**: bearish — {REASON}",
+])
+def test_a_line_the_validator_accepts_is_never_touched(dirs, ending):
+    brief_dir, pool_dir = dirs
+    text = brief_ending(ending)
+    assert ticker_collector.normalize_final_impact(text) == text
+    summary, fake = collect_amd(pool_dir, text)
+    assert (summary.written, len(fake.calls)) == (1, 1)
+    assert (brief_dir / "AMD" / f"{DATE}.md").read_text(encoding="utf-8") == text
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ending", [
+    NO_IMPACT,
+    "Impact: — a reason without a direction.",
+    "Impact: positive — not a contract direction.",
+    "Impact: slightly bullish — qualified.",
+    "Impact: bullish-leaning on the guide.",
+    "Impact: bullish (near term) — qualified.",
+    "**Impact:** bullish|bearish|neutral|mixed — a copied choice.",
+    "Impact: bullish/bearish — two directions.",
+    "Impact: bullish to mixed — two directions.",
+    "Impact: bullish — bearish — two directions.",
+    "Impact: bullish — near term; bearish — long term.",
+    "Impact: bullish — up. Impact: bearish — down.",
+    "Impact: bullish",
+    "Impact: bullish —",
+    "Impact: bullish — ...",
+    "Impact: bullish — <one-line rationale>",
+    "Impact: bullish — one-line rationale",
+    "Impact: bullish — TBD",
+    "**Impact: bullish — the whole line in bold.**",
+    "Net impact: bullish — another label.",
+    "Impact: bullish — a reason.\nImpact: bearish — another.",
+    "Impact: bullish — a reason.\n\nSources: Reuters, WSJ.",
+    "Impact: bullish — a reason.\n```",
+    f"{IMPACT_LINE}\n\nNote: generated from public sources.",
+])
+def test_an_unclear_final_impact_is_left_for_the_validator_to_reject(ending):
+    text = brief_ending(ending)
+    assert ticker_collector.normalize_final_impact(text) == text
+    with pytest.raises(ContractError) as exc:
+        briefs.parse_ticker_brief(text)
+    assert any("must end with a final" in error for error in exc.value.errors)
+
+
+@pytest.mark.unit
+def test_a_variant_is_not_rewritten_when_the_brief_has_another_impact_line():
+    text = brief_ending(f"Impact: bullish — {REASON}").replace(
+        "## Risks\n\n", "## Risks\n\n**Impact**: bearish — a section read.\n\n")
+    assert ticker_collector.normalize_final_impact(text) == text
+    with pytest.raises(ContractError):
+        briefs.parse_ticker_brief(text)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("retry", [IMPACT_LINE, "**Impact:** Bullish — strong dated catalyst inside two weeks."])
+@pytest.mark.parametrize("first", [NO_IMPACT, "**Impact**: bullish|bearish — undecided."])
+def test_a_bad_final_impact_gets_one_retry_with_the_exact_line(dirs, first, retry):
+    brief_dir, pool_dir = dirs
+    summary, fake = collect_amd(pool_dir, brief_ending(first), brief_ending(retry))
+    assert (summary.written, summary.outcomes[0].attempts) == (1, 2)
+    prompt, retry_prompt = fake.prompts_for("AMD")
+    assert retry_prompt.startswith(prompt)
+    assert "- brief must end with a final" in retry_prompt  # the validator's error, fed back
+    assert retry_prompt.endswith(ticker_collector.RETRY_FINAL_LINE)  # the last thing it reads
+    assert (brief_dir / "AMD" / f"{DATE}.md").read_text(encoding="utf-8") == brief_ending(IMPACT_LINE)
+
+
+@pytest.mark.unit
+def test_two_bad_final_impacts_fail_visibly_and_write_nothing(dirs):
+    brief_dir, pool_dir = dirs
+    bad = brief_ending(NO_IMPACT)
+    summary, fake = collect_amd(pool_dir, bad, bad)
+    assert len(fake.calls) == 2  # never a third
+    (failed,) = summary.failed
+    assert failed.ticker == "AMD"
+    assert failed.reason.startswith("validation failed after retry")
+    assert "must end with a final" in failed.reason
+    assert all_files(brief_dir) == ["collector.log"]
+    assert f"{DATE} | us | AMD | - | - | failed" in collector_log(brief_dir)
+
+
+@pytest.mark.unit
+def test_a_failed_forced_recollection_keeps_the_existing_brief(dirs):
+    brief_dir, pool_dir = dirs
+    existing = brief_ending(IMPACT_LINE)
+    collect_amd(pool_dir, existing)
+    summary, _fake = collect_amd(pool_dir, brief_ending(NO_IMPACT), brief_ending("Impact: bullish"), force=True)
+    assert len(summary.failed) == 1
+    assert (brief_dir / "AMD" / f"{DATE}.md").read_text(encoding="utf-8") == existing
+    assert all_files(brief_dir) == [f"AMD/{DATE}.md", "collector.log"]  # nothing archived
+
+
+@pytest.mark.unit
+def test_a_mixed_variant_still_blocks_the_buy_downstream(dirs):
+    """The adapter (S8c) and the digest match the contract's exact form: a
+    ``mixed`` left as a variant would read as no Impact and let the BUY go."""
+    from pipeline.execution_adapter import brief_impact_reason
+    from pipeline.research_digest import _last_impact
+
+    brief_dir, pool_dir = dirs
+    raw = brief_ending(f"**Impact:** **Mixed** — {REASON}")
+    assert _last_impact(raw) is None
+    summary, _fake = collect_amd(pool_dir, raw)
+    assert summary.written == 1
+    path = brief_dir / "AMD" / f"{DATE}.md"
+    ref = SimpleNamespace(path=f"AMD/{DATE}.md", sha256=sha256_file(path))
+    record = SimpleNamespace(run_id="r1", inputs=SimpleNamespace(ticker_brief=ref))
+    assert brief_impact_reason(record, SimpleNamespace(ticker_brief_dir=brief_dir)) == "mixed-brief"
+
+
+@pytest.mark.unit
+def test_the_prompt_shows_the_four_exact_openings_and_no_choice_to_copy():
+    prompt = render_ticker_prompt(AS_OF, "AMD", "us", "claude-deep-search", NO_SEED_BLOCK)
+    for text in (prompt, ticker_collector.RETRY_FINAL_LINE):
+        for direction in ("bullish", "bearish", "neutral", "mixed"):
+            opening = f"**Impact**: {direction} —"
+            assert text.count(f"- `{opening}`\n") == 1
+            assert briefs._IMPACT_RE.match(opening) is None  # copied without a reason: rejected
+            assert briefs._IMPACT_RE.match(f"{opening} a reason")
+        assert "bullish|bearish" not in text and "rationale>" not in text
+    assert "nothing\n  after it" in prompt
+    last = prompt.rstrip().splitlines()[-1]
+    assert "your one Impact line" in last and briefs._IMPACT_RE.match(last) is None
 
 
 # ---------------------------------------------------------------------------

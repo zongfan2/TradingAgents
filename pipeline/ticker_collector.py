@@ -40,6 +40,7 @@ import json
 import logging
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -75,6 +76,7 @@ from pipeline.common import (
 from pipeline.config import collect_max_searches, core_analysis_sessions, load_config
 from pipeline.contracts.base import ContractError
 from pipeline.contracts.briefs import (
+    _IMPACT_RE,  # the validator's own final-line rule: one definition of "canonical"
     TickerBriefMeta,
     parse_ticker_brief,
     reconcile_sources_count,
@@ -493,12 +495,92 @@ RETRY_INSTRUCTIONS = (
     "Produce the complete corrected brief in the exact required format,\n"
     "fixing every error:\n"
 )
+#: Last in the retry prompt: the validator's own message shows the line as a
+#: ``a|b|c`` pattern with a ``<rationale>`` slot, which must not be copied.
+RETRY_FINAL_LINE = (
+    "Check the last line before you answer. It must be one Impact line that\n"
+    "starts with exactly one of these (without the backticks):\n"
+    "\n"
+    "- `**Impact**: bullish —`\n"
+    "- `**Impact**: bearish —`\n"
+    "- `**Impact**: neutral —`\n"
+    "- `**Impact**: mixed —`\n"
+    "\n"
+    "and ends, on the same line, with one real sentence giving your reason. Use\n"
+    "one direction only, never a `|` list or a `<...>` slot, and write nothing\n"
+    "after that line.\n"
+)
 
 
 def build_retry_prompt(prompt: str, errors: list[str]) -> str:
-    """R4 retry: the original prompt with the validator's full error list appended."""
+    """R4 retry: the original prompt, the validator's full error list, then
+    the exact final-line instruction."""
     bullets = "\n".join(f"- {error}" for error in errors)
-    return f"{prompt}\n\n{RETRY_INSTRUCTIONS}\n{bullets}\n"
+    return f"{prompt}\n\n{RETRY_INSTRUCTIONS}\n{bullets}\n\n{RETRY_FINAL_LINE}"
+
+
+_DIRECTIONS = "bullish|bearish|neutral|mixed"
+#: The R4 formatting variants of an explicit final Impact line, as a whole
+#: line: label bold or plain, ASCII or full-width colon, direction bold or
+#: capitalized, a dash separator (a hyphen only with spaces around it, so
+#: ``bullish-leaning`` is never read as ``bullish``).
+_IMPACT_VARIANT_RE = re.compile(
+    r"(?:\*\*Impact\*\*[:：]|\*\*Impact[:：]\*\*|Impact[:：])\s*"
+    rf"(?P<bold>\*\*)?(?P<direction>(?i:{_DIRECTIONS}))(?(bold)\*\*)"
+    r"(?:\s*[—–]\s*|\s+-\s+)(?P<rationale>[^\s—–-].*)"
+)
+#: An Impact label opening a line, however decorated.
+_IMPACT_LABEL_LINE_RE = re.compile(r"^[ \t>#*_-]*impact[*_]*[ \t]*[:：]", re.IGNORECASE | re.MULTILINE)
+#: In a rationale: a second label, or a second direction given as a verdict.
+_IMPACT_AMBIGUOUS_RE = re.compile(
+    rf"\bimpact[*_]*\s*[:：]|^\W*(?:{_DIRECTIONS})\b|\b(?:{_DIRECTIONS})\b[*_]*\s*[—–:：|/]",
+    re.IGNORECASE,
+)
+_PLACEHOLDER_RATIONALES = frozenset({
+    "one-line rationale", "one line rationale", "one-sentence reason", "your one-sentence reason",
+    "your reason", "rationale", "reason", "tbd", "todo", "n/a", "none",
+})
+
+
+def _is_placeholder(rationale: str) -> bool:
+    bare = rationale.strip("<>[](){}*_`.… \t").lower()
+    return (
+        not any(char.isalpha() for char in bare)
+        or bare in _PLACEHOLDER_RATIONALES
+        or (rationale.startswith("<") and rationale.rstrip(". ").endswith(">"))
+    )
+
+
+def normalize_final_impact(text: str) -> str:
+    """R4 pre-validation step: rewrite the last non-blank line to
+    ``**Impact**: <direction> — <rationale>`` when it is an explicit Impact
+    that differs only in formatting (``_IMPACT_VARIANT_RE``). Consumers match
+    the contract's exact form, so a ``mixed`` left in a variant would go
+    unread. Everything else — a line the validator accepts, no or several
+    directions, a missing or placeholder rationale, another Impact label in
+    the brief, text after the line — is returned unchanged for the validator.
+    """
+    kept = text.rstrip()
+    lines = kept.splitlines()
+    if not lines:
+        return text
+    last = lines[-1]
+    if _IMPACT_RE.match(last.strip()):
+        return text
+    match = _IMPACT_VARIANT_RE.fullmatch(last.strip())
+    if match is None or len(_IMPACT_LABEL_LINE_RE.findall(kept)) != 1:
+        return text
+    rationale = match["rationale"]
+    if _IMPACT_AMBIGUOUS_RE.search(rationale) or _is_placeholder(rationale):
+        return text
+    logger.info("final Impact line rewritten to the contract's form (formatting only)")
+    canonical = f"**Impact**: {match['direction'].lower()} — {rationale}"
+    return f"{kept[: len(kept) - len(last)]}{canonical}{text[len(kept):]}"
+
+
+def _prepare(raw: str) -> str:
+    """The R4 pre-validation rewrites, applied to every attempt."""
+    return normalize_final_impact(reconcile_sources_count(raw))
 
 
 def _validate(text: str, target: Path, generator: str) -> TickerBriefMeta:
@@ -525,7 +607,7 @@ def _validate(text: str, target: Path, generator: str) -> TickerBriefMeta:
 def _generate_validated(
     runner: Runner, backend: str, prompt: str, target: Path, generator: str
 ) -> tuple[str, TickerBriefMeta, int]:
-    text = reconcile_sources_count(runner(backend, prompt))
+    text = _prepare(runner(backend, prompt))
     try:
         return text, _validate(text, target, generator), 1
     except ContractError as first:
@@ -534,9 +616,7 @@ def _generate_validated(
             target,
             len(first.errors),
         )
-        text = reconcile_sources_count(
-            runner(backend, build_retry_prompt(prompt, first.errors))
-        )
+        text = _prepare(runner(backend, build_retry_prompt(prompt, first.errors)))
         try:
             return text, _validate(text, target, generator), 2
         except ContractError as second:

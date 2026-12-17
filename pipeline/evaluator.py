@@ -56,7 +56,7 @@ from pipeline.claude_cli import (
     timeout_stdout,
 )
 from pipeline.common import append_log_line, archive_existing, atomic_write, sha256_text, to_utc_iso
-from pipeline.config import core_analysis_sessions, load_config
+from pipeline.config import PipelineConfig, core_analysis_sessions, load_config
 from pipeline.contracts.base import ContractError, ContractModel, validation_error_messages
 from pipeline.contracts.briefs import (
     LegacyMacroBriefMeta,
@@ -711,6 +711,68 @@ def _batch_catalyst_score(text: str) -> float | None:
     return float(meta.catalyst_score)
 
 
+def _post_catalyst_check(
+    config: PipelineConfig, session: str, day: date
+) -> Callable[[str, Path, str, float], bool]:
+    """``(ticker, brief path, brief text, score) -> due``: will step 6 run this
+    below-threshold opportunity brief as a post-catalyst follow-up
+    (specs/analysis-runner.md "Trigger rules")? The runner's own predicate,
+    window parsing and ledger reader answer, so the two scopes cannot drift.
+
+    Only the follow-up's own setting is read (a bad value of another runner
+    setting is the runner's to report) and the ledger at most once, on first
+    need. An unusable setting or history warns and answers no: the eval then
+    stays ``missing``, which the runner's state table keeps from executing by
+    default, and the other briefs are evaluated as usual.
+    """
+    from pipeline import analysis_runner as runner_rules
+
+    raw = (os.environ.get(runner_rules.POST_CATALYST_SESSIONS_ENV) or "").strip()
+    try:
+        settings = runner_rules.RunnerSettings(post_catalyst_sessions=int(raw or 0))
+    except ValueError as exc:
+        print(
+            f"evaluator: warning: {runner_rules.POST_CATALYST_SESSIONS_ENV} unusable ({exc}) — "
+            "post-catalyst follow-up briefs not evaluated",
+            file=sys.stderr,
+        )
+        settings = runner_rules.RunnerSettings()
+    rows: list[dict] | None = None
+
+    def due(ticker: str, path: Path, text: str, score: float) -> bool:
+        nonlocal rows
+        if settings.post_catalyst_sessions <= 0:
+            return False
+        try:
+            if rows is None:
+                rows = []  # a failed read is not retried for the next ticker
+                rows = runner_rules.read_decision_rows(config.ledger_dir)
+            window = (split_frontmatter(text)[0] or {}).get("catalyst_window")
+            info = runner_rules.BriefInfo(
+                "missing",  # its eval is what this step is about to write
+                catalyst_score=score,
+                abs_path=str(path),
+                brief_date=day,
+                catalyst_window_end=runner_rules.catalyst_window_end(window),
+            )
+            return runner_rules.post_catalyst_due(
+                ticker, info, session=session, slot_date=day, settings=settings,
+                decision_rows=rows,
+                window_end_of=lambda row: runner_rules.recorded_window_end(
+                    config.ticker_brief_dir, row
+                ),
+            ) is not None
+        except Exception as exc:  # noqa: BLE001 — bad history never costs the other briefs
+            print(
+                f"evaluator: warning: post-catalyst check failed for {ticker} "
+                f"({type(exc).__name__}) — treated as below threshold",
+                file=sys.stderr,
+            )
+            return False
+
+    return due
+
+
 def batch_tickers(
     session: str,
     *,
@@ -723,8 +785,9 @@ def batch_tickers(
 ) -> int:
     """Orchestrator step 5: evaluate the day's ticker briefs per the quota
     policy — every collected core brief, plus every opportunity brief whose
-    ``catalyst_score`` ≥ the analysis trigger threshold (those are about to
-    influence — and possibly execute — a run). Per-brief isolation: one
+    ``catalyst_score`` ≥ the analysis trigger threshold or that step 6 follows
+    up below it after its catalyst (those are about to influence — and
+    possibly execute — a run). Per-brief isolation: one
     failure never aborts the rest; the final stdout line is a JSON summary
     for the orchestrator's outcome mapper.
 
@@ -772,6 +835,9 @@ def batch_tickers(
     job_tickers: dict[Path, tuple[str, str]] = {}
     absent = 0
     below_threshold = 0
+    #: Jobs below the threshold that step 6 runs as post-catalyst follow-ups.
+    follow_ups: set[Path] = set()
+    follow_up_due = _post_catalyst_check(config, session, day)
     brief_root = Path(config.ticker_brief_dir)
     for ticker in core:
         path = brief_root / ticker / f"{day.isoformat()}.md"
@@ -787,17 +853,23 @@ def batch_tickers(
             absent += 1
             events.emit("evaluate", ticker, "excluded", "skipped-absent", "no brief to evaluate")
             continue
-        score = _batch_catalyst_score(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        score = _batch_catalyst_score(text)
         if score is not None and score < threshold:
-            below_threshold += 1
-            events.emit(
-                "evaluate", ticker, "excluded", "skipped-below-threshold",
-                f"brief catalyst_score {score:g} < trigger {threshold:g}",
-                score=score, threshold=threshold,
-            )
-            continue
+            if not follow_up_due(ticker, path, text, score):
+                below_threshold += 1
+                events.emit(
+                    "evaluate", ticker, "excluded", "skipped-below-threshold",
+                    f"brief catalyst_score {score:g} < trigger {threshold:g}",
+                    score=score, threshold=threshold,
+                )
+                continue
+            follow_ups.add(path)
         jobs.append(path)
         job_tickers[path] = (ticker, "opportunity")
+
+    def phase(path: Path) -> str:
+        return " (post-catalyst follow-up)" if path in follow_ups else ""
 
     counts = {"ok": 0, "refused": 0, "backend_failed": 0, "errors": 0}
     verdicts: dict[str, int] = {}
@@ -805,12 +877,12 @@ def batch_tickers(
         for path in jobs:
             events.emit(
                 "evaluate", job_tickers[path][0], "info", "macro-eval-fail",
-                "not evaluated — macro eval fail, step 6 runs it feeds-only",
+                f"not evaluated — macro eval fail, step 6 runs it feeds-only{phase(path)}",
             )
         print(json.dumps({
             "entrypoint": "batch_tickers", "date": day.isoformat(), "session": session,
             "requested": len(jobs), "absent": absent, "below_threshold": below_threshold,
-            **counts, "verdicts": verdicts, "macro_eval_fail": True,
+            "post_catalyst": len(follow_ups), **counts, "verdicts": verdicts, "macro_eval_fail": True,
         }))
         return EXIT_OK
 
@@ -829,18 +901,18 @@ def batch_tickers(
             verdicts[verdict] = verdicts.get(verdict, 0) + 1
             if verdict in ("pass", "warn"):
                 events.emit(
-                    "evaluate", ticker, "passed", verdict, f"eval {verdict}",
+                    "evaluate", ticker, "passed", verdict, f"eval {verdict}{phase(path)}",
                     flagged_claims=flagged,
                 )
             elif verdict == "fail":
                 # Core still runs (brief withheld); an opportunity stops here.
                 events.emit(
                     "evaluate", ticker, "info" if layer == "core" else "excluded", "fail",
-                    "eval fail" + (" — brief withheld" if layer == "core" else ""),
+                    "eval fail" + (" — brief withheld" if layer == "core" else phase(path)),
                     flagged_claims=flagged,
                 )
             else:
-                events.emit("evaluate", ticker, "info", "eval-error", "eval verdict unreadable")
+                events.emit("evaluate", ticker, "info", "eval-error", f"eval verdict unreadable{phase(path)}")
             return
         if rc == EXIT_REFUSED:
             counts["refused"] += 1
@@ -851,7 +923,7 @@ def batch_tickers(
         else:
             counts["errors"] += 1
             why = f"exit {rc}"
-        events.emit("evaluate", ticker, "info", "eval-error", f"evaluation {why}")
+        events.emit("evaluate", ticker, "info", "eval-error", f"evaluation {why}{phase(path)}")
 
     if jobs:
         with ThreadPoolExecutor(max_workers=min(TICKER_EVAL_CONCURRENCY, len(jobs))) as pool:
@@ -871,6 +943,7 @@ def batch_tickers(
                 "requested": len(jobs),
                 "absent": absent,
                 "below_threshold": below_threshold,
+                "post_catalyst": len(follow_ups),
                 **counts,
                 "verdicts": verdicts,
             }
@@ -898,7 +971,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--batch-tickers",
         action="store_true",
         help="orchestrator step 5: evaluate the day's ticker briefs (core ∪ "
-        "would-trigger opportunity) for --session/--date",
+        "would-trigger or followed-up opportunity) for --session/--date",
     )
     parser.add_argument("--session", choices=("cn", "us"), help="session for --batch-tickers")
     parser.add_argument("--date", help="YYYY-MM-DD for --batch-tickers (default: session today)")

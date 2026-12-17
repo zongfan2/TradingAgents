@@ -22,7 +22,20 @@ contract's structural definition. Quota policy (enforced by the orchestrator,
 not the evaluator): macro briefs are always evaluated; ticker briefs are
 evaluated for **every collected core brief** (core runs happen — and may
 execute — every slot, so D12 requires their inputs checked) and every
-opportunity brief whose `catalyst_score` ≥ the analysis trigger threshold.
+opportunity brief whose `catalyst_score` ≥ the analysis trigger threshold,
+or that step 6 will run below it as a **post-catalyst follow-up**
+(analysis-runner.md "Trigger rules"; 2026-12-18: ORCL, score 4 on 2026-12-17,
+was followed up but never evaluated, so its run was flagged
+`ticker-eval-missing` and could not execute). The evaluator does not restate
+that rule: it calls the runner's own predicate, window parsing and ledger
+reader on the day's own brief, with the same setting
+(`TRADINGAGENTS_POST_CATALYST_SESSIONS`, default 0 = off). The check depends
+on no other runner setting, and reads the ledger at most once, only when a
+below-threshold brief needs it. An unusable setting or unreadable history warns on stderr and leaves
+those briefs skipped; core and at-threshold evaluations are unaffected. A
+follow-up counts in the summary's `requested` (and `post_catalyst`), not in
+`below_threshold`, and its funnel event is its verdict (the reason names the
+follow-up), never `skipped-below-threshold`.
 On a slot whose own macro eval is a revision-bound `fail` the orchestrator
 runs the batch with `--macro-eval-fail` instead: the same scope, no backend
 call, each in-scope brief recorded `macro-eval-fail` (specs/llm-cost.md R13).
@@ -114,3 +127,9 @@ bundle — the offline arm never falls back to live news APIs (D7). `missing`
 3. A brief with a planted false claim (test fixture) yields a `fabrication` or
    `major` flag and a non-pass verdict.
 4. A structurally broken brief is refused with the distinct exit code.
+5. The batch evaluates exactly the below-threshold briefs step 6 follows up,
+   including when today's brief names no window and an earlier run's brief
+   does; with the setting off, the window expired or no earlier catalyst run
+   they stay skipped. With `--macro-eval-fail` a follow-up is recorded like
+   the rest of the scope. A failed follow-up evaluation leaves the verdict
+   `missing`, blocked from execution by the runner's unchanged state table.

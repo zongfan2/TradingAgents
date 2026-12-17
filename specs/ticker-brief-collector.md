@@ -40,6 +40,27 @@ state is created or deleted anywhere.
   top-level frontmatter `sources_count:` line with the body-counted citation
   total (same rule as macro collector R3), so a model miscount never
   discards a brief; the ≥ 5 floor still applies to the body count.
+  - **Final Impact line (2026-12-18)**: AMD's 2026-12-17 brief was rejected
+    twice for a missing or malformed final line (the raw output was not
+    kept). The prompt no longer shows a `<a|b|c>` choice to copy: it lists the
+    four exact openings (`**Impact**: bullish —` …) and asks for one of them,
+    one real reason on the same line and nothing after it. The retry prompt
+    ends with the same instruction, after the error list.
+  - Before validating each attempt (first and retry) the collector also
+    rewrites the brief's **last non-blank line** to the contract's form,
+    `**Impact**: <direction> — <rationale>`, when that line is an explicit
+    Impact differing only in: the label's bold (`**Impact:**`, `Impact:`), a
+    full-width colon (`：`), a bold or capitalized direction, or the dash
+    (`—`, `–`, or a hyphen with spaces around it). The rationale's characters
+    and every other line are kept; a line the validator already accepts is
+    never touched.
+  - Any other variant goes to the validator as written, which rejects it as
+    before: no direction or more than one, a qualified one
+    (`Impact: bullish-leaning`), no rationale or a placeholder, another line
+    with an Impact label in the brief, or text after the line. The collector
+    never infers or defaults a direction, never moves a line, and makes no
+    extra backend call. The shared validator and the macro collector are
+    unchanged.
 - **R5 — Atomic + idempotent**: per-ticker temp+rename; existing same-day
   brief ⇒ skip unless `--force`.
 - **R6 — Partial success is success**: exit 0 when ≥ 1 requested brief was
@@ -72,3 +93,8 @@ job window's remainder, capped by the aggregate deadline.
 3. Validation rejects a brief whose frontmatter ticker mismatches its
    directory, with retry firing exactly once.
 4. `--tickers NVDA` collects only that subset; `--force` overwrites.
+5. A final Impact line in one of R4's listed variants is written in the
+   contract's form without a retry, on either attempt, and a `mixed` one still
+   blocks the BUY downstream (execution-adapter S8c); an ambiguous, incomplete
+   or missing one gets the single retry, then fails visibly with nothing
+   written; a brief already in the contract's form is written byte for byte.

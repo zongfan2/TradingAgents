@@ -150,7 +150,7 @@ The guard is correct and stays at 15 min; execution moves instead.
 | 2 | macro evaluator (overlaps 3–4; **join barrier before 5**) | continue — verdict `missing`, flagged |
 | 3 | pool builder | builder self-handles nomination failure (carried-forward pool); on hard crash, downstream reads the most recent prior pool file |
 | 4 | ticker collectors (fan-out, concurrency-capped) | per-ticker isolation (collector R6) |
-| 5 | ticker evaluators — every collected **core** brief + every would-trigger opportunity brief; `skipped` (`macro-eval-fail`) when this run's step 2 wrote a revision-bound `fail` (below) | continue, `missing` gating |
+| 5 | ticker evaluators — every collected **core** brief + every would-trigger opportunity brief (post-catalyst follow-ups included); `skipped` (`macro-eval-fail`) when this run's step 2 wrote a revision-bound `fail` (below) | continue, `missing` gating |
 | 6 | analysis runner (incl. A/B pairs) | per-run isolation (runner R3) |
 | 7 | execution adapter `submit` (`us` slot only; deferred to the `execute` job when `execution_time` is set — see above) | per-order isolation (adapter R4) |
 | 8 | notifications + final status write | — |
