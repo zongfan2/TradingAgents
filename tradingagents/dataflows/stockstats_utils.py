@@ -414,17 +414,21 @@ def load_finished_ohlcv(
     session has finished, for a deterministic price check of a plan written on
     ``requested_date`` (specs/ohlcv-fallback.md "Plan validator").
 
-    The same loader, caches and fallback as ``load_ohlcv``, so the check runs
-    on the series the analysis was served. Unlike it, never serves a frame
-    that stops before the last finished weekday, a window with a listed but
-    unusable bar in it, or fewer than ``bars`` bars: raises NoMarketDataError
-    instead. ``final_at`` (timezone-aware) is when the newest of those bars
-    became final: a cache file written before it is fetched again.
+    The same loader, adjustment, caches and fallback rules as ``load_ohlcv``,
+    but the source too is chosen on the rows up to ``last_day``: a partial or
+    priceless later bar never moves the check to another vendor, so the
+    analysis may have been served a different one. Unlike ``load_ohlcv``,
+    never serves a frame that stops before the last finished weekday, a window
+    with a listed but unusable bar in it, or fewer than ``bars`` bars: raises
+    NoMarketDataError instead. ``final_at`` (timezone-aware) is when the
+    newest of those bars became final: a cache file written before it is
+    fetched again.
     """
     canonical = normalize_symbol(symbol)
     day = pd.to_datetime(last_day).normalize()
-    # The fallback triggers count from the day after ``last_day``, as a
-    # pre-market graph run does: both reads then take the same source.
+    # The fallback triggers count weekdays to the day after ``last_day``, as a
+    # pre-market graph run does, but see no row of that day: the graph's read
+    # does, and can take the other source.
     loaded = _load_ohlcv(
         symbol, last_day, due=day + pd.Timedelta(days=1), log_date=requested_date, final_at=final_at
     )

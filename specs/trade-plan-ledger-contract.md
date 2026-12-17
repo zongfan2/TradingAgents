@@ -43,10 +43,11 @@ silently compounding into an uncapped position. Plans come from the trader LLM, 
 the market analyst's technical levels, then checked by the deterministic
 validator. Definitions used by the validator: **entry mid** = midpoint of
 `entry_zone`; **last close** = close of the most recent *finished* session on
-or before the analysis date from the same OHLCV series the market analyst was
-served (an in-progress bar is never a close);
+or before the analysis date, read through the market analyst's OHLCV loader (an
+in-progress bar is never a close, and never decides which source is read, so
+the source can differ from the one the analyst was served);
 **ATR14** = 14-period average true range on the finished daily bars of that
-series. When either cannot be established a BUY plan is invalid: fewer than 15
+same read. When either cannot be established a BUY plan is invalid: fewer than 15
 finished bars exist, a listed bar among those 15 lacks a usable Open, High, Low
 or Close, or the newest bar is not the latest finished weekday's. No exchange
 calendar is consulted, so a US market holiday fails that last rule as a missing

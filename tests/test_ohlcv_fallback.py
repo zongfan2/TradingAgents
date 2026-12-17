@@ -571,6 +571,30 @@ def test_an_in_progress_bar_is_never_the_last_close(mu, now, last_close):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(("hole", "expected"), [
+    (None, (119.0, 1.0)),  # Yahoo's finished bars, not Alpaca's 219 or its partial 220
+    (-5, (None, None)),    # a hole in them fails the check; Alpaca's bars do not stand in
+])
+def test_the_day_in_progress_never_picks_the_validators_source(mu, hole, expected):
+    """Intended (AC9): during the session Yahoo lists the run day without a
+    Close, which sends the graph to Alpaca. The validator chooses its source
+    on finished sessions only, so it stays on Yahoo, for better or worse."""
+    run_day = RUN_DAY.isoformat()
+    rows = _rising(DAYS)
+    if hole is not None:
+        rows[hole] = (rows[hole][0], None)
+    mu["fallback"], mu["yahoo"] = "alpaca", [*rows, (run_day, None)]
+    mu["alpaca"] = lambda: _yahoo(_rising([*DAYS, run_day], first=200.0)).reset_index()
+    frame, source = su.load_ohlcv_with_source("MU", run_day)
+    assert source == "alpaca" and list(frame["Close"].tail(2)) == [219.0, 220.0]
+    now = datetime(2026, 12, 16, 15, 0, tzinfo=timezone.utc)  # 10:00 New York
+    _stamp_day_files(mu, now)
+
+    assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=now) == expected
+    assert (mu["downloads"], mu["fetches"]) == (1, 1)  # both day files reused, Alpaca not asked again
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(("fallback", "alpaca", "yahoo"), [
     ("off", None, [*_rising(DAYS[:-1]), (DAYS[-1], None)]),                        # last session priceless
     ("alpaca", TimeoutError("slow"), [*_rising(DAYS[:-1]), (DAYS[-1], None)]),     # ...and no rescue

@@ -118,9 +118,11 @@ a re-collected brief with a stale predecessor eval — is `missing`.
 2. The runner parses the block (one repair-reprompt on parse failure), then
    runs the deterministic validator from the ledger contract. Its price/ATR
    reference is read through the market analyst's own OHLCV loader — same
-   cache, same opt-in fallback — up to the last finished session, and never
-   from a cache file written before that session's bar was final
-   (ohlcv-fallback.md "Plan validator"); unusable data fails the plan: a
+   cache, same opt-in fallback rules — up to the last finished session, and
+   never from a cache file written before that session's bar was final. The
+   source is chosen on finished sessions alone, so it can differ from the one
+   the analyst was served (ohlcv-fallback.md "Plan validator"). Unusable data
+   fails the plan: a
    listed bar without usable prices, or a US series short of the last
    finished weekday, a market holiday included.
 3. `plan_valid: false` ⇒ decision recorded as directional opinion; report

@@ -69,13 +69,23 @@ Both OHLCV readers follow the rule:
 On 2026-12-16 the MU graph was served fresh Alpaca bars, but the analysis
 runner then validated its BUY plan against its own Yahoo read, whose last
 closes were NaN. The runner's price reference (`default_ohlcv_fetcher`) now
-reads `load_finished_ohlcv`: the same loader, day caches and fallback as
-`load_ohlcv`, so the plan is checked on the series it was written from.
+reads `load_finished_ohlcv`: the same loader, adjustment, day caches and
+fallback rules as `load_ohlcv`, applied to finished sessions only.
 
 - **Finished sessions only.** Rows end at the last session on or before the
   analysis date whose market closed at least 30 minutes ago; an in-progress
   bar is never a last close. For a pre-market run that is an earlier day, so
   the child's cached frames are reused as they are, without a second download.
+- **So is the choice of source (intentional).** Later rows are dropped before
+  the completeness rule too, so neither a partial price nor a missing Close of
+  the day in progress can move the check to another vendor. The graph's read
+  does count that day: during the session a priceless run-day row can send the
+  graph to Alpaca while the validator stays on Yahoo's finished bars. In a
+  scheduled pre-market run the run day normally has no bar yet and both reads
+  decide on the same finished rows, which covers MU on 12-16. The graph's
+  frame is not pinned: the request time, a cache refresh or the cutoff below
+  can change the rows or the vendor between the two reads, and no vendor
+  identity is promised.
 - **Cache written after the bar was final.** Day files are keyed by the host's
   date. At 16:45 New York it is already tomorrow in Shanghai, so a file written
   during the session passes for a past day's, and the refresh TTL says nothing
@@ -106,8 +116,9 @@ reads `load_finished_ohlcv`: the same loader, day caches and fallback as
 - The check covers Yahoo's and the fallback's rows alike, fresh or cached, and
   each source answers for its own rows only: a Yahoo hole never rejects a
   complete fallback frame. A hole between priced rows does not trigger the
-  fallback (the two triggers above are unchanged, and the graph was served
-  those Yahoo rows), so the plan is rejected, not checked on other bars.
+  fallback (the two triggers above are unchanged), so the plan is rejected,
+  not checked on other bars, even if the run day's own row sent the graph to
+  Alpaca.
 - **Last finished weekday.** There is no verified exchange calendar here, so
   the rule is the price tape's (specs/price-tape.md): the newest bar must be
   the latest finished weekday's (a weekend rolls back to Friday). A session
@@ -213,11 +224,16 @@ on an incomplete frame is appended to that file as one JSON line:
 8. With a log path, each incomplete-frame decision is one JSON line per
    (symbol, date, outcome) per process; without one, nothing is written; a
    failing write never fails the read.
-9. The plan validator's last close and ATR14 come from the frame the graph
-   was served (fallback rows included), never from an unfinished bar, across
-   a listed hole, or (CN/HK aside) from a series that stops before the last
-   finished weekday; without usable data it returns none and the BUY plan is
-   invalid. The graph's own read rules do not change.
+9. The plan validator reads its last close and ATR14 through the graph's
+   loader (same adjustment, day caches and fallback rules), but both its rows
+   and its choice of source depend on finished sessions only. When those need
+   the fallback, the plan is checked on the fallback rows; a partial or
+   priceless run-day row never selects the source, so the graph's frame and
+   vendor may differ, during the session or after a cache refresh. It never
+   uses an unfinished bar, a window across a listed hole, or (CN/HK aside) a
+   series that stops before the last finished weekday; without usable data it
+   returns none and the BUY plan is invalid. The graph's own read rules do not
+   change.
 10. The plan validator never reads a Yahoo or Alpaca day file written before
     the finished bar was final, whatever the host's date or the file's age; a
     file written since is reused without a request.
