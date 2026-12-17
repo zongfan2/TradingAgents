@@ -162,6 +162,21 @@ def _needs_same_day_refresh(data_file, curr_date_dt, today_date) -> bool:
     return time.time() - os.path.getmtime(data_file) > OHLCV_CACHE_TTL_SECONDS
 
 
+def _cache_file_usable(path: str, final_at: datetime | None) -> bool:
+    """Whether the day file exists and, when ``final_at`` is given (the plan
+    validator only), was written at or after it: neither the host's date nor
+    the TTL shows that a cached bar was final when it was read.
+
+    Ask before reading the rows: a file rewritten in between then looks older
+    than its rows, never newer.
+    """
+    try:
+        written = os.path.getmtime(path)
+    except OSError:
+        return False
+    return final_at is None or written >= final_at.timestamp()
+
+
 def priceless_tail(raw: pd.DataFrame, curr_date_dt: pd.Timestamp) -> list[pd.Timestamp]:
     """Dates up to ``curr_date_dt`` listed after the newest priced row but
     without a Close: the session is in the frame, its prices are not.
@@ -297,6 +312,7 @@ def _fallback_ohlcv(
     yahoo_newest: pd.Timestamp | None,
     reason: str,
     log_date: str | None = None,
+    final_at: datetime | None = None,
 ) -> tuple[pd.DataFrame, list[pd.Timestamp]] | None:
     """Alpaca daily bars for an incomplete Yahoo frame (specs/ohlcv-fallback.md),
     with the :func:`unusable_bars` of Alpaca's own rows.
@@ -304,7 +320,8 @@ def _fallback_ohlcv(
     None — the caller keeps its Yahoo-only behavior — when the fallback is
     off, the symbol is not a US equity, the fetch fails, or the bars are not
     newer than Yahoo's newest priced row. Never raises. ``log_date`` is the
-    event log's requested date when it is not ``curr_date``.
+    event log's requested date when it is not ``curr_date``; ``final_at`` as
+    in :func:`_cache_file_usable`.
     """
     log_date = log_date or curr_date
     if not ohlcv_fallback_enabled():
@@ -320,7 +337,9 @@ def _fallback_ohlcv(
     curr_date_dt = pd.to_datetime(curr_date)
     try:
         frame = None
-        if os.path.exists(cache_file) and not _needs_same_day_refresh(cache_file, curr_date_dt, today_date):
+        if _cache_file_usable(cache_file, final_at) and not _needs_same_day_refresh(
+            cache_file, curr_date_dt, today_date
+        ):
             cached = pd.read_csv(cache_file, on_bad_lines="skip", encoding="utf-8")
             if not cached.empty and "Close" in cached.columns:
                 frame = cached
@@ -389,7 +408,7 @@ def load_ohlcv_with_source(symbol: str, curr_date: str) -> tuple[pd.DataFrame, s
 
 
 def load_finished_ohlcv(
-    symbol: str, requested_date: str, last_day: str, bars: int
+    symbol: str, requested_date: str, last_day: str, bars: int, *, final_at: datetime
 ) -> pd.DataFrame:
     """The last ``bars`` daily bars up to ``last_day``, the latest day whose
     session has finished, for a deterministic price check of a plan written on
@@ -399,13 +418,16 @@ def load_finished_ohlcv(
     on the series the analysis was served. Unlike it, never serves a frame
     that stops before the last finished weekday, a window with a listed but
     unusable bar in it, or fewer than ``bars`` bars: raises NoMarketDataError
-    instead.
+    instead. ``final_at`` (timezone-aware) is when the newest of those bars
+    became final: a cache file written before it is fetched again.
     """
     canonical = normalize_symbol(symbol)
     day = pd.to_datetime(last_day).normalize()
     # The fallback triggers count from the day after ``last_day``, as a
     # pre-market graph run does: both reads then take the same source.
-    loaded = _load_ohlcv(symbol, last_day, due=day + pd.Timedelta(days=1), log_date=requested_date)
+    loaded = _load_ohlcv(
+        symbol, last_day, due=day + pd.Timedelta(days=1), log_date=requested_date, final_at=final_at
+    )
     frame = loaded.frame.sort_values("Date").drop_duplicates(subset="Date", keep="last")
     if frame.empty:
         raise NoMarketDataError(symbol, canonical, f"no priced rows on or before {last_day}")
@@ -435,10 +457,13 @@ def _load_ohlcv(
     *,
     due: pd.Timestamp | None = None,
     log_date: str | None = None,
+    final_at: datetime | None = None,
 ) -> _LoadedOhlcv:
     """The one OHLCV read behind both loaders above. ``due`` is the date the
     completeness rule counts weekdays to, ``log_date`` the event log's
-    requested date; both default to ``curr_date``."""
+    requested date; both default to ``curr_date``. A cache file of either
+    source written before ``final_at`` is not served; None (the graph) sets
+    no such limit."""
     # Resolve broker/forex symbols (XAUUSD+ -> GC=F) to Yahoo's convention,
     # then reject values that would escape the cache directory when
     # interpolated into the cache filename (e.g. ``../../tmp/x``).
@@ -472,7 +497,7 @@ def _load_ohlcv(
     # transient rate limit). Treat an empty/columnless cache as a miss and
     # re-fetch rather than serving the poisoned file forever.
     data = None
-    if os.path.exists(data_file):
+    if _cache_file_usable(data_file, final_at):
         cached = pd.read_csv(data_file, on_bad_lines="skip", encoding="utf-8")
         # Serve the cache only when it is usable and not a stale snapshot of the
         # day being requested (#1150); otherwise fall through and refetch.
@@ -498,7 +523,7 @@ def _load_ohlcv(
             fallback = _fallback_ohlcv(
                 symbol, canonical, curr_date, cache_file=fallback_file, start_date=start_date,
                 today_date=today_date, yahoo_newest=None, reason="Yahoo Finance returned no rows",
-                log_date=log_date,
+                log_date=log_date, final_at=final_at,
             )
             if fallback is not None:
                 return _LoadedOhlcv(fallback[0], OHLCV_FALLBACK_ALPACA, fallback[1])
@@ -527,6 +552,7 @@ def _load_ohlcv(
             yahoo_newest=None if data.empty else data["Date"].max(),
             reason=reason,
             log_date=log_date,
+            final_at=final_at,
         )
         if fallback is not None:
             return _LoadedOhlcv(fallback[0], OHLCV_FALLBACK_ALPACA, fallback[1])

@@ -76,6 +76,21 @@ reads `load_finished_ohlcv`: the same loader, day caches and fallback as
   analysis date whose market closed at least 30 minutes ago; an in-progress
   bar is never a last close. For a pre-market run that is an earlier day, so
   the child's cached frames are reused as they are, without a second download.
+- **Cache written after the bar was final.** Day files are keyed by the host's
+  date. At 16:45 New York it is already tomorrow in Shanghai, so a file written
+  during the session passes for a past day's, and the refresh TTL says nothing
+  about the close either. The validator takes a cached Yahoo or Alpaca file
+  only if it was written at or after the finished bar's final instant: the
+  market-local close of the last weekday up to that day (a weekend rolls back
+  to Friday) + 30 minutes. The file time is read before the rows, so a file
+  rewritten in between never looks newer than what was read. An older file is
+  fetched again; if that fails there is no price reference. The graph's own
+  reads keep the TTL rule alone.
+  Limits: the file time is when the rows were saved, seconds after the vendor
+  answered (the 30 minutes absorb that); a weekday holiday or an early close
+  counts as a normal session, which costs at most one extra fetch; a vendor's
+  later revision goes unnoticed. The new file replaces the shared day file, so
+  later graph reads that day are served it too.
 - **Fails closed.** `load_ohlcv` may serve an incomplete Yahoo frame (rule 3);
   the validator never does. After the fallback had its chance it raises when
   the newest bar is not the last finished weekday's (below), when fewer than
@@ -202,4 +217,7 @@ on an incomplete frame is appended to that file as one JSON line:
    was served (fallback rows included), never from an unfinished bar, across
    a listed hole, or (CN/HK aside) from a series that stops before the last
    finished weekday; without usable data it returns none and the BUY plan is
-   invalid. What the graph is served does not change.
+   invalid. The graph's own read rules do not change.
+10. The plan validator never reads a Yahoo or Alpaca day file written before
+    the finished bar was final, whatever the host's date or the file's age; a
+    file written since is reused without a request.

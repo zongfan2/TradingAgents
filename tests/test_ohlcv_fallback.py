@@ -8,7 +8,8 @@ later every run failed as stale. All network is faked here.
 from __future__ import annotations
 
 import json
-from datetime import date, datetime, timezone
+import os
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pandas as pd
@@ -528,6 +529,19 @@ def mu(env, monkeypatch):
     return env
 
 
+def _stamp(path, written):
+    """Set a file's time explicitly: the clock of the machine running the
+    tests must not decide whether a cache file is old."""
+    os.utime(path, (written.timestamp(), written.timestamp()))
+
+
+def _stamp_day_files(env, written):
+    paths = list(env["dir"].glob("*-data-*.csv"))
+    assert paths
+    for path in paths:
+        _stamp(path, written)
+
+
 @pytest.mark.unit
 def test_the_validator_reads_the_fallback_bars_the_graph_was_served(mu):
     """Yahoo lists the last two sessions without prices; the graph runs on
@@ -538,6 +552,7 @@ def test_the_validator_reads_the_fallback_bars_the_graph_was_served(mu):
     mu["alpaca"] = lambda: _yahoo([*_rising(DAYS, first=200.0), ("2026-12-16", 900.0)]).reset_index()
     frame, source = su.load_ohlcv_with_source("MU", RUN_DAY.isoformat())
     assert source == "alpaca"
+    _stamp_day_files(mu, PRE_MARKET)
 
     assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=PRE_MARKET) == (219.0, 1.0)
     assert (mu["downloads"], mu["fetches"]) == (1, 1)  # nothing read twice
@@ -619,6 +634,7 @@ def test_a_hole_in_the_fallback_bars_is_not_used_either(mu, cached, position, us
     mu["alpaca"] = lambda: _yahoo(rows).reset_index()
     if cached:  # the graph's read left both day files behind
         assert su.load_ohlcv_with_source("MU", RUN_DAY.isoformat())[1] == "alpaca"
+        _stamp_day_files(mu, PRE_MARKET)
     expected = (219.0, 1.0) if usable else (None, None)
     assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=PRE_MARKET) == expected
     assert mu["fetches"] == 1
@@ -707,6 +723,146 @@ def test_the_validators_log_line_carries_the_analysis_date(mu):
         ("2026-12-16", "served", "2026-12-15")]
 
 
+# The validator's cache cutoff ("Cache written after the bar was final"):
+# 16:45 New York on the run day is already 2026-12-17 on the Shanghai host.
+
+IN_SESSION = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)  # 15:00 New York
+FINAL_AT = datetime(2026, 12, 16, 21, 30, tzinfo=timezone.utc)   # 16:30
+AFTER_CLOSE = datetime(2026, 12, 16, 21, 45, tzinfo=timezone.utc)  # 16:45
+
+
+def _day_file(env, source, rows, written):
+    """The loader's own day file of ``source`` ("YFin" or "Alpaca") for MU."""
+    today = pd.Timestamp.today()  # the fixture's
+    start, end = today - pd.DateOffset(years=5), today + pd.Timedelta(days=1)
+    path = env["dir"] / f"MU-{source}-data-{start:%Y-%m-%d}-{end:%Y-%m-%d}.csv"
+    _yahoo(rows).reset_index().to_csv(path, index=False)
+    _stamp(path, written)
+    return path
+
+
+def _run_day_bar(close, first=100.0):
+    return [*_rising(DAYS, first=first), ("2026-12-16", close)]
+
+
+@pytest.fixture
+def shanghai(mu, monkeypatch):
+    """``mu`` on a host whose date is already the day after the run day."""
+    monkeypatch.setattr(su.pd.Timestamp, "today", staticmethod(lambda: pd.Timestamp("2026-12-17")))
+    return mu
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("written", "last_close", "downloads"), [
+    (IN_SESSION, 120.0, 1),
+    (FINAL_AT - timedelta(seconds=1), 120.0, 1),
+    (FINAL_AT, 119.5, 0),  # written since: reused
+])
+def test_a_yahoo_file_from_before_the_final_bar_is_fetched_again(shanghai, written, last_close, downloads):
+    _day_file(shanghai, "YFin", _run_day_bar(119.5), written)
+    shanghai["yahoo"] = _run_day_bar(120.0)
+    # The graph's own read is unchanged: a past day on this host, so the file serves.
+    assert su.load_ohlcv("MU", RUN_DAY.isoformat())["Close"].iloc[-1] == 119.5
+    assert shanghai["downloads"] == 0
+    assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=AFTER_CLOSE)[0] == last_close
+    assert shanghai["downloads"] == downloads
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("error", [None, ConnectionError("Yahoo is down")])
+def test_a_failed_yahoo_refetch_never_returns_to_the_old_file(shanghai, monkeypatch, error):
+    _day_file(shanghai, "YFin", _run_day_bar(119.5), IN_SESSION)
+    asked = []
+
+    def download(*args, **kwargs):
+        asked.append(1)
+        if error is not None:
+            raise error
+        return _yahoo([])
+
+    monkeypatch.setattr(su.yf, "download", download)
+    assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=AFTER_CLOSE) == (None, None)
+    assert asked == [1]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("yahoo", [
+    pytest.param([], id="yahoo-empty"), pytest.param(_run_day_bar(None), id="yahoo-priceless"),
+])  # the loader's two ways to the fallback
+@pytest.mark.parametrize(("written", "alpaca", "last_close", "fetches"), [
+    (IN_SESSION, "final", 220.0, 1),
+    (FINAL_AT - timedelta(seconds=1), "final", 220.0, 1),
+    (FINAL_AT, "final", 219.5, 0),
+    (IN_SESSION, "fails", None, 1),
+])
+def test_a_fallback_file_from_before_the_final_bar_is_fetched_again(
+    shanghai, yahoo, written, alpaca, last_close, fetches
+):
+    _day_file(shanghai, "Alpaca", _run_day_bar(219.5, first=200.0), written)
+    shanghai["fallback"], shanghai["yahoo"] = "alpaca", yahoo
+    shanghai["alpaca"] = lambda: (
+        TimeoutError("slow") if alpaca == "fails" else _yahoo(_run_day_bar(220.0, first=200.0)).reset_index()
+    )
+    assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=AFTER_CLOSE)[0] == last_close
+    assert shanghai["fetches"] == fetches
+
+
+@pytest.mark.unit
+def test_the_refresh_ttl_does_not_vouch_for_a_bar_either(mu, monkeypatch):
+    """On a New York host the run day is today: the file is six minutes old,
+    inside the TTL, and still from before the bar was final."""
+    _day_file(mu, "YFin", _run_day_bar(119.5), FINAL_AT - timedelta(minutes=1))
+    now = FINAL_AT + timedelta(minutes=5)
+    monkeypatch.setattr(su, "time", SimpleNamespace(time=now.timestamp))
+    mu["yahoo"] = _run_day_bar(120.0)
+    assert su.load_ohlcv("MU", RUN_DAY.isoformat())["Close"].iloc[-1] == 119.5  # the graph's TTL rule
+    assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=now) == (120.0, 1.0)
+    assert mu["downloads"] == 1
+
+
+@pytest.mark.unit
+def test_the_files_age_is_taken_before_its_rows(shanghai, monkeypatch):
+    """Rewritten right after the read, the file looks final; the rows are not."""
+    path = _day_file(shanghai, "YFin", _run_day_bar(119.5), IN_SESSION)
+    shanghai["yahoo"] = _run_day_bar(120.0)
+    read_csv = pd.read_csv
+
+    def read_then_rewritten(*args, **kwargs):
+        rows = read_csv(*args, **kwargs)
+        _stamp(path, AFTER_CLOSE)
+        return rows
+
+    monkeypatch.setattr(su.pd, "read_csv", read_then_rewritten)
+    assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=AFTER_CLOSE)[0] == 120.0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("written", "last_close", "downloads"), [
+    (datetime(2026, 12, 11, 20, 0, tzinfo=timezone.utc), 117.0, 1),  # Friday 15:00 New York
+    (datetime(2026, 12, 13, 17, 0, tzinfo=timezone.utc), 116.5, 0),  # Sunday noon: Friday's bar was final
+])
+def test_over_a_weekend_the_cutoff_is_fridays_close(mu, monkeypatch, written, last_close, downloads):
+    monday = date(2026, 12, 14)
+    monkeypatch.setattr(su.pd.Timestamp, "today", staticmethod(lambda: pd.Timestamp(monday)))
+    _day_file(mu, "YFin", [*_rising(DAYS[:-3]), ("2026-12-11", 116.5)], written)
+    mu["yahoo"] = _rising(DAYS[:-2])
+    now = datetime(2026, 12, 14, 11, 0, tzinfo=timezone.utc)
+    assert ar.default_ohlcv_fetcher("MU", monday, now=now)[0] == last_close
+    assert mu["downloads"] == downloads
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("ticker", "last_day", "expected"), [
+    ("MU", date(2026, 12, 16), FINAL_AT),
+    ("MU", date(2026, 12, 13), datetime(2026, 12, 11, 21, 30, tzinfo=timezone.utc)),     # Sunday -> Friday
+    ("MU", date(2026, 7, 15), datetime(2026, 7, 15, 20, 30, tzinfo=timezone.utc)),       # daylight time
+    ("0700.HK", date(2026, 12, 16), datetime(2026, 12, 16, 8, 30, tzinfo=timezone.utc)),
+    ("600519.SS", date(2026, 12, 12), datetime(2026, 12, 11, 7, 30, tzinfo=timezone.utc)),
+])
+def test_a_bar_is_final_half_an_hour_after_its_own_markets_close(ticker, last_day, expected):
+    assert ar.bar_final_at(ticker, last_day) == expected
+
+
 @pytest.mark.unit
 def test_concurrent_jobs_read_prices_one_at_a_time(monkeypatch):
     """``yf.download`` shares module globals between threads."""
@@ -716,7 +872,7 @@ def test_concurrent_jobs_read_prices_one_at_a_time(monkeypatch):
 
     guard, active, peak = threading.Lock(), [0], [0]
 
-    def slow_read(symbol, requested_date, last_day, bars):
+    def slow_read(symbol, requested_date, last_day, bars, *, final_at):
         with guard:
             active[0] += 1
             peak[0] = max(peak[0], active[0])

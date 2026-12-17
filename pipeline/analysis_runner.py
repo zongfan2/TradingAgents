@@ -1101,19 +1101,24 @@ def select_core_runs(
       eval is ``pass``/``warn`` and its catalyst score is below the trigger
       threshold; and its price has not moved since that HOLD (no session
       at or beyond ``CORE_MOVE_SESSION_PCT``, total below
-      ``CORE_MOVE_TOTAL_PCT``). Any doubt (no, stale or later snapshot, no prior
-      decision, no brief, no score, eval ``fail``/missing, an unknown price
-      move, an earlier day's brief served for today) runs it.
+      ``CORE_MOVE_TOTAL_PCT``). Any doubt (no, stale or later snapshot, one
+      without a positions list, no prior decision, no brief, no score, eval
+      ``fail``/missing, an unknown price move, an earlier day's brief served
+      for today) runs it.
     """
     price_move = price_move or price_move_since
     if session not in settings.core_analysis_sessions:
         reason = f"core analysis off for {session} (catalyst-only session)"
         return [], [(t, "core-session-off", reason, {}) for t in core_tickers]
-    if not settings.core_skip_unchanged or positions is None or position_snapshot_stale(
-        positions.as_of, slot_date, positions.next_session
-    ) or _snapshot_after_slot(positions, slot_date):
+    if (
+        not settings.core_skip_unchanged
+        or positions is None
+        or "positions" not in positions.model_fields_set  # absent is not "none held"
+        or position_snapshot_stale(positions.as_of, slot_date, positions.next_session)
+        or _snapshot_after_slot(positions, slot_date)
+    ):
         return list(core_tickers), []
-    held = {p.ticker.upper() for p in positions.positions if p.qty or p.open_orders}
+    held = {_broker_symbol(p.ticker) for p in positions.positions if p.qty or p.open_orders}
     # A ticker that already has a scheduled row today is left to the
     # already-done rule: a same-day rerun must never relabel it as skipped.
     decided_today: set[str] = set()
@@ -1127,7 +1132,7 @@ def select_core_runs(
         ):
             decided_today.add(str(ticker))
         if (
-            ticker in held
+            _broker_symbol(str(ticker)) in held
             or row.get("session") != session
             or row.get("arm") != "brief"
             or row.get("trigger") == "manual"
@@ -1146,7 +1151,7 @@ def select_core_runs(
     for ticker in core_tickers:
         row = latest.get(ticker)
         if (
-            ticker.upper() in held
+            _broker_symbol(ticker) in held
             or ticker in decided_today
             or row is None
             or row.get("decision") != "HOLD"
@@ -1514,6 +1519,16 @@ def last_finished_day(ticker: str, on_date: date, now: datetime) -> date:
     return day
 
 
+def bar_final_at(ticker: str, last_day: date) -> datetime:
+    """When the bar of the last weekday ≤ ``last_day`` became final in the
+    ticker's own market: prices saved earlier may hold it still in progress."""
+    from pipeline.settle import close_instant, market_hours
+
+    while last_day.weekday() >= 5:
+        last_day -= timedelta(days=1)
+    return close_instant(last_day, market_hours(ticker)) + _BAR_FINAL_DELAY
+
+
 def default_ohlcv_fetcher(
     ticker: str, on_date: date, *, now: datetime | None = None
 ) -> tuple[float | None, float | None]:
@@ -1531,7 +1546,8 @@ def default_ohlcv_fetcher(
         with _OHLCV_LOCK:
             # One bar more than the period: the first true range needs a previous close.
             bars = load_finished_ohlcv(
-                ticker, on_date.isoformat(), last_day.isoformat(), _ATR_PERIOD + 1
+                ticker, on_date.isoformat(), last_day.isoformat(), _ATR_PERIOD + 1,
+                final_at=bar_final_at(ticker, last_day),
             )
         prev_close = bars["Close"].shift(1)
         true_range = pd.concat(

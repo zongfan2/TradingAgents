@@ -36,7 +36,7 @@ import pytest
 from pipeline import analysis_runner as ar
 from pipeline.common import sha256_file, sha256_text
 from pipeline.config import PipelineConfig
-from pipeline.contracts.ledger import DecisionRecord, PositionEntry, PositionsSnapshot
+from pipeline.contracts.ledger import DecisionRecord, OpenOrderLeg, PositionEntry, PositionsSnapshot
 
 SLOT = date(2026, 8, 7)  # a Friday
 NOW = datetime(2026, 8, 7, 13, 0, tzinfo=timezone.utc)
@@ -1395,7 +1395,8 @@ def test_an_absent_or_invalid_snapshot_is_unknown_never_flat(tmp_path, content):
     assert child.specs[0].position_context.startswith("Position state: UNKNOWN\n")
 
 
-def _snapshot(*held: tuple[str, float]) -> PositionsSnapshot:
+def _snapshot(*held: tuple[str, float], orders: tuple[OpenOrderLeg, ...] = ()) -> PositionsSnapshot:
+    """An explicit ``positions`` list: without ``held`` it verifies none held."""
     return PositionsSnapshot(
         as_of=datetime(2026, 8, 7, 5, 0, tzinfo=timezone.utc),
         equity=100_000.0,
@@ -1403,7 +1404,7 @@ def _snapshot(*held: tuple[str, float]) -> PositionsSnapshot:
             PositionEntry(
                 ticker=ticker, qty=qty, avg_entry=100.0,
                 last_fill_at=datetime(2026, 8, 6, 15, 0, tzinfo=timezone.utc),
-                market_value=1050.0, unrealized_pl=50.0, tranches=1,
+                market_value=1050.0, unrealized_pl=50.0, tranches=1, open_orders=list(orders),
             )
             for ticker, qty in held
         ],
@@ -1452,21 +1453,45 @@ def test_a_later_snapshot_is_judged_by_its_new_york_day(as_of, state):
     assert ar.position_context_for(snapshot, "MSFT", SLOT).startswith(f"Position state: {state}\n")
 
 
+def _core_runs(positions: PositionsSnapshot, ticker: str = "AAA") -> list[str]:
+    """The core runs of a ticker that only its position can keep from being
+    skipped: a HOLD yesterday, a quiet brief today, no price move."""
+    hold = {"run_id": f"2026-08-06-us-{ticker}-brief-1", "ticker": ticker, "date": "2026-08-06",
+            "session": "us", "arm": "brief", "trigger": "core", "decision": "HOLD"}
+    run_, skipped = ar.select_core_runs(
+        [ticker], session="us", slot_date=SLOT, settings=ar.RunnerSettings(core_skip_unchanged=True),
+        decision_rows=[hold], positions=positions,
+        inspect_ticker=lambda t: ar.BriefInfo("pass", catalyst_score=3.0, brief_date=SLOT),
+        price_move=lambda *_: (0.0, 0.0),
+    )
+    assert run_ + [entry[0] for entry in skipped] == [ticker]
+    return run_
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize(("as_of", "runs"), [
     (datetime(2026, 8, 7, 5, 0, tzinfo=timezone.utc), []),
     (datetime(2026, 8, 10, 12, 0, tzinfo=timezone.utc), ["AAA"]),
 ])
 def test_a_snapshot_taken_after_the_slot_never_skips_a_core_run_as_flat(as_of, runs):
-    hold = {"run_id": "2026-08-06-us-AAA-brief-1", "ticker": "AAA", "date": "2026-08-06",
-            "session": "us", "arm": "brief", "trigger": "core", "decision": "HOLD"}
-    run_, _skipped = ar.select_core_runs(
-        ["AAA"], session="us", slot_date=SLOT, settings=ar.RunnerSettings(core_skip_unchanged=True),
-        decision_rows=[hold], positions=_snapshot().model_copy(update={"as_of": as_of}),
-        inspect_ticker=lambda t: ar.BriefInfo("pass", catalyst_score=3.0, brief_date=SLOT),
-        price_move=lambda *_: (0.0, 0.0),
-    )
-    assert run_ == runs
+    assert _core_runs(_snapshot().model_copy(update={"as_of": as_of})) == runs
+
+
+@pytest.mark.unit
+def test_only_an_explicit_positions_list_skips_a_core_run_as_flat():
+    payload = {"as_of": "2026-08-07T05:00:00Z", "equity": 100_000.0}
+    assert _core_runs(PositionsSnapshot.parse_lenient({**payload, "positions": []})) == []
+    assert _core_runs(PositionsSnapshot.parse_lenient(payload)) == ["AAA"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("broker", "core"), [("BRK.B", "BRK-B"), ("BRK-B", "BRK.B"), ("brk.b", "BRK-B")])
+def test_a_held_or_ordered_class_share_is_never_skipped_for_its_spelling(broker, core):
+    order = OpenOrderLeg(client_order_id="2026-08-06-us-BRK-B-entry", leg="entry", price=400.0)
+    assert _core_runs(_snapshot((broker, 5.0)), core) == [core]
+    assert _core_runs(_snapshot((broker, 0.0), orders=(order,)), core) == [core]
+    assert _core_runs(_snapshot((broker, 0.0)), core) == []       # neither shares nor orders
+    assert _core_runs(_snapshot(("BRK.A", 5.0)), core) == []      # another class is another share
 
 
 @pytest.mark.unit

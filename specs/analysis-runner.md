@@ -21,8 +21,11 @@ Per session slot, from the day's pool file:
   except the cost cuts of specs/llm-cost.md R6: a session outside
   `TRADINGAGENTS_CORE_ANALYSIS_SESSIONS` runs no core jobs, and with
   `TRADINGAGENTS_CORE_SKIP_UNCHANGED=on` an unchanged recent HOLD with no
-  position is skipped (a held position is never skipped, and a positions
-  snapshot dated after the slot proves no absence: the ticker runs).
+  position is skipped. A ticker with shares or open orders is never skipped,
+  whichever way its class share is spelled (`BRK.B` = `BRK-B`), and a missing
+  or stale positions snapshot, one dated after the slot, or one without a
+  `positions` list proves no absence: the ticker runs. An explicit empty list
+  does prove it.
 - **opportunity**: members whose day's ticker brief has
   `catalyst_score ≥ analysis_trigger_threshold` (default 7.0). Brief absent or
   eval `fail` ⇒ no auto-trigger.
@@ -114,7 +117,8 @@ a re-collected brief with a stale predecessor eval — is `missing`.
 2. The runner parses the block (one repair-reprompt on parse failure), then
    runs the deterministic validator from the ledger contract. Its price/ATR
    reference is read through the market analyst's own OHLCV loader — same
-   cache, same opt-in fallback — up to the last finished session
+   cache, same opt-in fallback — up to the last finished session, and never
+   from a cache file written before that session's bar was final
    (ohlcv-fallback.md "Plan validator"); unusable data fails the plan: a
    listed bar without usable prices, or a US series short of the last
    finished weekday, a market holiday included.
@@ -252,3 +256,6 @@ so the hashes describe what the run actually saw, not what is on disk later.
    dated after the slot (held or not), absent, invalid ⇒ `UNKNOWN`; the Trader and Portfolio Manager
    prompts carry the same facts; an `UNKNOWN` run never yields BUY/SELL;
    prompts without the runner's config keys are unchanged.
+5. Core skip-unchanged: an explicit empty `positions` list allows the skip, an
+   absent one does not; shares or open orders under either class-share
+   spelling run the ticker.
