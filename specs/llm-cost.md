@@ -151,9 +151,10 @@ caches common prefixes automatically. Behavior is otherwise unchanged
   core ticker emits trigger `core-session-off` (excluded) in the funnel.
 - **A/B paused**: `TRADINGAGENTS_AB_PAIRING=off` (existing setting).
 - **Core skip-unchanged** (`analysis_runner.select_core_runs`): skip a
-  core ticker's run when *all* hold — a positions snapshot exists, is not
-  stale (the contract's 1-trading-day rule) and shows no position or open
-  leg in it; its latest scheduled brief-arm decision (manual and ERROR rows
+  core ticker's run when *all* hold — the positions snapshot passes the full
+  snapshot checks of `specs/analysis-runner.md` "Position state" and shows
+  neither shares nor open orders for the broker-normalized ticker;
+  its latest scheduled brief-arm decision (manual and ERROR rows
   ignored, latest attempt wins) is a HOLD at most 4 trading days old
   (weekdays since it, slot day included — so every core ticker gets a full
   run at least weekly); it has no scheduled row today yet (a same-day rerun
