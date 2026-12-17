@@ -84,6 +84,16 @@ state is created or deleted anywhere.
     "the read is mixed: …" inside a real reason is valid. The errors name the
     problem and never quote the brief. Only new collections are checked;
     existing files are neither re-validated nor changed.
+  - **Impact-label line**, for the rewrite and the collector's validation
+    alike: a physical line where only whitespace, decimal digits, punctuation
+    or symbols (underscore included) stand before the word `impact` in any
+    case, followed by optional `*`/`_`, optional spaces or tabs, and `:` or
+    `：`. List markers, quotes, indentation and emphasis therefore count in any
+    combination (`1. **Impact**:`, `2) Impact:`, `+ Impact:`, `• Impact:`,
+    `> - __Impact__:`). A letter before the word makes the line prose
+    (`The impact: …`, `Net impact: …`). The rule reads form, not meaning:
+    `2027 impact: …` opening a line counts too. It does not widen which final
+    lines are accepted or rewritten.
 - **R5 — Atomic + idempotent**: per-ticker temp+rename; existing same-day
   brief ⇒ skip unless `--force`.
 - **R6 — Partial success is success**: exit 0 when ≥ 1 requested brief was

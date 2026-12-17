@@ -529,8 +529,11 @@ _IMPACT_VARIANT_RE = re.compile(
     rf"(?P<bold>\*\*)?(?P<direction>(?i:{_DIRECTIONS}))(?(bold)\*\*)"
     r"(?:\s*[—–]\s*|\s+-\s+)(?P<rationale>[^\s—–-].*)"
 )
-#: An Impact label opening a line, however decorated.
-_IMPACT_LABEL_LINE_RE = re.compile(r"^[ \t>#*_-]*impact[*_]*[ \t]*[:：]", re.IGNORECASE | re.MULTILINE)
+#: R4's Impact-label line: before the word only whitespace, digits, punctuation
+#: or symbols of the same line (any list marker, quote or emphasis), no letter.
+_IMPACT_LABEL_LINE_RE = re.compile(
+    r"^(?:[^\w\r\n]|[\d_])*impact[*_]*[ \t]*[:：]", re.IGNORECASE | re.MULTILINE
+)
 #: In a rationale: a second label, or a second direction given as a verdict.
 _IMPACT_AMBIGUOUS_RE = re.compile(
     rf"\bimpact[*_]*\s*[:：]|^\W*(?:{_DIRECTIONS})\b|\b(?:{_DIRECTIONS})\b[*_]*\s*[—–:：|/]",

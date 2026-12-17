@@ -435,6 +435,7 @@ def test_a_formatting_variant_of_the_final_impact_is_written_canonically(dirs, l
     "**Impact**: bullish — the read is mixed: better deliveries, softer margins.",
     "**Impact**: bullish — mixed margins are priced in; bearish positioning helps.",
     f"**Impact**: mixed — {REASON}\n\n**Impact**: mixed — {REASON}",  # MU 2026-11-30: one read, repeated
+    f"The impact: mixed margins.\n2. Net impact: positive.\n\n{IMPACT_LINE}",  # prose, not labels
 ])
 def test_a_line_the_validator_accepts_is_never_touched(dirs, ending):
     brief_dir, pool_dir = dirs
@@ -487,6 +488,20 @@ def test_a_variant_is_not_rewritten_when_the_brief_has_another_impact_line():
     assert ticker_collector.normalize_final_impact(text) == text
     with pytest.raises(ContractError):
         briefs.parse_ticker_brief(text)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("label", [
+    "1. **Impact**:", "2) Impact:", "+ Impact:", "• Impact:", "  > 3. • __Impact__:",
+])
+def test_a_list_marker_does_not_hide_an_earlier_impact_line(dirs, label):
+    brief_dir, pool_dir = dirs
+    text = brief_ending(f"{label} mixed — {REASON}\n\nImpact: bullish — guide raised.")
+    assert ticker_collector.normalize_final_impact(text) == text
+    summary, fake = collect_amd(pool_dir, text, text)
+    assert (summary.written, len(fake.calls)) == (0, 2)
+    assert MULTIPLE_ERROR in summary.failed[0].reason
+    assert all_files(brief_dir) == ["collector.log"]
 
 
 @pytest.mark.unit
@@ -561,6 +576,9 @@ def test_a_variant_with_a_compound_or_second_direction_is_never_written(dirs, en
     (f"**Impact**: mixed — {REASON}\n\n{IMPACT_LINE}", MULTIPLE_ERROR),
     (f"**Impact:** **Mixed** — {REASON}\n\n{IMPACT_LINE}", MULTIPLE_ERROR),
     (f"- Impact: mixed — {REASON}\n\n{IMPACT_LINE}", MULTIPLE_ERROR),
+    (f"1. **Impact**: mixed — {REASON}\n\n{IMPACT_LINE}", MULTIPLE_ERROR),
+    (f"+ Impact: mixed — {REASON}\n\n{IMPACT_LINE}", MULTIPLE_ERROR),
+    (f"• Impact: mixed — {REASON}\n\n{IMPACT_LINE}", MULTIPLE_ERROR),
 ])
 def test_a_canonical_last_line_does_not_hide_a_missing_or_conflicting_read(dirs, caplog, ending, error):
     brief_dir, pool_dir = dirs
