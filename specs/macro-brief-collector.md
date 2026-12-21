@@ -61,6 +61,20 @@ The robust version below replaces this one-liner.
   market-moving report unreliable the writer checks the issuer's own
   newsroom or filings and the price move. The ticker prompt carries the
   same rule (specs/ticker-brief-collector.md R2).
+  Verification rule (2026-12-22, after the 2026-12-18 evaluation: four
+  `major` flags, among them a Dow/Nasdaq miscitation, and coverage 3.5 —
+  the evaluator fetches cited pages and flags `major` a URL that does not
+  contain its claim): before citing a figure the writer confirms the page
+  states that number for that same index or instrument and session date
+  (opening it when the search result does not show that); writes the
+  instrument's exact name, its session date and whether it is a close, an
+  intraday or a futures / pre-market level; never lets one source stand
+  for several indexes it does not quote; ends research with a sweep for
+  what moved the session's markets in the trailing 48 hours and works in
+  what it missed; states only what its citation supports — a cause needs a
+  source that gives it, interpretation stays in the Impact lines, anything
+  unconfirmed is `unverified` or left out. Sections, citations, Impact
+  lines and the search budget are unchanged.
 - **R2 — Generate**: invoke the deep-search backend. The primary backend is
   selectable via config `collect_backend` (env `TRADINGAGENTS_COLLECT_BACKEND`),
   default `claude` per D20 — a hermetic web-only `claude -p` (`--safe-mode`,

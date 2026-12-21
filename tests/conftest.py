@@ -52,6 +52,19 @@ def _offline_price_tape(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _offline_alpaca_bars(monkeypatch):
+    """Tests are offline: Alpaca's bars API is never reached, by the OHLCV
+    fallback or the daily review's SPY read (the developer's .env keys
+    survive the strip below; a test that needs bars injects its own client)."""
+    from tradingagents.dataflows import alpaca_bars
+
+    def offline(*args, **kwargs):
+        raise RuntimeError("Alpaca bars are offline in tests")
+
+    monkeypatch.setattr(alpaca_bars, "_bars_client", offline)
+
+
+@pytest.fixture(autouse=True)
 def _offline_news_feed(monkeypatch):
     """Tests are offline: the US news feed never reaches Alpaca or EDGAR (a
     test that needs a feed injects its own fetches)."""

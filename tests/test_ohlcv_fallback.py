@@ -276,6 +276,27 @@ def test_fetch_reads_new_york_session_dates_and_respects_the_sip_delay(monkeypat
 
 
 @pytest.mark.unit
+def test_fetch_asks_split_only_bars_only_when_told_and_refuses_other_adjustments(monkeypatch):
+    monkeypatch.setenv("ALPACA_API_KEY_ID", "k")
+    monkeypatch.setenv("ALPACA_API_SECRET_KEY", "s")
+    requests = []
+
+    class Client:
+        def get_stock_bars(self, request):
+            requests.append(request)
+            return SimpleNamespace(data={"SPY": [_bar(datetime(2026, 12, 4, 5, 0, tzinfo=timezone.utc), 680.0)]})
+
+    monkeypatch.setattr(ab, "_bars_client", lambda key, secret: Client())
+    ab.fetch_daily_ohlcv("SPY", datetime(2026, 10, 1))
+    ab.fetch_daily_ohlcv("SPY", datetime(2026, 10, 1), adjustment="split")
+    assert [str(r.adjustment.value) for r in requests] == ["all", "split"]  # the fallback's default is unchanged
+    for junk in ("raw", "dividend", "ALL", ""):
+        with pytest.raises(ValueError, match="adjustment"):
+            ab.fetch_daily_ohlcv("SPY", datetime(2026, 10, 1), adjustment=junk)
+    assert len(requests) == 2  # refused before any request
+
+
+@pytest.mark.unit
 def test_fetch_refuses_without_keys_or_for_non_us_symbols(monkeypatch):
     for name in ("ALPACA_API_KEY", "ALPACA_API_KEY_ID", "ALPACA_SECRET_KEY", "ALPACA_API_SECRET_KEY"):
         monkeypatch.delenv(name, raising=False)

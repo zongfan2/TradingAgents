@@ -220,7 +220,7 @@ Where to look:
 | What | Path |
 |---|---|
 | Per-session status (rewritten after every state change) | `~/.tradingagents/pipeline_status.<session>.json` |
-| Orchestrator log (size-rotated) | `~/.tradingagents/orchestrator.log` |
+| Orchestrator log (size-rotated; also trade notifications' `reconcile-stale` / `reconcile-recovered` lines) | `~/.tradingagents/orchestrator.log` |
 | launchd stdout/stderr | `~/.tradingagents/launchd.<session>.{out,err}.log` (+ `launchd.watchdog.*`) |
 | Windows-task stdout/stderr (WSL server) | `~/.tradingagents/scheduler.<session>.{out,err}.log` (+ `scheduler.watchdog.*`) |
 | Component logs | `~/.tradingagents/collector.log`, `analysis_runner.log`, `execution_adapter.log` |
@@ -454,6 +454,22 @@ cancel/expiry/reject within seconds; the hourly watchdog re-sends anything
 it missed and, after 16:15 ET on trading days, the daily report. It only
 reads the paper account. Check it: `~/.tradingagents/scheduler.trade-monitor.err.log`.
 
+Every broker read has a 10 s connect / 30 s read timeout, and a read that
+timed out or could not connect is sent once more after 2 s (`broker read
+failed (ReadTimeout) — sending it once more`); nothing that writes is ever
+resent (specs/trade-notifications.md T7). A single failed hourly or
+listener reconcile is only a warning line. When the last **successful**
+reconcile is more than 30 minutes old (two listener periods) — the broker
+will not build, a reconcile keeps failing, or a batch stays incomplete —
+one ERROR line `trade notifications: reconciliation stale — last successful
+reconcile … (N min ago); latest attempt: <cause>` goes to the err log of
+whichever job noticed it (watchdog or listener) and one `trade_notify |
+reconcile-stale` line to `orchestrator.log`; the marker
+`~/.tradingagents/trade_notify/reconcile_stale` holds it until a fresh
+reconcile logs `reconciliation recovered` / `reconcile-recovered` once.
+Nothing is sent to Lark for it. While it lasts, missed fills are not
+reported: check the broker keys, the network and the listener task.
+
 The trades group also gets one **research digest** per slot (cn and us,
 right after the end-of-slot summary), in Chinese: positions and planned
 orders, the macro read, and every ticker grouped as analysed (the action in
@@ -524,6 +540,22 @@ holiday is archived without a review). The review as queued is kept in
 `<date>.queued.json`, so a retry re-archives that text without a second
 model call — delete it to have `run --date D` write a fresh review. By hand: `python -m pipeline.daily_review run --date D`;
 backfill the archive only: `python -m pipeline.daily_review archive --since D`.
+
+SPY, the US benchmark, is read again once when Yahoo fails or returns an
+unusable or partial history, then from Alpaca's split-only SIP daily bars
+(the `.env` Alpaca keys; none → `no-keys`, the review goes on), then from
+`~/.tradingagents/daily_review/benchmark/SPY.json` — the last complete read,
+rewritten after each one (specs/daily-review.md R2). A message line
+`⚠️ 基准 SPY 行情来自…，收盘截至 <date>` names the source, the newest close,
+the sources not used and any gap left (`ℹ️` when only Yahoo's second read
+was needed); `review.json` has the same under `price_reads.benchmark`. The
+gap is `gap:<date>` (a session with no close; NYSE holidays are not gaps),
+`short:<date>` (under 20 closes, from that date), `stale:<date>` or
+`day-missing`. After a one-off market closure, expect `gap:` for about two
+months if Alpaca cannot confirm it. The
+cache never stands in for a close it does not hold: after its last date the
+day's move (unless the quote fills it) and the excess stay empty. Deleting
+the cache file is safe — the next complete read writes it again.
 
 The message keeps three things apart: the model's reading of the directional
 scoreboard (never trade profit); `今日 Trader/PM`, what each side said in the

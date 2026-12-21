@@ -8,8 +8,9 @@ pipeline already holds keys for.
 
 Only plain US equity symbols are eligible. The free data plan serves SIP
 history up to 15 minutes ago, so ``end`` is always at least
-``SIP_DELAY`` in the past. Bars are split- and dividend-adjusted, like
-yfinance's ``auto_adjust=True``.
+``SIP_DELAY`` in the past. Bars are split- and dividend-adjusted by default,
+like yfinance's ``auto_adjust=True``; ``adjustment="split"`` gives split-only
+bars (the daily review's benchmark read, specs/daily-review.md R2).
 """
 
 from __future__ import annotations
@@ -101,7 +102,13 @@ def _keys() -> tuple[str, str]:
     return api_key, secret
 
 
-def fetch_daily_ohlcv(canonical: str, start: datetime, *, now: datetime | None = None) -> pd.DataFrame:
+#: ``adjustment`` values: ``all`` (split and dividend, the fallback's own and
+#: the default) or ``split`` (split only — the daily review's Yahoo basis).
+ADJUSTMENTS = ("all", "split")
+
+
+def fetch_daily_ohlcv(canonical: str, start: datetime, *, now: datetime | None = None,
+                      adjustment: str = "all") -> pd.DataFrame:
     """Daily OHLCV for ``canonical`` from ``start`` up to ``now - SIP_DELAY``.
 
     Returns a frame with ``Date`` (naive, the New York session date) and
@@ -110,7 +117,11 @@ def fetch_daily_ohlcv(canonical: str, start: datetime, *, now: datetime | None =
     ``VendorNotConfiguredError`` when no Alpaca keys are set. Each request
     has a ``REQUEST_DEADLINE_S`` deadline; a transient failure (timeout,
     unreachable host, 5xx) is retried once, anything else raises at once.
+    ``adjustment`` is one of :data:`ADJUSTMENTS` (else ValueError, before
+    any request).
     """
+    if adjustment not in ADJUSTMENTS:
+        raise ValueError(f"adjustment must be one of {ADJUSTMENTS}, not {adjustment!r}")
     symbol = alpaca_symbol(canonical)
     if symbol is None:
         raise NoMarketDataError(canonical, canonical, "not a US equity symbol Alpaca can price")
@@ -130,7 +141,7 @@ def fetch_daily_ohlcv(canonical: str, start: datetime, *, now: datetime | None =
         timeframe=TimeFrame.Day,
         start=start,
         end=end,
-        adjustment=Adjustment.ALL,
+        adjustment=Adjustment.SPLIT if adjustment == "split" else Adjustment.ALL,
         feed=DataFeed.SIP,
     )
     client = _bars_client(api_key, secret)

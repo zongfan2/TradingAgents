@@ -50,6 +50,7 @@ def offline_broker(monkeypatch):
     no_quote.real = dr._yahoo_quote  # for the one test that pins the reader against a fake yfinance
     monkeypatch.setattr(dr, "_yahoo_quote", no_quote)
     monkeypatch.setattr(trade_notify, "alpaca_keys", lambda: ("key", "secret"))
+    monkeypatch.setattr(dr, "_sleep", lambda seconds: None)  # SPY's second Yahoo read never waits
     return built
 
 
@@ -436,7 +437,7 @@ def test_benchmarks_and_the_days_names_are_read_before_older_ones(tmp_path):
 
     def fetch(ticker):
         read.append(ticker)
-        return [(DAY, 1.0)]
+        return [(date(2026, 11, 3), 1.0), (DAY, 1.0)]  # SPY's history complete: read once
 
     stats = {}
     dr.history_prices(cfg, DAY, fetch=fetch, stats=stats)
@@ -1614,3 +1615,370 @@ def test_the_prompt_keeps_direction_funnel_and_trades_apart(tmp_path, archive, m
                  "positions 为空列表表示当前空仓：这时不要提出只影响持仓提醒的优化"):
         assert rule in rules
     assert "今日 Trader/PM（美股定时简报组 1 只）" in text and "已平仓纸面交易：1 笔" in text
+
+
+# ---------------------------------------------------------------------------
+# The US benchmark's read (R2, 2026-12-22: Yahoo's empty SPY history of 12-17)
+# ---------------------------------------------------------------------------
+
+
+def spy_bars(end=DAY, n=30, first=600.0):
+    """``n`` weekday sessions (no holiday) ending at ``end``, closes rising by 1."""
+    days, d = [], end
+    while len(days) < n:
+        if d.weekday() < 5:
+            days.append(d)
+        d -= timedelta(days=1)
+    return [(d, first + i) for i, d in enumerate(reversed(days))]
+
+
+def down(ticker):
+    raise RuntimeError("yahoo down")
+
+
+@pytest.mark.unit
+def test_the_benchmark_problems():
+    bars = spy_bars()  # ..., 10-29, 10-30, 11-02, 11-03, 11-04 (DAY)
+
+    def problem(series, **kw):
+        return dr.benchmark_problem(series, DAY, AFTER_ALL_CLOSES, **kw)
+
+    assert problem(bars) is None
+    assert problem([]) == "no-usable-close"
+    assert problem([*bars[:10], (bars[10][0], None), *bars[11:]]) == f"gap:{bars[10][0].isoformat()}"
+    assert problem([*bars[:10], *bars[11:]]) == f"gap:{bars[10][0].isoformat()}"  # one omitted session
+    assert problem([*bars[:10], *bars[11:]], closed={bars[10][0]}) is None  # a confirmed one-off closure
+    assert problem([(DAY, 1.0)]) == "no-prior-close"
+    assert problem([bar for bar in bars if bar[0] != date(2026, 11, 3)]) == "gap:2026-11-03"  # election day trades
+    assert problem(bars[-3:]) is None and problem(bars[-3:], need_history=True) == "short:2026-11-02"
+    assert problem(bars[:-3]) == "stale:2026-10-30"  # the day not listed, the series ends before 11-03
+    assert problem(bars[:-1]) == "day-missing" and problem(bars[:-1], need_day=False) is None
+    not_yet = datetime(2026, 11, 4, 21, 15, tzinfo=timezone.utc)  # 16:15 New York: the day is not due
+    assert dr.benchmark_problem(bars[:-1], DAY, not_yet) is None
+
+
+@pytest.mark.unit
+def test_an_unusable_spy_read_is_read_again_once_within_the_budget(monkeypatch):
+    pauses, reads = [], []
+    monkeypatch.setattr(dr, "_sleep", pauses.append)
+    answers = [[], spy_bars()]
+
+    def fetch(ticker):
+        reads.append(ticker)
+        return answers.pop(0)
+
+    stats = {}
+    out = dr.closes({"SPY"}, fetch=fetch, day=DAY, now=AFTER_ALL_CLOSES, stats=stats)
+    assert reads == ["SPY", "SPY"] and pauses == [dr.BENCHMARK_RETRY_PAUSE_S] and out["SPY"] == spy_bars()
+    assert stats["benchmark"]["SPY"] == {"source": "yahoo", "adjustment": "split", "yahoo_attempts": 2,
+                                         "through": DAY.isoformat(), "problem": None, "not_used": {}}
+    assert dr.benchmark_line("SPY", stats["benchmark"]["SPY"]).startswith("ℹ️ 基准 SPY 行情来自Yahoo（第 2 次读取）")
+    reads.clear()
+    answers[:] = [[], spy_bars()]
+    stats = {}
+    out = dr.closes({"SPY"}, fetch=fetch, day=DAY, now=AFTER_ALL_CLOSES, stats=stats, budget_s=1.0)
+    assert reads == ["SPY"] and out == {}  # no room for the pause: never past the shared budget
+    assert stats["failed_tickers"] == {"SPY": "no-usable-close"} and stats["benchmark"]["SPY"]["source"] is None
+
+
+@pytest.mark.unit
+def test_spy_falls_back_to_alpacas_split_only_closes():
+    asked = []
+
+    def secondary(ticker, start, now):
+        asked.append((ticker, start))
+        return spy_bars()
+
+    def fetch(ticker):
+        if ticker == "SPY":
+            raise ConnectionError("yahoo down")
+        return [(date(2026, 11, 3), 100.0), (DAY, 102.0)]
+
+    stats = {}
+    out = dr.closes({"SPY", "NVDA"}, fetch=fetch, first=["SPY"], day=DAY, now=AFTER_ALL_CLOSES, stats=stats,
+                    secondary=secondary)
+    assert asked == [("SPY", DAY - timedelta(days=dr.BENCHMARK_HISTORY_DAYS))]
+    assert out["SPY"] == spy_bars() and stats["failed_tickers"] == {}
+    read = stats["benchmark"]["SPY"]
+    assert (read["source"], read["yahoo_attempts"], read["not_used"]) == ("alpaca", 2, {"yahoo": "ConnectionError"})
+    assert dr.forward_excess(out, "NVDA", "us", DAY, 1) is not None  # the day's excess is back
+    line = dr.benchmark_line("SPY", read)
+    assert line.startswith("⚠️ 基准 SPY 行情来自Alpaca SIP 日线（仅拆股调整") and "yahoo（ConnectionError）" in line
+
+
+@pytest.mark.unit
+def test_the_review_asks_alpaca_for_split_only_bars(monkeypatch):
+    from types import SimpleNamespace
+
+    from tradingagents.dataflows import alpaca_bars
+
+    monkeypatch.setenv("ALPACA_API_KEY_ID", "k")
+    monkeypatch.setenv("ALPACA_API_SECRET_KEY", "s")
+    seen = {}
+    bar = SimpleNamespace(timestamp=datetime(2026, 11, 4, 5, 0, tzinfo=timezone.utc),  # New York midnight
+                          open=1.0, high=1.0, low=1.0, close=680.5, volume=1.0)
+
+    class Client:
+        def get_stock_bars(self, request):
+            seen["request"] = request
+            return SimpleNamespace(data={"SPY": [bar]})
+
+    monkeypatch.setattr(alpaca_bars, "_bars_client", lambda key, secret: Client())
+    assert dr._alpaca_split_closes("SPY", date(2026, 8, 21), AFTER_ALL_CLOSES) == [(DAY, 680.5)]
+    assert seen["request"].adjustment.value == "split" and seen["request"].feed.value == "sip"
+
+
+@pytest.mark.unit
+def test_without_alpaca_keys_or_a_cache_spy_fails_as_before(tmp_path):
+    from tradingagents.dataflows.errors import VendorNotConfiguredError
+
+    def no_keys(ticker, start, now):
+        raise VendorNotConfiguredError("Alpaca keys are not set")
+
+    stats = {}
+    out = dr.closes({"SPY"}, fetch=down, day=DAY, now=AFTER_ALL_CLOSES, stats=stats, secondary=no_keys,
+                    benchmark_cache=tmp_path / "benchmark")
+    assert out == {} and stats["failed_tickers"] == {"SPY": "RuntimeError"}
+    read = stats["benchmark"]["SPY"]
+    assert read["source"] is None and read["not_used"] == {"yahoo": "RuntimeError", "alpaca": "no-keys",
+                                                           "cache": "missing"}
+    assert dr.benchmark_line("SPY", read).startswith("⚠️ 基准 SPY 所有来源都不可用：yahoo（RuntimeError）")
+    assert not (tmp_path / "benchmark").exists()  # nothing read, nothing cached
+
+
+@pytest.mark.unit
+def test_the_cache_of_the_last_complete_read_serves_spy_when_every_source_fails(tmp_path):
+    cache, prev = tmp_path / "benchmark", date(2026, 11, 3)
+    dr.closes({"SPY"}, fetch=lambda t: spy_bars(end=prev), day=prev, now=AFTER_ALL_CLOSES, benchmark_cache=cache)
+    saved = json.loads((cache / "SPY.json").read_text(encoding="utf-8"))
+    last = spy_bars(end=prev)[-1][1]
+    assert saved["adjustment"] == "split" and saved["source"] == "yahoo" and saved["bars"][-1] == [prev.isoformat(), last]
+    stats = {}
+    out = dr.closes({"SPY"}, fetch=down, day=DAY, now=AFTER_ALL_CLOSES, stats=stats, benchmark_cache=cache,
+                    quote=lambda t: (last * 1.01, CLOSE_TRADE["SPY"], last))
+    assert out["SPY"][:-1] == spy_bars(end=prev) and dr.day_change(out["SPY"], DAY) == pytest.approx(1.0)
+    read = stats["benchmark"]["SPY"]
+    assert (read["source"], read["through"], read["problem"]) == ("cache", DAY.isoformat(), None)
+    assert read["cached_at"] == saved["written_at"] and stats["quote_filled_tickers"] == ["SPY"]
+    assert json.loads((cache / "SPY.json").read_text(encoding="utf-8")) == saved  # a cache read never rewrites it
+    # The quote's previous close is not the cache's last: never a move across a missed session.
+    stats = {}
+    out = dr.closes({"SPY"}, fetch=down, day=DAY, now=AFTER_ALL_CLOSES, stats=stats, benchmark_cache=cache,
+                    quote=lambda t: (last * 1.01, CLOSE_TRADE["SPY"], last * 1.02))
+    assert out["SPY"] == spy_bars(end=prev) and dr.day_change(out["SPY"], DAY) is None
+    assert stats["benchmark"]["SPY"]["problem"] == "day-missing" and stats["unfilled"] == {"SPY": "missed-session"}
+    # The history before the cache's end still feeds the scoreboard.
+    names = {"NVDA": [(d, 100.0 + i) for i, (d, _c) in enumerate(spy_bars(end=prev))]}
+    assert dr.forward_excess({**out, **names}, "NVDA", "us", date(2026, 10, 30), 2) is not None
+
+
+@pytest.mark.unit
+def test_a_running_or_future_session_is_never_a_benchmark_close():
+    during = datetime(2026, 11, 4, 20, 0, tzinfo=timezone.utc)  # 15:00 New York: the session still runs
+    bars = [*spy_bars(end=date(2026, 11, 3)), (DAY, 650.0), (date(2026, 11, 5), 651.0)]
+    stats = {}
+    out = dr.closes({"SPY"}, fetch=lambda t: bars, day=DAY, now=during, stats=stats)
+    assert out["SPY"] == spy_bars(end=date(2026, 11, 3)) and stats["unfilled"] == {"SPY": "before-close"}
+    assert "benchmark" not in stats  # before the close the day is not due: nothing degraded
+
+
+@pytest.mark.unit
+def test_a_gap_falls_back_and_thanksgiving_does_not():
+    bars = spy_bars()
+    gapped = [(d, float("nan") if i == len(bars) - 5 else c) for i, (d, c) in enumerate(bars)]
+    reads = []
+    stats = {}
+    out = dr.closes({"SPY"}, fetch=lambda t: reads.append(t) or gapped, day=DAY, now=AFTER_ALL_CLOSES, stats=stats,
+                    secondary=lambda ticker, start, now: bars)
+    assert len(reads) == 2 and out["SPY"] == bars  # never a mix of the two series
+    assert stats["benchmark"]["SPY"]["not_used"] == {"yahoo": f"gap:{bars[-5][0].isoformat()}"}
+    friday = date(2026, 11, 27)
+    holiday = [bar for bar in spy_bars(end=friday) if bar[0] != date(2026, 11, 26)]  # Thanksgiving
+    reads.clear()
+    stats = {}
+    out = dr.closes({"SPY"}, fetch=lambda t: reads.append(t) or holiday, day=friday, stats=stats,
+                    now=datetime(2026, 11, 27, 22, tzinfo=timezone.utc),
+                    secondary=lambda *a: pytest.fail("Thanksgiving is no problem"))
+    assert reads == ["SPY"] and "benchmark" not in stats and out["SPY"] == holiday
+    assert dr.day_change(out["SPY"], friday) is not None  # Wednesday to Friday is one session
+
+
+# A Yahoo read that omits a session's row, or most of the history, without
+# any NaN to show it: 43 real sessions ending Thursday 2026-12-17.
+DEC_17, DEC_16 = date(2026, 12, 17), date(2026, 12, 16)
+DEC_NOW = datetime(2026, 12, 17, 22, 30, tzinfo=timezone.utc)  # 17:30 New York
+
+
+def december():
+    """43 sessions to 12-17 (Thanksgiving out); 12-16 → 12-17 is +3.30 %,
+    12-15 → 12-17 +4.44 %."""
+    bars = [bar for bar in spy_bars(end=DEC_17, n=44) if bar[0] != date(2026, 11, 26)]
+    last = 700.0
+    return [*bars[:-3], (date(2026, 12, 15), last / 1.0444), (DEC_16, last / 1.033), (DEC_17, last)]
+
+
+def read_december(yahoo, **k):
+    stats = {}
+    k.setdefault("quote", lambda t: pytest.fail("the day is listed"))
+    out = dr.closes({"SPY"}, fetch=lambda t: yahoo, day=DEC_17, now=DEC_NOW, stats=stats, **k)
+    return out.get("SPY"), (stats.get("benchmark") or {}).get("SPY")
+
+
+def without(bars, *days):
+    return [bar for bar in bars if bar[0] not in days]
+
+
+@pytest.mark.unit
+def test_an_omitted_session_is_never_a_two_session_move(tmp_path):
+    full, omitted = december(), without(december(), DEC_16)
+    assert len(full) == 43
+    series, read = read_december(omitted, secondary=lambda *a: full)
+    assert series == full and dr.day_change(series, DEC_17) == pytest.approx(3.30)
+    assert (read["source"], read["not_used"]) == ("alpaca", {"yahoo": "gap:2026-12-16"})
+    cache = tmp_path / "benchmark"
+    dr._write_benchmark_cache(cache / "SPY.json", "SPY", full, "yahoo", DEC_NOW)
+    saved = (cache / "SPY.json").read_text(encoding="utf-8")
+    series, read = read_december(omitted, benchmark_cache=cache)
+    assert read["source"] == "cache" and dr.day_change(series, DEC_17) == pytest.approx(3.30)
+    assert (cache / "SPY.json").read_text(encoding="utf-8") == saved  # the partial read erased nothing
+    # No other source: the omitted session is an explicit empty slot.
+    series, read = read_december(omitted, benchmark_cache=tmp_path / "empty")
+    assert (DEC_16, None) in series and len(series) == 43 and dr.day_change(series, DEC_17) is None
+    assert (read["source"], read["problem"]) == ("yahoo", "gap:2026-12-16")
+    assert not (tmp_path / "empty").exists()
+    names = {"NVDA": [(d, 100.0 + i) for i, (d, _c) in enumerate(full)]}
+    prices = {"SPY": series, **names}
+    assert dr.forward_excess(prices, "NVDA", "us", DEC_16, 2) is not None  # two sessions, not one
+    assert dr.forward_excess(prices, "NVDA", "us", DEC_16, 1) is None
+    prices["NVDA"] = without(names["NVDA"], DEC_16)  # a name with the same row omitted never jumps it either
+    assert dr.name_change(prices, "NVDA", "us", DEC_17) is None
+
+
+@pytest.mark.unit
+def test_a_quote_fill_never_hides_an_omitted_session():
+    bars = without(december(), DEC_16, DEC_17)
+    flat = bars[-1][1]  # 12-16 closed where 12-15 did: the quote's previous close matches the wrong session
+    series, read = read_december(bars, quote=lambda t: (700.0, datetime(2026, 12, 17, 21, tzinfo=timezone.utc), flat))
+    assert series[-2:] == [(DEC_16, None), (DEC_17, 700.0)] and dr.day_change(series, DEC_17) is None
+    assert read["problem"] == "gap:2026-12-16"
+
+
+@pytest.mark.unit
+def test_a_degenerate_read_never_replaces_the_scoreboards_history(tmp_path):
+    full = december()
+    series, read = read_december(full[-2:], secondary=lambda *a: full)
+    assert series == full and read["not_used"] == {"yahoo": "short:2026-12-16"}
+    cache = tmp_path / "benchmark"
+    dr._write_benchmark_cache(cache / "SPY.json", "SPY", full, "yahoo", DEC_NOW)
+    saved = (cache / "SPY.json").read_text(encoding="utf-8")
+    series, read = read_december(full[-2:], benchmark_cache=cache)
+    assert series == full and read["source"] == "cache"
+    assert (cache / "SPY.json").read_text(encoding="utf-8") == saved
+    # A small injected fixture with nothing longer to turn to still serves, and is never cached.
+    series, read = read_december(full[-2:], benchmark_cache=tmp_path / "none")
+    assert series == full[-2:] and read is None and not (tmp_path / "none").exists()
+    # An older read whose closes disagree never erases the cache's newer bars.
+    dr._write_benchmark_cache(cache / "SPY.json", "SPY", [(d, c / 2) for d, c in full[:-5]], "alpaca", DEC_NOW)
+    assert (cache / "SPY.json").read_text(encoding="utf-8") == saved
+
+
+@pytest.mark.unit
+def test_a_one_off_closure_needs_two_sources_and_no_trading_evidence(tmp_path):
+    full, omitted = december(), without(december(), DEC_16)
+    series, read = read_december(omitted, secondary=lambda *a: omitted)
+    assert series == omitted and read["problem"] is None  # both omit it, nothing shows it traded: closed
+    assert dr.day_change(series, DEC_17) == pytest.approx(4.44)
+    nan_row = [(d, float("nan") if d == DEC_16 else c) for d, c in full]
+    series, read = read_december(nan_row, secondary=lambda *a: omitted)
+    assert read["problem"] == "gap:2026-12-16" and dr.day_change(series, DEC_17) is None  # listed: it traded
+    dr._write_benchmark_cache(tmp_path / "SPY.json", "SPY", full[:-1], "yahoo", DEC_NOW)
+    series, read = read_december(omitted, secondary=lambda *a: omitted, benchmark_cache=tmp_path,
+                                 quote=lambda t: (700.0, datetime(2026, 12, 17, 21, tzinfo=timezone.utc), full[-2][1]))
+    assert read["source"] == "cache" and dr.day_change(series, DEC_17) == pytest.approx(3.30)  # the cache saw it trade
+
+
+@pytest.mark.unit
+def test_a_date_listed_twice_with_two_prices_is_no_close():
+    full = december()
+    assert dr._final_closes([*full, full[-1]], DEC_NOW) == full
+    assert dr._final_closes([*full, (DEC_17, float("nan"))], DEC_NOW) == full
+    assert dr._final_closes([*full, (DEC_17, 650.0)], DEC_NOW) == [*full[:-1], (DEC_17, None)]
+
+
+@pytest.mark.unit
+def test_the_nyse_holidays_follow_the_exchanges_rules():
+    assert sorted(dr._nyse_holidays(2026)) == [date(2026, m, d) for m, d in (
+        (1, 1), (1, 19), (2, 16), (4, 3), (5, 25), (6, 19), (7, 3), (9, 7), (11, 26), (12, 25))]
+    assert date(2027, 12, 31) not in dr._nyse_holidays(2027)  # New Year's Day 2028 is a Saturday: not observed
+
+
+@pytest.mark.unit
+def test_an_older_days_review_never_looks_past_its_day(tmp_path):
+    cfg = config(tmp_path)
+    slot(cfg)
+    later = spy_bars(end=date(2026, 11, 10), n=40)
+    prices = dr.history_prices(cfg, DAY, fetch=lambda t: later)
+    assert all(series[-1][0] == DAY for series in prices.values())
+    board = dr.build_facts(cfg, DAY, prices=prices)["scoreboard"]["horizons"]
+    assert board["1d"]["decision"] and not board["3d"]["decision"] and not board["5d"]["decision"]
+
+
+@pytest.mark.unit
+def test_the_cache_merges_only_agreeing_bars_and_refuses_other_adjustments_or_old_ones(tmp_path):
+    path = tmp_path / "SPY.json"
+    old = spy_bars(end=date(2026, 10, 30), n=20)  # ... 10-29 618, 10-30 619
+    dr._write_benchmark_cache(path, "SPY", old, "yahoo", AFTER_ALL_CLOSES)
+    newer = spy_bars(end=DAY, n=5, first=618.0)  # 10-29 618, 10-30 619, 11-02 .. 11-04: agrees
+    dr._write_benchmark_cache(path, "SPY", [*newer, (date(2026, 11, 5), None)], "alpaca", AFTER_ALL_CLOSES)
+    bars, _written, why = dr._load_benchmark_cache(path, "SPY")
+    assert why is None and len(bars) == 23 and bars[0] == old[0] and bars[-1] == (DAY, 622.0)
+    split = [(d, c / 2) for d, c in newer]  # every earlier close moved: replaced, never mixed
+    dr._write_benchmark_cache(path, "SPY", split, "yahoo", AFTER_ALL_CLOSES)
+    assert dr._load_benchmark_cache(path, "SPY")[0] == split
+    data = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**data, "adjustment": "all"}), encoding="utf-8")
+    assert dr._load_benchmark_cache(path, "SPY") == (None, "", "invalid")
+    assert dr._load_benchmark_cache(path, "QQQ")[2] == "invalid"
+    stale = tmp_path / "stale"
+    dr._write_benchmark_cache(stale / "SPY.json", "SPY", spy_bars(end=date(2026, 10, 20)), "yahoo", AFTER_ALL_CLOSES)
+    stats = {}
+    dr.closes({"SPY"}, fetch=lambda t: [], day=DAY, now=AFTER_ALL_CLOSES, stats=stats, benchmark_cache=stale)
+    assert stats["benchmark"]["SPY"]["not_used"]["cache"] == "stale:2026-10-20"
+
+
+@pytest.mark.unit
+def test_only_the_default_read_asks_alpaca_and_it_fills_the_cache(tmp_path, monkeypatch):
+    cfg = config(tmp_path)
+    slot(cfg)
+    asked = []
+    monkeypatch.setattr(dr, "_alpaca_split_closes", lambda t, start, now: asked.append(t) or spy_bars())
+    stats = {}
+    prices = dr.history_prices(cfg, DAY, stats=stats)  # Yahoo is offline in tests
+    assert asked == ["SPY"] and prices["SPY"] == spy_bars() and stats["benchmark"]["SPY"]["source"] == "alpaca"
+    assert json.loads((dr.benchmark_cache_dir(cfg) / "SPY.json").read_text(encoding="utf-8"))["source"] == "alpaca"
+    asked.clear()
+    stats = {}
+    dr.history_prices(cfg, DAY, fetch=lambda t: [], stats=stats)
+    assert asked == [] and stats["benchmark"]["SPY"]["source"] == "cache"  # an injected fetch never asks Alpaca
+
+
+@pytest.mark.unit
+def test_a_degraded_benchmark_read_is_a_fact_a_message_line_and_explained(tmp_path, archive, monkeypatch):
+    cfg = config(tmp_path)
+    slot(cfg)
+    read = {"source": "cache", "adjustment": "split", "yahoo_attempts": 2, "through": "2026-11-03",
+            "problem": "day-missing", "not_used": {"yahoo": "RuntimeError", "alpaca": "no-keys"},
+            "cached_at": "2026-11-03T22:05:00+00:00"}
+
+    def degraded(tickers, fetch=None, budget_s=0, *, first=(), stats=None, **k):
+        stats.update(skipped=0, failed=0, benchmark={"SPY": read})
+        return prices_for("NVDA", "FN")
+
+    monkeypatch.setattr(dr, "closes", degraded)
+    prompts = []
+    text = dr.review_day(cfg, DAY, send=None, runner=lambda prompt, timeout_s: prompts.append(prompt) or review())
+    facts = json.loads(prompts[0][prompts[0].index('{"date"'):])
+    assert facts["price_reads"]["benchmark"] == {"SPY": read}
+    assert "benchmark 只在基准 SPY 不是 Yahoo 第一次读取就完整拿到时出现" in prompts[0]
+    assert ("⚠️ 基准 SPY 行情来自本地缓存的此前完整行情（写于 2026-11-03 22:05 UTC），收盘截至 2026-11-03；"
+            "未用：yahoo（RuntimeError）、alpaca（no-keys）；仍不完整：day-missing") in text

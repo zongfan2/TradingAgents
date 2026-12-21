@@ -930,8 +930,46 @@ class ReadOnlyBroker(Protocol):
     def is_trading_day(self, day: Any) -> bool: ...
 
 
+#: Every broker read's (connect, read) timeout in seconds (T7): alpaca-py
+#: sets none, and reads failed with Connect/ReadTimeout 4–16 times a day.
+READ_TIMEOUT_S = (10.0, 30.0)
+#: A GET that could not connect or timed out is sent once more after this.
+READ_RETRY_PAUSE_S = 2.0
+
+
+def _sleep(seconds: float) -> None:
+    """The pause before a broker read's second send (a test seam)."""
+    import time as _time
+
+    _time.sleep(seconds)
+
+
+def bounded_read_session():
+    """A ``requests`` session for the read-only client (T7): every request
+    gets READ_TIMEOUT_S, and a GET whose connection failed or timed out is
+    sent once more; any other method, and any answer (a refusal, a 5xx), is
+    never retried here."""
+    import requests
+
+    class BoundedReadSession(requests.Session):
+        def request(self, method, url, *args, **kwargs):
+            if kwargs.get("timeout") is None:
+                kwargs["timeout"] = READ_TIMEOUT_S
+            if str(method).upper() != "GET":
+                return super().request(method, url, *args, **kwargs)
+            try:
+                return super().request(method, url, *args, **kwargs)
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+                logger.warning("broker read failed (%s) — sending it once more", type(exc).__name__)
+                _sleep(READ_RETRY_PAUSE_S)
+                return super().request(method, url, *args, **kwargs)
+
+    return BoundedReadSession()
+
+
 class AlpacaReadOnly:
-    """Paper-pinned, read-only Alpaca access for notifications (T4/T5)."""
+    """Paper-pinned, read-only Alpaca access for notifications (T4/T5);
+    every read bounded, a timed-out or unconnected GET sent once more (T7)."""
 
     def __init__(self, api_key: str, secret_key: str) -> None:
         from alpaca.trading.client import TradingClient
@@ -939,6 +977,8 @@ class AlpacaReadOnly:
         from pipeline.execution_adapter import PAPER_ENDPOINT
 
         self._client = TradingClient(api_key, secret_key, paper=True, url_override=PAPER_ENDPOINT)
+        # alpaca-py sends every request through this session (RESTClient._request).
+        self._client._session = bounded_read_session()
         number = str(getattr(self._client.get_account(), "account_number", ""))
         if not number.startswith("PA"):
             raise RuntimeError("refusing to read a non-paper (PA…) Alpaca account")
@@ -1056,6 +1096,71 @@ def reconcile(broker: ReadOnlyBroker, *, state_dir: str | Path, send: Sender | N
                    complete=not skipped)
 
 
+#: The listener reconciles every 15 minutes (T4): a last successful reconcile
+#: older than two of those periods is stale (T7).
+RECONCILE_STALE_AFTER = timedelta(minutes=30)
+#: Present while a stale reconcile has been warned (one warning per episode).
+STALE_MARKER = "reconcile_stale"
+
+
+def check_reconcile_health(state_dir: str | Path, now: datetime, cause: str | None = None) -> str | None:
+    """T7, after every reconcile attempt: a last successful reconcile older
+    than RECONCILE_STALE_AFTER is warned once per episode — the marker is
+    created exclusively, so the listener and the watchdog never both warn —
+    and the first fresh one after it logs the recovery once. ``cause`` names
+    the failed attempt (None: it returned without completing a batch).
+    Returns ``"stale"`` / ``"recovered"`` when it logged, else None; never
+    raises. Local only: an ERROR / WARNING log line and an orchestrator.log
+    line, never a message."""
+    try:
+        store = SentStore(state_dir)
+        reference = store.last_reconcile()
+        if reference is None:  # never completed: judged from when notifications first ran
+            with contextlib.suppress(OSError):
+                reference = _instant((store.dir / "first_started").read_text(encoding="utf-8").strip())
+        if reference is None:
+            return None  # never ran here: nothing to judge
+        marker = store.dir / STALE_MARKER
+        age = now - reference
+        if age > RECONCILE_STALE_AFTER:
+            store.dir.mkdir(parents=True, exist_ok=True)
+            try:
+                handle = open(marker, "x", encoding="utf-8")  # noqa: SIM115 - closed just below
+            except FileExistsError:
+                return None  # already warned in this episode
+            with handle:
+                handle.write(json.dumps({"since": reference.isoformat(), "warned_at": now.isoformat(),
+                                         "cause": cause}) + "\n")
+            minutes = int(age.total_seconds() // 60)
+            detail = (f"last successful reconcile {reference.isoformat(timespec='seconds')} ({minutes} min ago); "
+                      f"latest attempt: {cause or 'incomplete-batch'}")
+            logger.error("trade notifications: reconciliation stale — %s", detail)
+            _health_log(state_dir, now, "reconcile-stale", detail)
+            return "stale"
+        try:
+            marker.unlink()
+        except FileNotFoundError:
+            return None
+        detail = f"reconciled at {reference.isoformat(timespec='seconds')}"
+        logger.warning("trade notifications: reconciliation recovered — %s", detail)
+        _health_log(state_dir, now, "reconcile-recovered", detail)
+        return "recovered"
+    except Exception as exc:  # a health check never fails the watchdog or the listener
+        logger.warning("trade notifications: reconcile health not checked (%s)", type(exc).__name__)
+        return None
+
+
+def _health_log(state_dir: str | Path, now: datetime, status: str, detail: str) -> None:
+    """One orchestrator.log line (the watchdog's own log, R4 format)."""
+    from pipeline.common import append_log_line, to_utc_iso
+
+    try:
+        append_log_line(Path(state_dir) / "orchestrator.log", to_utc_iso(now), "us",
+                        now.astimezone(NY).date().isoformat(), "trade_notify", status, "-", detail)
+    except OSError as exc:
+        logger.warning("trade notifications: orchestrator.log not written (%s)", type(exc).__name__)
+
+
 def daily_report(broker: ReadOnlyBroker) -> str:
     account = broker.account()
     acct = account.model_dump() if hasattr(account, "model_dump") else dict(account)
@@ -1100,11 +1205,15 @@ def run_hourly(
         broker = (broker_factory or (lambda: AlpacaReadOnly(*alpaca_keys())))()
     except Exception as exc:
         skipped("broker", exc)
+        check_reconcile_health(state_dir, now, f"broker:{type(exc).__name__}")
         return
+    cause = None
     try:
         reconcile(broker, state_dir=state_dir, send=send, now=now, ledger_dir=ledger_dir)
     except Exception as exc:
         skipped("reconcile", exc)
+        cause = f"reconcile:{type(exc).__name__}"
+    check_reconcile_health(state_dir, now, cause)
     try:
         local = now.astimezone(NY)
         marker = Path(state_dir) / STORE_DIRNAME / f"daily-{local.date().isoformat()}.sent"
