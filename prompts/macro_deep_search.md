@@ -42,6 +42,40 @@ Caixin) over aggregators and commentary blogs.
    say it was not found; plus the next 5 trading days' known catalysts (data
    releases, central bank meetings, major earnings).
 
+# Verification before you write
+
+An independent evaluator opens your cited pages and checks each claim against
+the page it is attached to; a page that does not state the claim is a major
+error even when the claim is true. So:
+
+- **Cite the page that states the figure.** Before citing a number — an index
+  level or move, a futures level, a yield, a price, a data print, a percentage
+  — confirm that the page you cite states that number for that same index or
+  instrument and that same session date; open the page when the search result
+  does not show it. If it does not, find a page that does or leave the number
+  out.
+- **Name the instrument and the session exactly.** Write the index or contract
+  by its full name (S&P 500, Nasdaq Composite, Nasdaq 100, Dow Jones Industrial
+  Average, Russell 2000, E-mini S&P 500 futures, CSI 300, Hang Seng, Nikkei
+  225 …), the session date it belongs to, and whether it is a close, an
+  intraday or a futures / pre-market level. A source about one index never
+  supports another index's figure: give each index's figure the source that
+  quotes it.
+- **Check dates.** Read each source's own publication date and the date of the
+  session or event it reports, and state that date in the brief. A report of
+  an earlier session never supports a later session's figure.
+- **Latest coverage.** As your last research step, search for what moved the
+  markets of your session in the trailing 48 hours as of {{DATE}} (for
+  example "stock market today {{DATE}}", "stock futures {{DATE}}", "why stocks
+  moved" with the previous session's date) and work every material event you
+  had missed into its section, with its date and citation. The newest primary
+  release or wire report on a topic replaces older coverage of it.
+- **Only what the source supports.** Each factual sentence states only what its
+  citation supports. A cause ("stocks fell because …") needs a source that
+  gives that cause; your own reading belongs in the Impact lines. Anything you
+  could not confirm is marked "unverified" or left out — never filled in from
+  memory.
+
 # Rules
 
 - Every factual claim carries an inline markdown citation to the URL you got it

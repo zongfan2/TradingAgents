@@ -485,6 +485,25 @@ def test_render_macro_prompt_rejects_unknown_session():
     with pytest.raises(ValueError, match="unknown session"):
         render_macro_prompt("2026-08-03", "eu", "claude-deep-search")
 
+
+@pytest.mark.unit
+@pytest.mark.parametrize("session", ["us", "cn"])
+def test_macro_prompt_asks_for_direct_source_checks_and_a_latest_sweep(session):
+    """2026-12-18's evaluation: four major flags (a Dow/Nasdaq miscitation) and
+    coverage 3.5 (specs/macro-brief-collector.md R1 "Verification rule")."""
+    out = render_macro_prompt("2026-12-22", session, "claude-deep-search", max_searches=14)
+    verify = out[out.index("# Verification before you write"):out.index("# Rules")]
+    for rule in ("same index or\n  instrument and that same session date",
+                 "A source about one index never\n  supports another index's figure",
+                 "A report of\n  an earlier session never supports a later session's figure",
+                 "trailing 48 hours as of 2026-12-22",
+                 "A cause (\"stocks fell because …\") needs a source that\n  gives that cause",
+                 "marked \"unverified\" or left out"):
+        assert rule in verify, rule
+    # the contract's shape is unchanged: citations, Impact lines, the seven sections
+    assert "`claim text [Source](https://...)`" in out and "**Impact**: bullish|bearish|neutral|mixed" in out
+    assert out.count("\n## ") == 7 and "{{" not in out
+
 # ---------------------------------------------------------------------------
 # Frontmatter edge cases (review round: enforced-but-untested branches)
 # ---------------------------------------------------------------------------
