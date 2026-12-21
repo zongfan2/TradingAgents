@@ -515,7 +515,10 @@ def _read_benchmark(ticker: str, read, day: date, now: datetime, *, quote, deadl
             break
         logger.warning("daily review: closes for %s unusable (%s, read %d)", ticker, history, attempt)
     if (best is None or best["problem"] is not None) and secondary is not None:
-        if monotonic() > deadline:
+        from tradingagents.dataflows import alpaca_bars
+
+        # The adapter's worst case: a request, its pause and the one retry.
+        if monotonic() + 2 * alpaca_bars.REQUEST_DEADLINE_S + alpaca_bars.RETRY_PAUSE_S > deadline:
             tried["alpaca"] = "budget"
         else:
             try:

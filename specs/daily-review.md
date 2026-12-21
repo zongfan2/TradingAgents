@@ -151,7 +151,11 @@ prompt):
      for **split-only** adjustment — the basis of the review's Yahoo
      `auto_adjust=False` closes (the adapter's own default stays split and
      dividend) — from 75 days before the day. No keys is recorded
-     `no-keys`, never an error; only the default (unfetched) read asks
+     `no-keys`, never an error. It is asked only while the remaining budget
+     covers the adapter's worst case (two request deadlines and the retry
+     pause, 42 s), else recorded `budget` and the cache is next — so a read
+     that would have answered quickly is skipped too, and the budget still
+     cannot interrupt a Yahoo or quote call already under way; only the default (unfetched) read asks
      Alpaca, so a test's injected fetch never does;
   3. **the local cache** `state_dir/daily_review/benchmark/SPY.json`: the
      bars of the last Yahoo or Alpaca series whose history had no problem,

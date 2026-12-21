@@ -1855,6 +1855,22 @@ def test_an_omitted_session_is_never_a_two_session_move(tmp_path):
 
 
 @pytest.mark.unit
+def test_alpaca_is_skipped_when_its_worst_case_would_overrun_the_budget(tmp_path):
+    full, path, clock = december(), tmp_path / "SPY.json", [0.0]
+    dr._write_benchmark_cache(path, "SPY", full, "yahoo", DEC_NOW)
+
+    def slow_yahoo(ticker):
+        clock[0] = 235.0  # five seconds left: no overrun yet, too little for Alpaca
+        return without(full, DEC_16)
+
+    got = dr._read_benchmark("SPY", slow_yahoo, DEC_17, DEC_NOW, quote=lambda t: pytest.fail("the day is listed"),
+                             deadline=240.0, monotonic=lambda: clock[0], cache_path=path,
+                             secondary=lambda *a: pytest.fail("Alpaca could overrun the budget"))
+    assert got["series"] == full and got["provenance"]["source"] == "cache"
+    assert got["provenance"]["not_used"] == {"yahoo": "gap:2026-12-16", "alpaca": "budget"}
+
+
+@pytest.mark.unit
 def test_a_quote_fill_never_hides_an_omitted_session():
     bars = without(december(), DEC_16, DEC_17)
     flat = bars[-1][1]  # 12-16 closed where 12-15 did: the quote's previous close matches the wrong session
