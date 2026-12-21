@@ -1141,3 +1141,123 @@ def test_a_listener_read_without_the_broker_clock_is_not_used(tmp_path):
                positions=lambda: [{"symbol": "MU", "avg_entry_price": "1", "qty": "1"}], broker_now=no_clock)
     assert "盈亏 −$221.85" in send.sent[0][1]  # measured on the book, not on the unstamped read
     assert "seeded_at" not in tn.Entries(tmp_path).load().get("MU", {})
+
+
+# ---------------------------------------------------------------------------
+# T7 — bounded broker reads, the stale-reconcile warning (2026-12-22)
+# ---------------------------------------------------------------------------
+
+ACCOUNT = {"id": "8f2e2b1e-6a0e-4a8e-9b1c-2f1e0c3d4a5b", "account_number": "PA123", "status": "ACTIVE"}
+CLOCK = {"timestamp": "2026-10-30T17:00:00-04:00", "is_open": False,
+         "next_open": "2026-11-02T09:30:00-05:00", "next_close": "2026-11-02T16:00:00-05:00"}
+
+
+def http(monkeypatch, *outcomes):
+    """Every request through requests' transport answers with the next
+    outcome — an exception to raise, or (status, JSON body); returns the
+    calls as (method, path, timeout). Nothing reaches the network."""
+    import requests
+    import requests.adapters
+
+    calls = []
+
+    def send(adapter, request, **kwargs):
+        calls.append((request.method, request.path_url, kwargs.get("timeout")))
+        outcome = outcomes[len(calls) - 1]
+        if isinstance(outcome, BaseException):
+            raise outcome
+        response = requests.Response()
+        response.status_code, response._content = outcome[0], json.dumps(outcome[1]).encode()
+        response.headers["Content-Type"] = "application/json"
+        response.request, response.url = request, request.url
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    monkeypatch.setattr(tn, "_sleep", lambda seconds: None)
+    return calls
+
+
+@pytest.mark.unit
+def test_broker_reads_are_bounded_and_a_timed_out_read_is_sent_once_more(monkeypatch):
+    import requests
+
+    calls = http(monkeypatch, requests.exceptions.ConnectTimeout("connect timed out"), (200, ACCOUNT),
+                 requests.exceptions.ReadTimeout("read timed out"), (200, CLOCK))
+    broker = tn.AlpacaReadOnly("key", "secret")  # through the real alpaca-py client
+    assert broker.now() == datetime(2026, 10, 30, 21, 0, tzinfo=timezone.utc)  # the broker's own clock
+    assert [(method, path) for method, path, _t in calls] == [("GET", "/v2/account")] * 2 + [("GET", "/v2/clock")] * 2
+    assert {timeout for _m, _p, timeout in calls} == {tn.READ_TIMEOUT_S}
+    http(monkeypatch, requests.exceptions.ReadTimeout("read timed out"), (200, {**ACCOUNT, "account_number": "AK1"}))
+    with pytest.raises(RuntimeError, match="non-paper"):  # the paper check holds after a retried read
+        tn.AlpacaReadOnly("key", "secret")
+    assert not [name for name in vars(tn.AlpacaReadOnly)
+                if any(word in name for word in ("submit", "cancel", "replace", "close"))]  # reads only
+
+
+@pytest.mark.unit
+def test_a_write_an_answer_or_a_second_failure_is_never_sent_again(monkeypatch):
+    import requests
+
+    session, url = tn.bounded_read_session(), "https://paper-api.alpaca.markets/v2/orders"
+    for method in ("POST", "PATCH", "DELETE"):
+        calls = http(monkeypatch, requests.exceptions.ReadTimeout("read timed out"), (200, {}))
+        with pytest.raises(requests.exceptions.ReadTimeout):
+            session.request(method, url, json={})
+        assert len(calls) == 1 and calls[0][2] == tn.READ_TIMEOUT_S
+    calls = http(monkeypatch, (503, {"message": "busy"}), (200, {}))
+    assert session.request("GET", url).status_code == 503 and len(calls) == 1  # an answer is not retried here
+    calls = http(monkeypatch, requests.exceptions.ConnectionError("one"), requests.exceptions.ConnectionError("two"))
+    with pytest.raises(requests.exceptions.ConnectionError, match="two"):
+        session.request("GET", url)
+    assert len(calls) == 2
+    calls = http(monkeypatch, (403, {"message": "forbidden"}))
+    assert session.request("GET", url, timeout=5).status_code == 403 and calls == [("GET", "/v2/orders", 5)]
+
+
+@pytest.mark.unit
+def test_a_stale_reconcile_is_warned_once_and_its_recovery_logged_once(tmp_path, caplog):
+    from datetime import timedelta
+
+    store, log = tn.SentStore(tmp_path), tmp_path / "orchestrator.log"
+    assert tn.check_reconcile_health(tmp_path, NOW, "broker:ConnectTimeout") is None  # never ran: nothing to judge
+    store.mark_reconciled(NOW - timedelta(minutes=30))
+    assert tn.check_reconcile_health(tmp_path, NOW, "broker:ConnectTimeout") is None  # two periods: not yet
+    late = NOW + timedelta(minutes=1)
+    assert tn.check_reconcile_health(tmp_path, late, "broker:ConnectTimeout") == "stale"
+    assert tn.check_reconcile_health(tmp_path, late + timedelta(hours=2), "reconcile:ReadTimeout") is None  # once
+    assert [r.levelname for r in caplog.records if "reconciliation stale" in r.getMessage()] == ["ERROR"]
+    lines = log.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1 and " | trade_notify | reconcile-stale | - | " in lines[0]
+    assert "(31 min ago); latest attempt: broker:ConnectTimeout" in lines[0]
+    assert (store.dir / tn.STALE_MARKER).exists()
+    store.mark_reconciled(late + timedelta(hours=2))
+    assert tn.check_reconcile_health(tmp_path, late + timedelta(hours=2)) == "recovered"
+    assert tn.check_reconcile_health(tmp_path, late + timedelta(hours=2)) is None
+    lines = log.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2 and " | trade_notify | reconcile-recovered | - | " in lines[1]
+    assert not (store.dir / tn.STALE_MARKER).exists()
+
+
+@pytest.mark.unit
+def test_the_watchdog_and_the_listener_warn_a_stalled_reconcile(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    from pipeline import trade_monitor
+
+    store = tn.SentStore(tmp_path)
+    store.first_started(NOW - timedelta(hours=3))  # notifications ran, nothing ever reconciled
+    tn.run_hourly(state_dir=tmp_path, send=Sender(), now=NOW, broker_factory=lambda: 1 / 0)
+    assert "latest attempt: broker:ZeroDivisionError" in (tmp_path / "orchestrator.log").read_text(encoding="utf-8")
+    real_reconcile = tn.reconcile
+    monkeypatch.setattr(tn, "reconcile", lambda *a, **k: 1 / 0)
+    trade_monitor._reconcile_once(Broker(), tmp_path, Sender(), None, "periodic")  # still stale: no second warning
+    assert len((tmp_path / "orchestrator.log").read_text(encoding="utf-8").splitlines()) == 1
+    monkeypatch.setattr(tn, "reconcile", real_reconcile)
+    tn.SentStore(tmp_path).mark_initialized()
+    trade_monitor._reconcile_once(Broker(), tmp_path, Sender(), None, "periodic")  # a real, complete reconcile
+    assert "reconcile-recovered" in (tmp_path / "orchestrator.log").read_text(encoding="utf-8").splitlines()[-1]
+    # A run that returns without completing a batch keeps it stale, and says so.
+    store.mark_reconciled(NOW - timedelta(hours=1))
+    tn.run_hourly(state_dir=tmp_path, send=Sender(), now=NOW, broker_factory=lambda: Broker(
+        fills=[{"order_id": "gone", "order_status": "filled"}]))
+    assert "latest attempt: incomplete-batch" in (tmp_path / "orchestrator.log").read_text(encoding="utf-8")

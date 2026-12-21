@@ -53,14 +53,22 @@ def acquire_single_instance(state_dir: Path) -> Any | None:
     return handle
 
 
+def _reconcile_once(broker: Any, state_dir: Path, send: trade_notify.Sender, ledger_dir: Path | None,
+                    what: str) -> None:
+    """One reconcile, then the stale-reconcile check (T7); never raises."""
+    now, cause = datetime.now(timezone.utc), None
+    try:
+        trade_notify.reconcile(broker, state_dir=state_dir, send=send, now=now, ledger_dir=ledger_dir)
+    except Exception as exc:  # the stream keeps running
+        logger.warning("%s reconcile failed: %s", what, type(exc).__name__)
+        cause = f"reconcile:{type(exc).__name__}"
+    trade_notify.check_reconcile_health(state_dir, datetime.now(timezone.utc), cause)
+
+
 def _reconcile_loop(broker: Any, state_dir: Path, send: trade_notify.Sender, stop: threading.Event,
                     ledger_dir: Path | None = None) -> None:
     while not stop.wait(RECONCILE_EVERY_SECONDS):
-        try:
-            trade_notify.reconcile(broker, state_dir=state_dir, send=send, now=datetime.now(timezone.utc),
-                                   ledger_dir=ledger_dir)
-        except Exception as exc:  # the stream keeps running
-            logger.warning("periodic reconcile failed: %s", type(exc).__name__)
+        _reconcile_once(broker, state_dir, send, ledger_dir, "periodic")
 
 
 def main(argv: list[str] | None = None, *, stream_factory: Any = None, broker_factory: Any = None) -> int:
@@ -88,11 +96,8 @@ def main(argv: list[str] | None = None, *, stream_factory: Any = None, broker_fa
     if started is not None:  # broker clock only; else the first reconcile writes it
         with store.exclusive():  # the same lock deliver decides the first run under
             store.first_started(started)
-    try:  # a failing snapshot read must not keep the real-time stream down
-        trade_notify.reconcile(broker, state_dir=state_dir, send=send, now=datetime.now(timezone.utc),
-                               ledger_dir=ledger_dir)
-    except Exception as exc:
-        logger.warning("startup reconcile failed (%s); the stream starts anyway", type(exc).__name__)
+    # A failing snapshot read must not keep the real-time stream down.
+    _reconcile_once(broker, state_dir, send, ledger_dir, "startup")
 
     async def on_update(data: Any) -> None:
         try:

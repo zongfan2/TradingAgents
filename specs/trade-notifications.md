@@ -180,6 +180,39 @@ through the T3 outbox, so it never overtakes a queued trade message. Trading day
 once per day (marker `trade_notify/daily-<date>.sent`, written once the
 report is queued in the outbox, which then owns its delivery and ordering).
 
+### T7 — Bounded broker reads and stale-reconcile warning (2026-12-22)
+
+The paper account's reads failed 4–16 times a day with `ConnectTimeout` /
+`ReadTimeout` (the clock, the account and other reads): alpaca-py sets no
+request timeout and retries only 429 and 504 answers.
+
+- **Bounded, one retry, reads only.** `AlpacaReadOnly` gives its client a
+  session that puts a `(10 s connect, 30 s read)` timeout on every request
+  and sends a **GET** once more, after 2 s, when it could not connect or
+  timed out (`requests`' `ConnectionError` / `Timeout`). Any other method
+  is never retried — the class has no write — and neither is an answer (a
+  refusal, a 5xx; alpaca-py's own 429/504 retry is unchanged). The retry is
+  inside the one read, so nothing else changes: the paper (`PA…`) check
+  still reads the account and refuses after it; the broker-clock reads
+  around the positions snapshot still come before and after it (a retried
+  read only answers later); `last_reconcile` still advances only on a
+  complete batch; events are read, booked and sent once (T3).
+- **Stale reconciliation.** After each reconcile attempt — the listener's
+  startup and 15-minute ones, the hourly watchdog's, and the watchdog's
+  broker build when it fails — a last successful reconcile
+  (`trade_notify/last_reconcile`, else `first_started`; neither: nothing to
+  judge) older than `RECONCILE_STALE_AFTER` (30 min: two listener periods)
+  is warned **once per episode**: the marker `trade_notify/reconcile_stale`
+  is created exclusively, so the listener and the watchdog never both warn,
+  and its creator logs one ERROR line and one `orchestrator.log` line
+  (`trade_notify | reconcile-stale`) with the last success, its age and the
+  attempt's cause (`broker:<error>`, `reconcile:<error>`, or
+  `incomplete-batch` when a run returned without advancing it). The first
+  check that finds a fresh reconcile removes the marker and logs
+  `reconcile-recovered` once (both places). The warning is local only: no
+  Lark message, no new channel. Without the trades webhook nothing
+  reconciles and nothing is checked.
+
 ## Prior art (specs/README.md rule 6)
 
 - **alpaca-py** — https://github.com/alpacahq/alpaca-py @ `e41650fd7085`,
@@ -209,3 +242,7 @@ report is queued in the outbox, which then owns its delivery and ordering).
    paper endpoint only; no key or webhook value in any log.
 4. Trades unset → no trade message anywhere; the ops channel is unchanged.
 5. The daily report is sent once per trading day after 16:15 ET.
+6. Every broker read has a timeout; a GET that timed out or could not
+   connect is sent once more, never a write, never an answer; a reconcile
+   last successful over 30 min ago is warned once locally, and its recovery
+   logged once.
