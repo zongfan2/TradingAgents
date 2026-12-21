@@ -1198,7 +1198,8 @@ def test_broker_reads_are_bounded_and_a_timed_out_read_is_sent_once_more(monkeyp
 def test_a_write_an_answer_or_a_second_failure_is_never_sent_again(monkeypatch):
     import requests
 
-    session, url = tn.bounded_read_session(), "https://paper-api.alpaca.markets/v2/orders"
+    # Any host: the transport is mocked (the paper literal lives only in execution_adapter, AC4).
+    session, url = tn.bounded_read_session(), "https://broker.invalid/v2/orders"
     for method in ("POST", "PATCH", "DELETE"):
         calls = http(monkeypatch, requests.exceptions.ReadTimeout("read timed out"), (200, {}))
         with pytest.raises(requests.exceptions.ReadTimeout):
