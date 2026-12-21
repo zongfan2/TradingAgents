@@ -1632,7 +1632,7 @@ def test_analysis_runner_outcome_mapper():
         R(0, stdout=analysis_summary(planned=6, completed=4, errors=2, invalid_plans=1) + "\n")
     )
     assert counts == {"planned": 6, "completed": 4, "errors": 2, "invalid_plans": 1, "pairs": 0,
-                      "error_kinds": {}}
+                      "truncated_runs": 0, "truncated_outputs": 0, "error_kinds": {}}
     assert orchestrator._analysis_summary_counts(R(0, stdout="not json\n")) is None
 
 

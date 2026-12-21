@@ -98,6 +98,7 @@ from pipeline.llm_usage import (
     mark_exhausted,
     month_spend,
     remaining_balance,
+    truncated_outputs,
 )
 from pipeline.run_one import REPAIR_PROMPT, RESULT_SENTINEL, USAGE_SENTINEL, position_unknown
 
@@ -933,12 +934,16 @@ _GRAPH_CONFIG_KEYS = (
     "anthropic_deep_effort",
     "anthropic_quick_effort",
     "deepseek_quick_thinking",
+    "anthropic_max_tokens",
 )
 
 
 #: Keys added after the digest format settled: an unset value is left out,
 #: so profiles that never set them keep their digest (ladder L2).
-_DIGEST_OMIT_WHEN_UNSET = frozenset({"openai_deep_reasoning_effort", "openai_quick_reasoning_effort"})
+_DIGEST_OMIT_WHEN_UNSET = frozenset({
+    "openai_deep_reasoning_effort", "openai_quick_reasoning_effort",
+    "anthropic_max_tokens",  # llm-cost R15: changes what the models write
+})
 
 
 def effective_analysis_config(env_overrides: Mapping[str, str] | None = None) -> dict:
@@ -2038,6 +2043,13 @@ def _run_job_impl(
             profile=profile.name if profile is not None else settings.preset,
             models=result.usage or {}, error=error, clock=clock,
         )
+        truncated = truncated_outputs(result.usage)
+        if truncated:
+            logger.warning(
+                "%s (%s arm): %d LLM response(s) stopped at the output ceiling — "
+                "the reports or debate turns they wrote are cut (llm-cost R15)",
+                record.run_id if record else job.ticker, arm, truncated,
+            )
         if violations:
             logger.warning(
                 "plan invalid for %s (%s): %s",
@@ -2079,6 +2091,7 @@ def _run_job_impl(
             "repair_used": repair_used,
             "profile": profile.name if profile is not None else None,
             "cost_usd": usage_line["cost_usd"] if usage_line else None,
+            "truncated_outputs": truncated,
             "flags": run_flags or None,
             "execute_eligible": (
                 record is not None  # no ledger row ⇒ nothing to join/execute
@@ -2257,6 +2270,9 @@ def run_slot(
         "error_kinds": dict(Counter(error_kind(line["error"]) for line in run_lines if line["error"] is not None)),
         "invalid_plans": invalid_plans,
         "pairs": sum(1 for job in jobs if job.paired),
+        # llm-cost R15: runs with any response cut at the output ceiling.
+        "truncated_runs": sum(1 for line in run_lines if (line.get("truncated_outputs") or 0) > 0),
+        "truncated_outputs": sum(line.get("truncated_outputs") or 0 for line in run_lines),
         "skipped": skipped,
         "dropped": dropped,
         "run_ids": [line["run_id"] for line in run_lines if line["run_id"]],

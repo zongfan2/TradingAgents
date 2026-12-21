@@ -39,6 +39,10 @@ _ENV_OVERRIDES = {
     # Automatic prompt caching for the analysts' tool loops on Anthropic
     # (specs/llm-cost.md R12): each turn resends a growing prefix. Off by default.
     "TRADINGAGENTS_ANTHROPIC_QUICK_PROMPT_CACHE": "anthropic_quick_prompt_cache",
+    # Output ceiling (max_tokens) for every Anthropic chat client of the graph
+    # (specs/llm-cost.md R15). Unset = the client's own default (4096 in
+    # langchain-anthropic 1.5), which adaptive thinking can use up mid-report.
+    "TRADINGAGENTS_ANTHROPIC_MAX_TOKENS": "anthropic_max_tokens",
     "TRADINGAGENTS_OPENAI_DEEP_REASONING_EFFORT":  "openai_deep_reasoning_effort",
     "TRADINGAGENTS_OPENAI_QUICK_REASONING_EFFORT": "openai_quick_reasoning_effort",
     # DeepSeek V4 thinks by default (effort high); "disabled" turns it off
@@ -140,6 +144,7 @@ DEFAULT_CONFIG = _apply_env_overrides({
     "anthropic_deep_effort": None,      # per-role override of anthropic_effort
     "anthropic_quick_effort": None,
     "anthropic_quick_prompt_cache": False,  # top-level cache_control on the analysts' calls
+    "anthropic_max_tokens": None,       # None = the Anthropic client's own default (R15)
     "openai_deep_reasoning_effort": None,   # per-role override of openai_reasoning_effort
     "openai_quick_reasoning_effort": None,
     "deepseek_quick_thinking": None,    # None = provider default (on); "disabled"

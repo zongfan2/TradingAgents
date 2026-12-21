@@ -1316,6 +1316,11 @@ class Orchestrator:
                 f"invalid plans {counts['invalid_plans']}, "
                 f"run errors {counts['errors']}, {orders_text}"
             )
+            if counts["truncated_runs"]:  # llm-cost R15: never silent
+                message += (
+                    f"; truncated LLM output in {counts['truncated_runs']} run(s)"
+                    f" ({counts['truncated_outputs']} response(s))"
+                )
             if self._analysis_llm:
                 message += f"; {self._analysis_llm}"
         if problems:
@@ -1602,7 +1607,8 @@ def _analysis_summary_counts(result: RunResult) -> dict[str, int] | None:
         value = summary.get(key)
         return value if isinstance(value, int) else 0
 
-    counts = {key: count(key) for key in ("planned", "completed", "errors", "invalid_plans", "pairs")}
+    counts = {key: count(key) for key in ("planned", "completed", "errors", "invalid_plans", "pairs",
+                                          "truncated_runs", "truncated_outputs")}
     kinds = summary.get("error_kinds")
     counts["error_kinds"] = (
         {str(k): v for k, v in kinds.items() if isinstance(v, int) and v > 0} if isinstance(kinds, dict) else {}
@@ -1740,12 +1746,21 @@ def _analysis_runner_outcome(result: RunResult) -> tuple[str, str | None]:
 
     errors = count("errors")
     invalid = count("invalid_plans")
+    truncated_runs = count("truncated_runs")
+    details = []
     if errors or invalid:
-        return (
-            "warn",
+        details.append(
             f"{errors} ERROR row(s), {invalid} invalid plan(s) "
-            f"({count('completed')}/{count('planned')} runs completed)",
+            f"({count('completed')}/{count('planned')} runs completed)"
         )
+    if truncated_runs:
+        # llm-cost R15: a report cut at the output ceiling is silent bad data.
+        details.append(
+            f"{truncated_runs} run(s) with truncated LLM output "
+            f"({count('truncated_outputs')} response(s) at the output ceiling)"
+        )
+    if details:
+        return "warn", "; ".join(details)
     return "ok", None
 
 

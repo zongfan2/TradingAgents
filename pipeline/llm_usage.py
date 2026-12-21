@@ -209,6 +209,14 @@ def _tokens_from_message(message: Any) -> tuple[str | None, dict[str, int]] | No
     }
 
 
+def _hit_output_cap(message: Any) -> bool:
+    """Whether a response stopped at its output ceiling (llm-cost R15):
+    Anthropic reports ``stop_reason: max_tokens``, OpenAI-compatible APIs
+    (OpenAI, DeepSeek) ``finish_reason: length``."""
+    meta = getattr(message, "response_metadata", None) or {}
+    return meta.get("stop_reason") == "max_tokens" or meta.get("finish_reason") == "length"
+
+
 try:  # the child imports langchain anyway; the runner side does not need it
     from langchain_core.callbacks import BaseCallbackHandler
 except ImportError:  # pragma: no cover
@@ -236,10 +244,12 @@ class UsageCallback(BaseCallbackHandler):
         try:
             for generations in getattr(response, "generations", None) or []:
                 for generation in generations:
-                    parsed = _tokens_from_message(getattr(generation, "message", None))
+                    message = getattr(generation, "message", None)
+                    parsed = _tokens_from_message(message)
                     if parsed is None:
                         continue
                     model, tokens = parsed
+                    tokens["truncated"] = int(_hit_output_cap(message))
                     self._add(model or "unknown", tokens)
             if self._stream is not None:
                 with self._print_lock:
@@ -258,11 +268,11 @@ class UsageCallback(BaseCallbackHandler):
             row = self.models.setdefault(
                 model,
                 {"calls": 0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0,
-                 "reasoning": 0, "cost_usd": 0.0, "priced": True},
+                 "reasoning": 0, "truncated": 0, "cost_usd": 0.0, "priced": True},
             )
             row["calls"] += 1
             for key, value in tokens.items():
-                row[key] += value
+                row[key] = row.get(key, 0) + value
             if cost is None or not exact:
                 row["priced"] = False
             if cost is not None:
@@ -276,6 +286,18 @@ class UsageCallback(BaseCallbackHandler):
 # ---------------------------------------------------------------------------
 # Runner side: the ledger
 # ---------------------------------------------------------------------------
+
+
+def truncated_outputs(models: dict[str, dict[str, Any]] | None) -> int:
+    """Responses of one run that stopped at the output ceiling (llm-cost
+    R15), summed over its models; rows written before R15 count as 0."""
+    total = 0
+    for row in (models or {}).values():
+        try:
+            total += max(int(row.get("truncated") or 0), 0)
+        except (AttributeError, TypeError, ValueError):
+            continue
+    return total
 
 
 def usage_path(state_dir: str | Path) -> Path:

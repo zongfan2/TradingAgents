@@ -264,7 +264,9 @@ so the hashes describe what the run actually saw, not what is on disk later.
   `decision: "ERROR"` ledger row and continues; the slot never aborts on one
   ticker.
 - **R4**: emits a one-line JSON summary per run to stdout for the orchestrator
-  (status + notification assembly).
+  (status + notification assembly). Runs whose LLM responses stopped at the
+  output ceiling are counted there (`truncated_runs`, `truncated_outputs`;
+  specs/llm-cost.md R15) and make the component `warn`.
 - **R5**: CN/HK sessions produce plans too (for the ledger/plan-replay), but
   the execution adapter is never invoked for `session: cn` (Alpaca is
   US-only; CN/HK execution is a future adapter).
