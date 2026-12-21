@@ -549,6 +549,10 @@ rewritten after each one (specs/daily-review.md R2). A message line
 `⚠️ 基准 SPY 行情来自…，收盘截至 <date>` names the source, the newest close,
 the sources not used and any gap left (`ℹ️` when only Yahoo's second read
 was needed); `review.json` has the same under `price_reads.benchmark`. The
+gap is `gap:<date>` (a session with no close; NYSE holidays are not gaps),
+`short:<date>` (under 20 closes, from that date), `stale:<date>` or
+`day-missing`. After a one-off market closure, expect `gap:` for about two
+months if Alpaca cannot confirm it. The
 cache never stands in for a close it does not hold: after its last date the
 day's move (unless the quote fills it) and the excess stay empty. Deleting
 the cache file is safe — the next complete read writes it again.

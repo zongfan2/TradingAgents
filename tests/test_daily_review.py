@@ -1646,12 +1646,11 @@ def test_the_benchmark_problems():
     assert problem(bars) is None
     assert problem([]) == "no-usable-close"
     assert problem([*bars[:10], (bars[10][0], None), *bars[11:]]) == f"gap:{bars[10][0].isoformat()}"
-    assert problem([*bars[:10], *bars[11:]]) is None  # one weekday without a bar: a holiday
-    assert problem([*bars[:10], *bars[12:]]) == f"gap:{bars[10][0].isoformat()}"  # two: jumped sessions
+    assert problem([*bars[:10], *bars[11:]]) == f"gap:{bars[10][0].isoformat()}"  # one omitted session
+    assert problem([*bars[:10], *bars[11:]], closed={bars[10][0]}) is None  # a confirmed one-off closure
     assert problem([(DAY, 1.0)]) == "no-prior-close"
-    holiday = [bar for bar in bars if bar[0] != date(2026, 11, 3)]
-    assert problem(holiday) is None  # the day listed, one weekday before it missing: a holiday
-    assert problem([bar for bar in holiday if bar[0] != date(2026, 11, 2)]) == "stale:2026-10-30"
+    assert problem([bar for bar in bars if bar[0] != date(2026, 11, 3)]) == "gap:2026-11-03"  # election day trades
+    assert problem(bars[-3:]) is None and problem(bars[-3:], need_history=True) == "short:2026-11-02"
     assert problem(bars[:-3]) == "stale:2026-10-30"  # the day not listed, the series ends before 11-03
     assert problem(bars[:-1]) == "day-missing" and problem(bars[:-1], need_day=False) is None
     not_yet = datetime(2026, 11, 4, 21, 15, tzinfo=timezone.utc)  # 16:15 New York: the day is not due
@@ -1784,7 +1783,7 @@ def test_a_running_or_future_session_is_never_a_benchmark_close():
 
 
 @pytest.mark.unit
-def test_a_gap_falls_back_and_a_one_day_holiday_does_not():
+def test_a_gap_falls_back_and_thanksgiving_does_not():
     bars = spy_bars()
     gapped = [(d, float("nan") if i == len(bars) - 5 else c) for i, (d, c) in enumerate(bars)]
     reads = []
@@ -1793,12 +1792,135 @@ def test_a_gap_falls_back_and_a_one_day_holiday_does_not():
                     secondary=lambda ticker, start, now: bars)
     assert len(reads) == 2 and out["SPY"] == bars  # never a mix of the two series
     assert stats["benchmark"]["SPY"]["not_used"] == {"yahoo": f"gap:{bars[-5][0].isoformat()}"}
-    holiday = [bar for bar in bars if bar[0] != date(2026, 11, 3)]
+    friday = date(2026, 11, 27)
+    holiday = [bar for bar in spy_bars(end=friday) if bar[0] != date(2026, 11, 26)]  # Thanksgiving
     reads.clear()
     stats = {}
-    dr.closes({"SPY"}, fetch=lambda t: reads.append(t) or holiday, day=DAY, now=AFTER_ALL_CLOSES, stats=stats,
-              secondary=lambda *a: pytest.fail("a one-day holiday is no problem"))
-    assert reads == ["SPY"] and "benchmark" not in stats
+    out = dr.closes({"SPY"}, fetch=lambda t: reads.append(t) or holiday, day=friday, stats=stats,
+                    now=datetime(2026, 11, 27, 22, tzinfo=timezone.utc),
+                    secondary=lambda *a: pytest.fail("Thanksgiving is no problem"))
+    assert reads == ["SPY"] and "benchmark" not in stats and out["SPY"] == holiday
+    assert dr.day_change(out["SPY"], friday) is not None  # Wednesday to Friday is one session
+
+
+# A Yahoo read that omits a session's row, or most of the history, without
+# any NaN to show it: 43 real sessions ending Thursday 2026-12-17.
+DEC_17, DEC_16 = date(2026, 12, 17), date(2026, 12, 16)
+DEC_NOW = datetime(2026, 12, 17, 22, 30, tzinfo=timezone.utc)  # 17:30 New York
+
+
+def december():
+    """43 sessions to 12-17 (Thanksgiving out); 12-16 → 12-17 is +3.30 %,
+    12-15 → 12-17 +4.44 %."""
+    bars = [bar for bar in spy_bars(end=DEC_17, n=44) if bar[0] != date(2026, 11, 26)]
+    last = 700.0
+    return [*bars[:-3], (date(2026, 12, 15), last / 1.0444), (DEC_16, last / 1.033), (DEC_17, last)]
+
+
+def read_december(yahoo, **k):
+    stats = {}
+    k.setdefault("quote", lambda t: pytest.fail("the day is listed"))
+    out = dr.closes({"SPY"}, fetch=lambda t: yahoo, day=DEC_17, now=DEC_NOW, stats=stats, **k)
+    return out.get("SPY"), (stats.get("benchmark") or {}).get("SPY")
+
+
+def without(bars, *days):
+    return [bar for bar in bars if bar[0] not in days]
+
+
+@pytest.mark.unit
+def test_an_omitted_session_is_never_a_two_session_move(tmp_path):
+    full, omitted = december(), without(december(), DEC_16)
+    assert len(full) == 43
+    series, read = read_december(omitted, secondary=lambda *a: full)
+    assert series == full and dr.day_change(series, DEC_17) == pytest.approx(3.30)
+    assert (read["source"], read["not_used"]) == ("alpaca", {"yahoo": "gap:2026-12-16"})
+    cache = tmp_path / "benchmark"
+    dr._write_benchmark_cache(cache / "SPY.json", "SPY", full, "yahoo", DEC_NOW)
+    saved = (cache / "SPY.json").read_text(encoding="utf-8")
+    series, read = read_december(omitted, benchmark_cache=cache)
+    assert read["source"] == "cache" and dr.day_change(series, DEC_17) == pytest.approx(3.30)
+    assert (cache / "SPY.json").read_text(encoding="utf-8") == saved  # the partial read erased nothing
+    # No other source: the omitted session is an explicit empty slot.
+    series, read = read_december(omitted, benchmark_cache=tmp_path / "empty")
+    assert (DEC_16, None) in series and len(series) == 43 and dr.day_change(series, DEC_17) is None
+    assert (read["source"], read["problem"]) == ("yahoo", "gap:2026-12-16")
+    assert not (tmp_path / "empty").exists()
+    names = {"NVDA": [(d, 100.0 + i) for i, (d, _c) in enumerate(full)]}
+    prices = {"SPY": series, **names}
+    assert dr.forward_excess(prices, "NVDA", "us", DEC_16, 2) is not None  # two sessions, not one
+    assert dr.forward_excess(prices, "NVDA", "us", DEC_16, 1) is None
+    prices["NVDA"] = without(names["NVDA"], DEC_16)  # a name with the same row omitted never jumps it either
+    assert dr.name_change(prices, "NVDA", "us", DEC_17) is None
+
+
+@pytest.mark.unit
+def test_a_quote_fill_never_hides_an_omitted_session():
+    bars = without(december(), DEC_16, DEC_17)
+    flat = bars[-1][1]  # 12-16 closed where 12-15 did: the quote's previous close matches the wrong session
+    series, read = read_december(bars, quote=lambda t: (700.0, datetime(2026, 12, 17, 21, tzinfo=timezone.utc), flat))
+    assert series[-2:] == [(DEC_16, None), (DEC_17, 700.0)] and dr.day_change(series, DEC_17) is None
+    assert read["problem"] == "gap:2026-12-16"
+
+
+@pytest.mark.unit
+def test_a_degenerate_read_never_replaces_the_scoreboards_history(tmp_path):
+    full = december()
+    series, read = read_december(full[-2:], secondary=lambda *a: full)
+    assert series == full and read["not_used"] == {"yahoo": "short:2026-12-16"}
+    cache = tmp_path / "benchmark"
+    dr._write_benchmark_cache(cache / "SPY.json", "SPY", full, "yahoo", DEC_NOW)
+    saved = (cache / "SPY.json").read_text(encoding="utf-8")
+    series, read = read_december(full[-2:], benchmark_cache=cache)
+    assert series == full and read["source"] == "cache"
+    assert (cache / "SPY.json").read_text(encoding="utf-8") == saved
+    # A small injected fixture with nothing longer to turn to still serves, and is never cached.
+    series, read = read_december(full[-2:], benchmark_cache=tmp_path / "none")
+    assert series == full[-2:] and read is None and not (tmp_path / "none").exists()
+    # An older read whose closes disagree never erases the cache's newer bars.
+    dr._write_benchmark_cache(cache / "SPY.json", "SPY", [(d, c / 2) for d, c in full[:-5]], "alpaca", DEC_NOW)
+    assert (cache / "SPY.json").read_text(encoding="utf-8") == saved
+
+
+@pytest.mark.unit
+def test_a_one_off_closure_needs_two_sources_and_no_trading_evidence(tmp_path):
+    full, omitted = december(), without(december(), DEC_16)
+    series, read = read_december(omitted, secondary=lambda *a: omitted)
+    assert series == omitted and read["problem"] is None  # both omit it, nothing shows it traded: closed
+    assert dr.day_change(series, DEC_17) == pytest.approx(4.44)
+    nan_row = [(d, float("nan") if d == DEC_16 else c) for d, c in full]
+    series, read = read_december(nan_row, secondary=lambda *a: omitted)
+    assert read["problem"] == "gap:2026-12-16" and dr.day_change(series, DEC_17) is None  # listed: it traded
+    dr._write_benchmark_cache(tmp_path / "SPY.json", "SPY", full[:-1], "yahoo", DEC_NOW)
+    series, read = read_december(omitted, secondary=lambda *a: omitted, benchmark_cache=tmp_path,
+                                 quote=lambda t: (700.0, datetime(2026, 12, 17, 21, tzinfo=timezone.utc), full[-2][1]))
+    assert read["source"] == "cache" and dr.day_change(series, DEC_17) == pytest.approx(3.30)  # the cache saw it trade
+
+
+@pytest.mark.unit
+def test_a_date_listed_twice_with_two_prices_is_no_close():
+    full = december()
+    assert dr._final_closes([*full, full[-1]], DEC_NOW) == full
+    assert dr._final_closes([*full, (DEC_17, float("nan"))], DEC_NOW) == full
+    assert dr._final_closes([*full, (DEC_17, 650.0)], DEC_NOW) == [*full[:-1], (DEC_17, None)]
+
+
+@pytest.mark.unit
+def test_the_nyse_holidays_follow_the_exchanges_rules():
+    assert sorted(dr._nyse_holidays(2026)) == [date(2026, m, d) for m, d in (
+        (1, 1), (1, 19), (2, 16), (4, 3), (5, 25), (6, 19), (7, 3), (9, 7), (11, 26), (12, 25))]
+    assert date(2027, 12, 31) not in dr._nyse_holidays(2027)  # New Year's Day 2028 is a Saturday: not observed
+
+
+@pytest.mark.unit
+def test_an_older_days_review_never_looks_past_its_day(tmp_path):
+    cfg = config(tmp_path)
+    slot(cfg)
+    later = spy_bars(end=date(2026, 11, 10), n=40)
+    prices = dr.history_prices(cfg, DAY, fetch=lambda t: later)
+    assert all(series[-1][0] == DAY for series in prices.values())
+    board = dr.build_facts(cfg, DAY, prices=prices)["scoreboard"]["horizons"]
+    assert board["1d"]["decision"] and not board["3d"]["decision"] and not board["5d"]["decision"]
 
 
 @pytest.mark.unit

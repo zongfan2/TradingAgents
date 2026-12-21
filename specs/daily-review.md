@@ -158,30 +158,43 @@ prompt):
      up to its first unusable close, written atomically after the read. It
      is merged with the cached bars only when every shared date agrees
      within 0.05 % (else replaced: a split or another adjustment moves every
-     earlier close; SPY's dividends alone move them ~0.3 % a quarter), keeps
+     earlier close; SPY's dividends alone move them ~0.3 % a quarter — but
+     never by a read that ends before the cache does), keeps
      150 days, and is not used when damaged, of another ticker or
      adjustment, or when its newest close is over 10 days before the day.
 
   Every source's bars are cut at the last final US session (a bar dated
   today before 16:30 New York, or later, is never a close); an unusable
-  close stays in place as None. A series' problems: `no-usable-close`;
-  `gap:<date>` (an unusable close before the day, or two or more weekdays
-  with no bar between two closes before it — the first missing one; there
-  is no holiday table, so a single missing weekday is read as a holiday and
-  a single dropped session cannot be seen); `no-prior-close`;
-  `stale:<date>` (the day listed but two or more weekdays missing before
-  it — one is read as a holiday —, or the day not listed and the series
-  ending before the weekday before it);
+  close stays in place as None, and a date listed twice with two different
+  closes is unusable. **An omitted session is never a holiday by default:**
+  a weekday with no row inside a series' range is a session unless it is one
+  of the NYSE's regular holidays (computed from the exchange's rules, no
+  table to maintain). It becomes a None row — also between the last bar and
+  a quote-filled day — so no day change, name change or scoreboard horizon
+  jumps over it (Yahoo omitting only 2026-12-16 read as +4.44 % for 12-17
+  instead of +3.30 %). A one-off closure (a day of mourning, a storm) is
+  accepted only when Yahoo and Alpaca both omit the day inside their own
+  ranges, no read lists it even without a close, and the cache, whatever its
+  age, does not hold it; with one source only, its slot stays empty.
+  A series' problems: `no-usable-close`; `gap:<date>` (the first unusable
+  or omitted session before the day, or the day itself when a later bar is
+  listed); `no-prior-close`;
+  `stale:<date>` (the day not listed and a session missing between the
+  series' last close and it); `short:<date>` (fewer than the scoreboard's 20
+  closes before the day, from its first close — judged only when Alpaca or a
+  cache can offer more; a short series is never cached);
   `day-missing` (after 16:30 New York no close for the day and no later
   bar, after the quote fill above — one quote read serves every source).
   Yahoo's retry ignores `day-missing` (a late listing is the quote's job).
   Without a problem-free source the best series is kept (no problem, then
-  the day's close, then the newest close, then fewest unusable closes;
+  the scoreboard's 20 closes, then the day's close, then the newest close, then fewest unusable closes;
   the earlier source on a tie). Sources are **never mixed**: each lists its
   own sessions, so none is skipped between two of them, and the quote fill
   still refuses a missed session. A cache ending before the day still gives
   the scoreboard its history; the day's move (unless the quote fills it)
-  and horizons past the cache's end stay null, never stale.
+  and horizons past the cache's end stay null, never stale. The review of an
+  older day gets no bar after that day, so a horizon that closed only later
+  is not yet closed.
   When the read was not Yahoo's first answer or a problem remains,
   `price_reads.benchmark.SPY` gives `source` (`yahoo`, `alpaca`, `cache`,
   or null when nothing was usable — SPY is then failed as before),
