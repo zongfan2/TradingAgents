@@ -65,6 +65,26 @@ def _coerce_max_retries(value):
     return n
 
 
+def _coerce_max_tokens(value):
+    """Validate an ``anthropic_max_tokens`` value to a positive int.
+
+    Accepts an int or a numeric string (env vars arrive as strings). Rejects
+    booleans, junk and values below 1 loudly: a misconfigured output ceiling
+    must fail at startup, not truncate or reject every call of a run.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"anthropic_max_tokens must be an integer, not a boolean: {value!r}")
+    try:
+        n = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"anthropic_max_tokens must be an integer, got {value!r}") from exc
+    if isinstance(value, float) and value != n:
+        raise ValueError(f"anthropic_max_tokens must be an integer, got {value!r}")
+    if n < 1:
+        raise ValueError(f"anthropic_max_tokens must be >= 1, got {n}")
+    return n
+
+
 class TradingAgentsGraph:
     """Main class that orchestrates the trading agents framework."""
 
@@ -209,6 +229,12 @@ class TradingAgentsGraph:
             effort = self.config.get(f"anthropic_{role}_effort") or self.config.get("anthropic_effort")
             if effort:
                 kwargs["effort"] = effort
+            # One output ceiling for every role (specs/llm-cost.md R15):
+            # thinking counts against it, so the client's 4096 default can
+            # end a report mid-sentence.
+            max_tokens = self.config.get("anthropic_max_tokens")
+            if max_tokens is not None and max_tokens != "":
+                kwargs["max_tokens"] = _coerce_max_tokens(max_tokens)
 
         elif provider == "deepseek":
             if role == "quick" and self.config.get("deepseek_quick_thinking") == "disabled":

@@ -3,7 +3,8 @@
 **Builder**: Claude Code · **Status**: Phase 1 implemented (R1–R4,
 2026-10-29), Phase 2 implemented (R6, 2026-10-31); R7/R8 implemented (2026-10-31); R9/R10
 implemented (2026-10-31, R10 off until the Haiku-collection comparison); R11 implemented
-(2026-11-01); R12 implemented (2026-11-13); R13/R14 implemented (2026-11-29); R5 deferred.
+(2026-11-01); R12 implemented (2026-11-13); R13/R14 implemented (2026-11-29); R15 implemented
+(2026-12-21); R5 deferred.
 User decisions recorded below · Contracts: new `llm_usage.jsonl` line schema (this spec);
 the decision ledger is unchanged (`preset` already names the run's profile).
 Changes upstream agent behavior (DeepSeek thinking, prompt order) — this
@@ -56,7 +57,8 @@ The user also has **$200/month of Anthropic credits** to use before DeepSeek.
   `~/.tradingagents/llm_usage.jsonl` (`locked_append`, append-only):
   `{schema, written_at, run_id, date, session, ticker, arm, profile,
   provider, models: {<model>: {calls, input, output, cache_read,
-  cache_write, reasoning, cost_usd}}, cost_usd, priced}`.
+  cache_write, reasoning, truncated, cost_usd}}, cost_usd, priced}`
+  (`truncated` since R15; a row without it reads as 0).
 - `cost_usd` from the price table in `pipeline/llm_usage.py` (USD per 1 M
   tokens). A dated snapshot id (`-YYYYMMDD`) prices as its alias. An
   unlisted **Claude** model is budgeted at the most expensive listed Claude
@@ -365,6 +367,52 @@ R10's (`pipeline.config`):
 
 Compliance is measured from the usage log (R11), as for R10.
 
+### R15 — An explicit output ceiling for Claude, and visible truncation (2026-12-21)
+
+The `claude` profile never set `max_tokens`, so langchain-anthropic 1.5.4
+sent its fallback of 4096 to Haiku, Sonnet and Opus. Haiku 5.5 thinks
+adaptively even at effort `low`, and thinking counts against `max_tokens`.
+Measured on the brief-arm us runs 12-07..12-21 (n = 64, `full_states_log`),
+texts ending mid-sentence: bear 69 %, bull 28 %, market report 45 %,
+fundamentals report 67 % (DeepSeek era, October: 0 of 194). One SNDK bear
+turn was 344 characters. The Research Manager, the trader and the Portfolio
+Manager read the cut texts and cited them as a reason to wait ("the bear's
+rebuttal was cut off"). Nothing logged it. User decision 2026-12-21: fix it.
+
+- Config `anthropic_max_tokens` (env `TRADINGAGENTS_ANTHROPIC_MAX_TOKENS`),
+  default `None` upstream (the client's own default). When set and the
+  provider is `anthropic`, every chat client the graph builds — deep (PM),
+  quick (researchers, risk debaters, trader, sentiment analyst), the
+  analysts' cached client (R12) and the Research Manager's (R9) — is built
+  with `max_tokens` = the value. A value that is not a positive integer
+  (boolean, junk, a fraction, ≤ 0) fails graph construction with
+  `ValueError`. Other providers never receive it.
+- The `claude` profile sets `16000`: the documented non-streaming default,
+  under the Anthropic SDK's refusal of a non-streaming request it expects to
+  run past 10 minutes (≈ 21,333 tokens). The `openai` and `deepseek`
+  profiles clear it.
+- It changes what the models write, so it is part of the analysis config
+  digest, left out when unset: the `openai`/`deepseek` digests are
+  unchanged, the `claude` digest changes once.
+- Visibility: `UsageCallback` counts, per model, responses that stopped at
+  the ceiling — `response_metadata.stop_reason == "max_tokens"` (Anthropic)
+  or `finish_reason == "length"` (OpenAI-compatible: OpenAI, DeepSeek) — in
+  the usage row's `truncated` column (always written; 0 when none).
+  Best-effort like the rest of R1.
+- The runner adds `truncated_outputs` (the run's sum over models) to each
+  run line and logs a warning naming the run; the slot summary carries
+  `truncated_runs` and `truncated_outputs`. A truncated run's decision,
+  plan and ledger row are unchanged.
+- The orchestrator maps any `truncated_runs > 0` to component `warn`
+  ("N run(s) with truncated LLM output (M response(s) at the output
+  ceiling)", joined to the ERROR/invalid-plan text when both apply), and the
+  end-of-slot summary adds "truncated LLM output in N run(s) (M
+  response(s))". A summary without the keys (older runner) reads as 0.
+
+Cost: Haiku output is $0.50 / M; longer reports also lengthen the
+downstream prompts (Opus PM ≈ 20 K input tokens). Expected well under
+$0.05 per run; measured from the ledger after the first week.
+
 ## Prior art (specs/README.md rule 6)
 
 - **LiteLLM** — https://github.com/BerriAI/litellm @ `8d441ebc151c`, license
@@ -429,3 +477,11 @@ and inputs change; new ledger; scheduling of runs).
    ticker evaluation — every in-scope brief is recorded `macro-eval-fail`
    and step 5 is `skipped`; `--only` / `--from-step` runs and any other
    verdict evaluate as before.
+11. R15: with `anthropic_max_tokens` set, every Anthropic client of the
+   graph sends it and no other provider does; unset, no client gets one;
+   a bad value fails graph construction. The `claude` profile sets 16000,
+   the others clear it; the key is in the `claude` digest only. A response
+   with `stop_reason: max_tokens` or `finish_reason: length` is counted in
+   its model's `truncated` column, the run line and the slot summary; the
+   analysis component is `warn` and the end-of-slot summary names the
+   count; a clean or pre-R15 summary stays `ok` and silent.

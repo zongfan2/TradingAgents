@@ -50,6 +50,7 @@ _CLEARED = {
     "TRADINGAGENTS_OPENAI_DEEP_REASONING_EFFORT": "",
     "TRADINGAGENTS_OPENAI_QUICK_REASONING_EFFORT": "",
     "TRADINGAGENTS_ANTHROPIC_QUICK_PROMPT_CACHE": "",
+    "TRADINGAGENTS_ANTHROPIC_MAX_TOKENS": "",
 }
 
 
@@ -76,6 +77,10 @@ CLAUDE = Profile(
         "TRADINGAGENTS_ANTHROPIC_QUICK_EFFORT": "low",
         # R12 (2026-11-13): the analysts' tool loops reread their prefix from cache.
         "TRADINGAGENTS_ANTHROPIC_QUICK_PROMPT_CACHE": "true",
+        # R15 (2026-12-21): the 4096 client default cut reports and debate
+        # turns mid-sentence (thinking counts against it); 16000 is the
+        # documented non-streaming default, under the SDK's 10-minute limit.
+        "TRADINGAGENTS_ANTHROPIC_MAX_TOKENS": "16000",
     },
 )
 
