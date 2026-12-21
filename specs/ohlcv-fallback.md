@@ -153,6 +153,11 @@ fallback rules as `load_ohlcv`, applied to finished sessions only.
   unreachable host (requests' errors are `OSError`s) or a 5xx — is retried
   once after `RETRY_PAUSE_S` (2 s); anything else (a 403 refusal, no keys)
   raises at once.
+- **Adjustment (2026-12-22).** `fetch_daily_ohlcv(..., adjustment=)` takes
+  `all` — the default, unchanged: split- and dividend-adjusted bars for this
+  fallback — or `split`; any other value raises before a request. The daily
+  review's SPY read asks `split`, the basis of its Yahoo `auto_adjust=False`
+  closes (specs/daily-review.md R2); deadline and retry are the same.
 - **One failed read per run.** A process (one analysis run) remembers the
   cache files whose Alpaca read failed and does not read them again: a run
   calls the loader once per indicator, and each call would otherwise wait

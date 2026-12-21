@@ -239,9 +239,263 @@ def fill_day_close(ticker: str, series: list, day: date, now: datetime, quote=No
     return sorted([(d, c) for d, c in series if d != day] + [(day, last)], key=lambda bar: bar[0]), True
 
 
+# ---------------------------------------------------------------------------
+# The US benchmark's read (specs/daily-review.md R2, 2026-12-22): on
+# 2026-12-17 Yahoo returned an empty two-month SPY history, and every US
+# excess and all 20 scoreboard sessions were empty.
+# ---------------------------------------------------------------------------
+
+#: Yahoo reads of SPY: the first, and one more when it raises or its history
+#: has a problem (a late day close is the quote's job, never a reason).
+BENCHMARK_YAHOO_ATTEMPTS = 2
+BENCHMARK_RETRY_PAUSE_S = 3.0
+#: Calendar days of history asked of Alpaca: the scoreboard's 60-day window
+#: and the close before its oldest decision.
+BENCHMARK_HISTORY_DAYS = 75
+#: A cache whose newest close is older than this (before the day) is unused.
+BENCHMARK_CACHE_MAX_AGE = timedelta(days=10)
+#: Calendar days of bars the cache keeps, back from its newest.
+BENCHMARK_CACHE_KEEP = timedelta(days=150)
+#: Two split-adjusted series agree on a shared date within this fraction;
+#: else the cache is replaced, never merged (a split or another adjustment
+#: moves every earlier close; SPY's dividends alone ~0.3 % a quarter).
+BENCHMARK_AGREE = 0.0005
+#: The one adjustment every benchmark source must have: Yahoo's
+#: ``auto_adjust=False`` closes are split-adjusted, not dividend-adjusted.
+BENCHMARK_ADJUSTMENT = "split"
+
+
+def _sleep(seconds: float) -> None:
+    """The pause before Yahoo's second SPY read (a test seam)."""
+    import time as _time
+
+    _time.sleep(seconds)
+
+
+def _last_final_session(now: datetime) -> date:
+    """The newest New York date whose regular session is final at ``now``:
+    today from 16:30 New York on (the review's US read margin), else
+    yesterday — a running or future session is never a close."""
+    zone_name, _close, read_after = _SESSION_CLOSE["us"]
+    local = now.astimezone(ZoneInfo(zone_name))
+    return local.date() if local.time() >= read_after else local.date() - timedelta(days=1)
+
+
+def _final_closes(bars, now: datetime) -> list[tuple[date, float | None]]:
+    """A benchmark source's bars cut at the last final session, by date,
+    each unusable close kept in place as None (a change never spans it)."""
+    last, out = _last_final_session(now), []
+    for d, close in bars:
+        if d > last:
+            continue
+        try:
+            value = float(close)
+        except (TypeError, ValueError):
+            value = math.nan
+        out.append((d, value if math.isfinite(value) and value > 0 else None))
+    return sorted(out, key=lambda bar: bar[0])
+
+
+def benchmark_problem(series: list, day: date, now: datetime, *, need_day: bool = True) -> str | None:
+    """Why a benchmark series cannot serve the review of ``day`` as it is
+    (specs/daily-review.md R2), else None. ``need_day`` adds ``day-missing``:
+    after the US read margin, no close for the day and no later bar."""
+    from pipeline.price_tape import previous_weekday
+
+    usable = [d for d, c in series if c is not None]
+    if not usable:
+        return "no-usable-close"
+    gap = next((d for d, c in series if c is None and d < day), None)
+    if gap is not None:
+        return f"gap:{gap.isoformat()}"
+    before = [d for d in usable if d < day]
+    if not before:
+        return "no-prior-close"
+    for earlier, later in zip(before, before[1:], strict=False):  # sessions jumped inside the history
+        if earlier < previous_weekday(previous_weekday(later)):  # one missing weekday is a holiday
+            missing = earlier + timedelta(days=1)
+            while missing.weekday() >= 5:
+                missing += timedelta(days=1)
+            return f"gap:{missing.isoformat()}"
+    if day in usable:
+        if before[-1] < previous_weekday(previous_weekday(day)):  # one missing weekday is a holiday
+            return f"stale:{before[-1].isoformat()}"
+    elif max(usable) < previous_weekday(day):
+        return f"stale:{max(usable).isoformat()}"
+    zone = ZoneInfo(_SESSION_CLOSE["us"][0])
+    if (need_day and day not in usable and not any(d > day for d, _c in series)
+            and now.astimezone(zone) >= datetime.combine(day, _SESSION_CLOSE["us"][2], tzinfo=zone)):
+        return "day-missing"
+    return None
+
+
+def _alpaca_split_closes(ticker: str, start: date, now: datetime) -> list[tuple[date, float]]:
+    """Alpaca SIP daily closes from ``start``, split-adjusted only — the
+    review's Yahoo basis, never the OHLCV fallback's split-and-dividend
+    default. Raises like the adapter (no keys: VendorNotConfiguredError)."""
+    from tradingagents.dataflows import alpaca_bars
+
+    frame = alpaca_bars.fetch_daily_ohlcv(ticker, datetime(start.year, start.month, start.day, tzinfo=timezone.utc),
+                                          now=now, adjustment=BENCHMARK_ADJUSTMENT)
+    return [(stamp.date(), float(close)) for stamp, close in zip(frame["Date"], frame["Close"], strict=True)]
+
+
+def _load_benchmark_cache(path: Path, ticker: str) -> tuple[list[tuple[date, float]] | None, str, str | None]:
+    """(bars, written_at, why not): the cached bars when the file is the
+    ticker's, split-adjusted, dated strictly upward and every close usable."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, "", "missing"
+    except (OSError, ValueError):
+        return None, "", "unreadable"
+    try:
+        if data.get("ticker") != ticker or data.get("adjustment") != BENCHMARK_ADJUSTMENT:
+            return None, "", "invalid"
+        bars = [(date.fromisoformat(str(d)), float(c)) for d, c in data["bars"]]
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None, "", "invalid"
+    if (not bars or not all(math.isfinite(c) and c > 0 for _d, c in bars)
+            or any(a[0] >= b[0] for a, b in zip(bars, bars[1:], strict=False))):
+        return None, "", "invalid"
+    return bars, str(data.get("written_at") or ""), None
+
+
+def _write_benchmark_cache(path: Path, ticker: str, series: list, source: str, now: datetime) -> None:
+    """Keep the bars of a series whose history had no problem, up to its
+    first unusable close: merged with the cached bars only when every shared
+    date agrees within BENCHMARK_AGREE, else they replace them. Atomic; a
+    failed write is a warning, never the review's."""
+    fresh: dict[date, float] = {}
+    for d, close in series:
+        if close is None:
+            break
+        fresh[d] = close
+    if not fresh:
+        return
+    old, _written, _why = _load_benchmark_cache(path, ticker)
+    merged = dict(fresh)
+    if old:
+        cached = dict(old)
+        shared = [d for d in fresh if d in cached]
+        if shared and all(abs(fresh[d] / cached[d] - 1) <= BENCHMARK_AGREE for d in shared):
+            merged = {**cached, **fresh}
+    newest = max(merged)
+    bars = [[d.isoformat(), merged[d]] for d in sorted(merged) if newest - d <= BENCHMARK_CACHE_KEEP]
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(path, json.dumps({"ticker": ticker, "adjustment": BENCHMARK_ADJUSTMENT, "source": source,
+                                       "written_at": now.astimezone(timezone.utc).isoformat(timespec="seconds"),
+                                       "bars": bars}) + "\n")
+    except OSError as exc:
+        logger.warning("daily review: benchmark cache not written (%s)", type(exc).__name__)
+
+
+def _read_benchmark(ticker: str, read, day: date, now: datetime, *, quote, deadline: float, monotonic,
+                    secondary=None, cache_path: Path | None = None, fill_close: bool = True) -> dict:
+    """The US benchmark's series for the review of ``day``: Yahoo (one more
+    read on an error or a history problem), then ``secondary`` (Alpaca's
+    split-only SIP bars), then the cache of the last complete read — the
+    first without a :func:`benchmark_problem` kept, else the best; sources are
+    never mixed. Each series gets the day's quote fill (one quote read for
+    all). Returns ``series`` (None: nothing read), ``filled``, ``unfilled``
+    (why the day close was not filled), ``failure`` and ``provenance`` (None
+    when Yahoo's first answer served without a problem)."""
+    memo: dict = {}
+
+    def quote_once(symbol):
+        if "answer" not in memo:
+            try:
+                memo["answer"] = (quote or _yahoo_quote)(symbol)
+            except Exception as exc:  # fill_day_close logs and records it
+                memo["answer"] = exc
+        if isinstance(memo["answer"], Exception):
+            raise memo["answer"]
+        return memo["answer"]
+
+    tried: dict[str, str | None] = {}  # source -> its problem (None: none) or why it was not read
+    best: dict | None = None
+
+    def consider(name: str, raw: list) -> str | None:
+        nonlocal best
+        series, filled, reasons = raw, False, {}
+        if fill_close:
+            series, filled = fill_day_close(ticker, raw, day, now, quote_once, reasons)
+        problem = benchmark_problem(series, day, now)
+        usable = [d for d, c in series if c is not None]
+        rank = (problem is None, day in usable, max(usable, default=date.min), -sum(c is None for _d, c in series))
+        if best is None or rank > best["rank"]:
+            best = {"rank": rank, "source": name, "raw": raw, "series": series, "filled": filled,
+                    "unfilled": reasons.get(ticker), "problem": problem}
+        tried[name] = problem
+        return problem
+
+    attempts = 0
+    for attempt in range(1, BENCHMARK_YAHOO_ATTEMPTS + 1):
+        if attempt > 1:
+            if monotonic() + BENCHMARK_RETRY_PAUSE_S > deadline:
+                break
+            _sleep(BENCHMARK_RETRY_PAUSE_S)
+        attempts = attempt
+        try:
+            raw = _final_closes(read(ticker), now)
+        except Exception as exc:
+            logger.warning("daily review: closes for %s unavailable (%s, read %d)", ticker, type(exc).__name__,
+                           attempt)
+            tried["yahoo"] = type(exc).__name__
+            continue
+        history = benchmark_problem(raw, day, now, need_day=False)
+        consider("yahoo", raw)
+        if history is None:
+            break
+        logger.warning("daily review: closes for %s unusable (%s, read %d)", ticker, history, attempt)
+    if (best is None or best["problem"] is not None) and secondary is not None:
+        if monotonic() > deadline:
+            tried["alpaca"] = "budget"
+        else:
+            try:
+                consider("alpaca", _final_closes(secondary(ticker, day - timedelta(days=BENCHMARK_HISTORY_DAYS),
+                                                           now), now))
+            except Exception as exc:
+                why = "no-keys" if type(exc).__name__ == "VendorNotConfiguredError" else type(exc).__name__
+                (logger.info if why == "no-keys" else logger.warning)(
+                    "daily review: Alpaca closes for %s unavailable (%s)", ticker, why)
+                tried["alpaca"] = why
+    cached_at = ""
+    if (best is None or best["problem"] is not None) and cache_path is not None:
+        bars, cached_at, why = _load_benchmark_cache(cache_path, ticker)
+        if bars is not None and day - bars[-1][0] > BENCHMARK_CACHE_MAX_AGE:
+            bars, why = None, f"stale:{bars[-1][0].isoformat()}"
+        if bars is None:
+            tried["cache"] = why
+        else:
+            consider("cache", _final_closes(bars, now))
+    if best is None or not any(c is not None for _d, c in best["series"]):  # nothing usable anywhere
+        return {"series": None, "filled": False, "unfilled": None,
+                "failure": tried.get("yahoo") or "no-usable-close",
+                "provenance": {"source": None, "adjustment": BENCHMARK_ADJUSTMENT, "yahoo_attempts": attempts,
+                               "through": None, "problem": None,
+                               "not_used": {k: v for k, v in tried.items() if v is not None}}}
+    source = best["source"]
+    if (source != "cache" and cache_path is not None
+            and benchmark_problem(best["raw"], day, now, need_day=False) is None):
+        _write_benchmark_cache(cache_path, ticker, best["raw"], source, now)
+    usable = [d for d, c in best["series"] if c is not None]
+    provenance = None
+    if source != "yahoo" or attempts > 1 or best["problem"] is not None:
+        provenance = {"source": source, "adjustment": BENCHMARK_ADJUSTMENT, "yahoo_attempts": attempts,
+                      "through": max(usable).isoformat() if usable else None, "problem": best["problem"],
+                      "not_used": {k: v for k, v in tried.items() if k != source and v is not None}}
+        if source == "cache":
+            provenance["cached_at"] = cached_at
+    return {"series": best["series"], "filled": best["filled"], "unfilled": best["unfilled"],
+            "failure": None, "provenance": provenance}
+
+
 def closes(tickers: set[str], fetch=None, budget_s: float = PRICE_BUDGET_S, *, first=(),
            stats: dict | None = None, day: date | None = None, quote=None,
-           now: datetime | None = None, fill: set[str] | None = None) -> dict[str, list[tuple[date, float]]]:
+           now: datetime | None = None, fill: set[str] | None = None, secondary=None,
+           benchmark_cache: Path | None = None) -> dict[str, list[tuple[date, float]]]:
     """ticker -> clean daily closes (the price tape's source); a ticker whose
     read fails is left out (never an empty series). ``first`` (in order) is
     read before the rest, so a spent budget skips the oldest names, never the
@@ -249,7 +503,10 @@ def closes(tickers: set[str], fetch=None, budget_s: float = PRICE_BUDGET_S, *, f
     quote-filled counts. With ``day``, a close Yahoo has not listed yet is
     filled from the quote after that market's close (fill_day_close) — for
     the ``fill`` names only when given (the benchmarks and the day's names:
-    one quote round trip each, from the shared budget)."""
+    one quote round trip each, from the shared budget). With ``day``, the US
+    benchmark is read by :func:`_read_benchmark` (``secondary``: Alpaca's
+    split-only closes; ``benchmark_cache``: the cache directory), and a
+    degraded read is described in ``stats["benchmark"]``."""
     import time as _time
 
     from pipeline import price_tape
@@ -258,28 +515,47 @@ def closes(tickers: set[str], fetch=None, budget_s: float = PRICE_BUDGET_S, *, f
     out, failed, skipped, filled = {}, 0, 0, []
     failed_names: dict[str, str] = {}  # ticker -> why its read failed
     unfilled: dict[str, str] = {}  # ticker -> why its missing day close was not filled
+    benchmark: dict[str, dict] = {}  # ticker -> how its degraded read was served
     now = now or datetime.now(timezone.utc)
     deadline = _time.monotonic() + budget_s
+    # Split-adjusted closes are right for returns: a split (SNDK 8:1,
+    # 2026-11-20) must not cost the review two months of a name.
+    read = fetch or (lambda t: price_tape.fetch_daily_closes(t, allow_splits=True))
     for i, ticker in enumerate(order):
         if _time.monotonic() > deadline:
             skipped = len(order) - i
             logger.warning("daily review: price budget spent — %d tickers skipped", skipped)
             break
-        try:
-            # Split-adjusted closes are right for returns: a split (SNDK 8:1,
-            # 2026-11-20) must not cost the review two months of a name.
-            bars = (fetch or (lambda t: price_tape.fetch_daily_closes(t, allow_splits=True)))(ticker)
-        except Exception as exc:
-            logger.warning("daily review: closes for %s unavailable (%s)", ticker, type(exc).__name__)
-            failed += 1
-            failed_names[ticker] = type(exc).__name__
-            continue
-        # An unusable close stays in place as None: a change never spans it.
-        series = [(d, c if c == c and c > 0 else None) for d, c in bars]
-        if day is not None and (fill is None or ticker in fill):
-            series, was_filled = fill_day_close(ticker, series, day, now, quote, unfilled)
-            if was_filled:
+        fill_close = day is not None and (fill is None or ticker in fill)
+        if day is not None and ticker == BENCHMARKS["us"]:
+            got = _read_benchmark(ticker, read, day, now, quote=quote, deadline=deadline, monotonic=_time.monotonic,
+                                  secondary=secondary, fill_close=fill_close,
+                                  cache_path=None if benchmark_cache is None else benchmark_cache / f"{ticker}.json")
+            if got["provenance"] is not None:
+                benchmark[ticker] = got["provenance"]
+            if got["series"] is None:
+                failed += 1
+                failed_names[ticker] = got["failure"]
+                continue
+            series = got["series"]
+            if got["filled"]:
                 filled.append(ticker)
+            if got["unfilled"]:
+                unfilled[ticker] = got["unfilled"]
+        else:
+            try:
+                bars = read(ticker)
+            except Exception as exc:
+                logger.warning("daily review: closes for %s unavailable (%s)", ticker, type(exc).__name__)
+                failed += 1
+                failed_names[ticker] = type(exc).__name__
+                continue
+            # An unusable close stays in place as None: a change never spans it.
+            series = [(d, c if c == c and c > 0 else None) for d, c in bars]
+            if fill_close:
+                series, was_filled = fill_day_close(ticker, series, day, now, quote, unfilled)
+                if was_filled:
+                    filled.append(ticker)
         if any(c is not None for _d, c in series):
             out[ticker] = series
             before = [c for d, c in series if day is not None and d < day]
@@ -292,6 +568,8 @@ def closes(tickers: set[str], fetch=None, budget_s: float = PRICE_BUDGET_S, *, f
     if stats is not None:
         stats.update(skipped=skipped, failed=failed, quote_filled=len(filled), quote_filled_tickers=sorted(filled),
                      failed_tickers=dict(sorted(failed_names.items())), unfilled=dict(sorted(unfilled.items())))
+        if benchmark:
+            stats["benchmark"] = benchmark
     return out
 
 
@@ -889,16 +1167,27 @@ def ohlcv_fallback_facts(day: date, path: str | None = None) -> dict | None:
             "failed": dict(sorted(failed_now.items()))}
 
 
-def history_prices(config: PipelineConfig, day: date, fetch=None, stats: dict | None = None) -> dict:
+def benchmark_cache_dir(config: PipelineConfig) -> Path:
+    """Where the US benchmark's last complete read is kept (R2)."""
+    return config.state_dir / "daily_review" / "benchmark"
+
+
+def history_prices(config: PipelineConfig, day: date, fetch=None, stats: dict | None = None, *,
+                   secondary=None) -> dict:
     """Closes for the benchmarks, the day's names, then the scoreboard
     window's, newest day first (a spent budget skips the oldest). Only the
-    benchmarks and the day's names get a late close filled from the quote."""
+    benchmarks and the day's names get a late close filled from the quote.
+    The US benchmark falls back to ``secondary`` — by default, for the
+    default read only, Alpaca's split-only closes — and to its cache."""
     fill = set(BENCHMARKS.values()).union(*_day_tickers(config, day).values())
     first: list[str] = list(BENCHMARKS.values())
     for back in range(60):
         for _session, names in sorted(_day_tickers(config, day - timedelta(days=back)).items(), reverse=True):
             first += sorted(names)
-    return closes(set(first), fetch, first=first, stats=stats, day=day, fill=fill)
+    if secondary is None and fetch is None:
+        secondary = _alpaca_split_closes
+    return closes(set(first), fetch, first=first, stats=stats, day=day, fill=fill, secondary=secondary,
+                  benchmark_cache=benchmark_cache_dir(config))
 
 
 def build_facts(config: PipelineConfig, day: date, *, prices: dict | None = None, broker=None,
@@ -922,6 +1211,8 @@ def build_facts(config: PipelineConfig, day: date, *, prices: dict | None = None
                                 "unfilled": price_stats.get("unfilled", {})}
         if price_stats.get("unpriced_tickers"):
             facts["price_reads"]["unpriced_tickers"] = price_stats["unpriced_tickers"]
+        if price_stats.get("benchmark"):  # a degraded SPY read: where it came from and up to when
+            facts["price_reads"]["benchmark"] = price_stats["benchmark"]
     fallback = ohlcv_fallback_facts(day)
     if fallback is not None:
         facts["ohlcv_fallback"] = fallback
@@ -1065,6 +1356,9 @@ fills 每笔带 order_kind：entry 为入场，stop 为止损单成交，target 
 other 为其他来源（如人工），unknown 为查不到；止损和止盈是计划内的成交，不是异常；
 failed_tickers / unfilled 列出读取失败和未能补价的股票及原因，提到行情缺失时引用它们；
 unpriced_tickers 是连续多次复盘都读不到任何行情的历史名单股票（多半已退市或被收购），不算读取失败，不要当作问题报告；
+benchmark 只在基准 SPY 不是 Yahoo 第一次读取就完整拿到时出现：source 为 yahoo（重读后拿到）、alpaca（Alpaca SIP 日线，
+只做拆股调整，与 Yahoo 口径一致）、cache（本地缓存的此前完整行情）或 null（都不可用），through 为最新一个收盘日，
+problem 为仍未解决的缺口，not_used 为没有采用的来源及原因；需要 through 之后 SPY 收盘的涨跌、超额和滚动统计是缺失（null），不是零，提到时要说明；
 ohlcv_fallback 是盘前分析时 Yahoo 日线不完整、改用 Alpaca 日线补数的记录：served 为已补上，
 not_newer 为 Alpaca 也没有更新的数据（沿用 Yahoo），failed 为补数失败（该股当天的分析可能出错或用了旧价），只有 failed 需要当作问题；
 A股/港股的基准（510300.SS、2800.HK）的 unfilled 原因是 no-session，或 quote-trade-date 且日期早于当天的，
@@ -1260,6 +1554,32 @@ def _trade_lines(facts: dict) -> list[str]:
     return lines
 
 
+_BENCHMARK_SOURCE = {"yahoo": "Yahoo", "alpaca": "Alpaca SIP 日线（仅拆股调整，与 Yahoo 口径一致）",
+                     "cache": "本地缓存的此前完整行情"}
+
+
+def benchmark_line(ticker: str, read: dict) -> str:
+    """The message line of a degraded benchmark read (R2): ℹ️ when a Yahoo
+    retry alone served it, else ⚠️."""
+    if not isinstance(read, dict):
+        return f"⚠️ 基准 {ticker} 行情来源不明"
+    tried = "、".join(f"{source}（{why}）" for source, why in (read.get("not_used") or {}).items())
+    source = read.get("source")
+    if source is None:
+        return f"⚠️ 基准 {ticker} 所有来源都不可用" + (f"：{tried}" if tried else "") + "，当天超额与滚动统计缺失"
+    text = f"基准 {ticker} 行情来自{_BENCHMARK_SOURCE.get(source, str(source))}"
+    if source == "yahoo" and int(read.get("yahoo_attempts") or 1) > 1:
+        text += f"（第 {read['yahoo_attempts']} 次读取）"
+    if source == "cache" and read.get("cached_at"):
+        text += f"（写于 {str(read['cached_at'])[:16].replace('T', ' ')} UTC）"
+    text += f"，收盘截至 {read.get('through') or '无'}"
+    if tried:
+        text += f"；未用：{tried}"
+    if read.get("problem"):
+        text += f"；仍不完整：{read['problem']}，之后的涨跌与超额缺失"
+    return ("ℹ️ " if source == "yahoo" and not read.get("problem") else "⚠️ ") + text
+
+
 def render(day: date, facts: dict, review: dict | None) -> str:
     """The Lark message (and the archived markdown body)."""
     lines = [f"🧭 每日复盘 · {day.isoformat()}"]
@@ -1282,6 +1602,8 @@ def render(day: date, facts: dict, review: dict | None) -> str:
     if reads.get("skipped") or reads.get("failed"):
         lines.append(f"⚠️ 行情读取不完整：跳过 {reads.get('skipped', 0)} 只、失败 {reads.get('failed', 0)} 只，相关涨跌与统计缺失"
                      + (f"；失败：{names(reads['failed_tickers'])}" if reads.get("failed_tickers") else ""))
+    for ticker, read in sorted((reads.get("benchmark") or {}).items()):
+        lines.append(benchmark_line(ticker, read))
     fallback = facts.get("ohlcv_fallback") or {}
     if fallback.get("served") or fallback.get("failed"):
         parts = []
