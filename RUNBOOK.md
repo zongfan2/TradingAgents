@@ -599,6 +599,29 @@ Read the report in this order:
 It replays each plan alone on daily bars, without portfolio caps, and one
 ticker's consecutive plans overlap. Never change a gate from it alone.
 
+## 7e. US earnings discovery (research only)
+
+specs/earnings-discovery.md. After the scheduled us morning slot, a second
+candidate pool is updated from the Yahoo earnings calendar, SEC 8-K item 2.02
+filings and the macro briefs, and a few lines are added to the us research
+digest. It places no order, changes no pool and calls no model.
+
+- On by default when `TRADINGAGENTS_SEC_USER_AGENT` is set; off with
+  `TRADINGAGENTS_US_EARNINGS_DISCOVERY=off`. Prices need the Alpaca keys;
+  without them the follow-up is marked failed and the list is still kept.
+- Only `orchestrator slot --session us` runs it (not `run` or `execute`). It
+  adds at most 120 s between the slot's end and the digest.
+- Preview with real sources, no model and no message (run from the repo root):
+
+      .venv/bin/python -m pipeline.earnings_discovery --state-dir /tmp/ed-preview
+
+- Full list: `<state_dir>/earnings_discovery/snapshots/<date>.json`. ★ in the
+  digest marks a breakout for review; it is not a buy signal.
+- `来源` shows each source. `SEC 缺 …` lists filing dates not read completely;
+  they are retried for 7 days. A `本次运行未完成` line means the run was cut off.
+- An unreadable `pool.json` stops the run and is left untouched: move it aside
+  to start a new pool (the dated snapshots keep the old lists).
+
 ## 7b. LLM provider ladder (Claude → OpenAI → DeepSeek)
 
 With `TRADINGAGENTS_LLM_ROUTING=ladder` (specs/llm-provider-ladder.md) the

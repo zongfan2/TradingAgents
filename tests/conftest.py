@@ -81,6 +81,18 @@ def _offline_news_feed(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _offline_earnings_calendar(monkeypatch):
+    """Tests are offline: the earnings discovery's yfinance calendar is never
+    reached (its SEC and Alpaca reads use the seams guarded above)."""
+    from pipeline import earnings_discovery
+
+    def offline(*args, **kwargs):
+        raise RuntimeError("earnings calendar is offline in tests")
+
+    monkeypatch.setattr(earnings_discovery, "_calendar_page", offline)
+
+
+@pytest.fixture(autouse=True)
 def _offline_digest_summaries(monkeypatch):
     """Tests are offline: the research digest's summary call never runs a
     model (a test that needs summaries injects its own ``_run_summary``)."""

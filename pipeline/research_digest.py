@@ -1223,6 +1223,16 @@ def build_digest(config: PipelineConfig, session: str, slot_date: date, now: dat
         lines += ["", f"未触发（{len(rest)}）"] + grouped(rest, SKIP_REASONS, "其他")
     if not tickers:
         lines.append("个股：无简报")
+    if session == "us":  # research-only, appended after the summary call (specs/earnings-discovery.md)
+        try:
+            from pipeline import earnings_discovery
+
+            found = earnings_discovery.digest_lines(config.state_dir, slot_date)
+        except Exception as exc:
+            logger.warning("research digest: earnings discovery unavailable (%s)", type(exc).__name__)
+            found = []
+        if found:
+            lines += ["", *found]
     return "\n".join(lines)
 
 

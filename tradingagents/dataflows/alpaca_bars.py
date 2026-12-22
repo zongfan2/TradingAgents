@@ -154,7 +154,13 @@ def fetch_daily_ohlcv(canonical: str, start: datetime, *, now: datetime | None =
                 raise
             _sleep(RETRY_PAUSE_S)
     data = getattr(result, "data", None) or {}
-    bars = data.get(symbol) or []
+    frame = _frame(data.get(symbol) or [])
+    if frame is None:
+        raise NoMarketDataError(canonical, symbol, "Alpaca returned no daily bars")
+    return frame
+
+
+def _frame(bars) -> pd.DataFrame | None:
     rows = [
         {
             "Date": pd.Timestamp(bar.timestamp.astimezone(_NEW_YORK).date()),
@@ -168,6 +174,72 @@ def fetch_daily_ohlcv(canonical: str, start: datetime, *, now: datetime | None =
         if bar.timestamp is not None and bar.close is not None
     ]
     if not rows:
-        raise NoMarketDataError(canonical, symbol, "Alpaca returned no daily bars")
+        return None
     frame = pd.DataFrame(rows).drop_duplicates(subset="Date", keep="last")
     return frame.sort_values("Date").reset_index(drop=True)
+
+
+#: Batch read bounds (specs/earnings-discovery.md): symbols per request,
+#: requests per call, and timeouts/5xx in a row before the rest is given up.
+BATCH_SYMBOLS = 100
+BATCH_MAX_REQUESTS = 40
+BATCH_MAX_OUTAGES = 2
+
+
+def fetch_daily_bars_batch(symbols: list[str], start: datetime, *, now: datetime | None = None,
+                           budget_s: float = 30.0) -> tuple[dict[str, pd.DataFrame], list[str]]:
+    """Split-only SIP daily bars for many symbols: ``(frames, unread)``.
+
+    Frames are keyed by the caller's symbols; ``unread`` lists the symbols
+    whose request failed or was never made (a symbol Alpaca simply has no
+    bars for is in neither). Symbols go in the given order. A rejected request
+    is split in two so one bad symbol does not cost its whole chunk. Never
+    raises for a request; raises ``VendorNotConfiguredError`` without keys.
+    """
+    api_key, secret = _keys()
+    if not api_key or not secret:
+        raise VendorNotConfiguredError("Alpaca keys are not set")
+
+    from alpaca.data.enums import Adjustment, DataFeed
+    from alpaca.data.requests import StockBarsRequest
+    from alpaca.data.timeframe import TimeFrame
+
+    end = (now or datetime.now(timezone.utc)) - SIP_DELAY
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=timezone.utc)
+    names = {alias: symbol for symbol in symbols if (alias := alpaca_symbol(symbol)) is not None}
+    aliases = list(names)
+    queue = [aliases[i:i + BATCH_SYMBOLS] for i in range(0, len(aliases), BATCH_SYMBOLS)]
+    frames: dict[str, pd.DataFrame] = {}
+    unread = [symbol for symbol in symbols if alpaca_symbol(symbol) is None]
+    deadline = time.monotonic() + budget_s
+    client = _bars_client(api_key, secret)
+    requests = outages = 0
+    while queue:
+        chunk = queue.pop(0)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or requests >= BATCH_MAX_REQUESTS or outages >= BATCH_MAX_OUTAGES:
+            unread += [names[alias] for alias in chunk]
+            continue
+        requests += 1
+        request = StockBarsRequest(symbol_or_symbols=chunk, timeframe=TimeFrame.Day, start=start,
+                                   end=end, adjustment=Adjustment.SPLIT, feed=DataFeed.SIP)
+        try:
+            result = _within_deadline(lambda request=request: client.get_stock_bars(request),
+                                      min(REQUEST_DEADLINE_S, remaining))
+        except Exception as exc:
+            if _transient(exc):
+                outages += 1
+            elif len(chunk) > 1:
+                half = len(chunk) // 2
+                queue[:0] = [chunk[:half], chunk[half:]]
+                continue
+            unread += [names[alias] for alias in chunk]
+            continue
+        outages = 0
+        data = getattr(result, "data", None) or {}
+        for alias in chunk:
+            frame = _frame(data.get(alias) or [])
+            if frame is not None:
+                frames[names[alias]] = frame
+    return frames, unread

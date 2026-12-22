@@ -548,6 +548,9 @@ REPEATED_ERROR_LOOKBACK_DAYS = 30
 REPEATED_ERROR_MAX_NAMED = 5
 #: How long a slot end waits for the research digest (lock + build + send).
 DIGEST_DEADLINE_S = 90.0
+#: How long a scheduled us slot end waits for the research-only earnings
+#: discovery before the digest (specs/earnings-discovery.md E4).
+DISCOVERY_DEADLINE_S = 120.0
 
 
 class LarkError(RuntimeError):
@@ -894,6 +897,8 @@ class Orchestrator:
         self._defer_execution = False
         #: run_slot's --only component (None: the slot sequence ran).
         self._only: str | None = None
+        #: Set by run_slot_if_due only: a manual run observes no new sources.
+        self.scheduled = False
         #: The execute job's pre-submit refresh counts (run_execution only).
         self._refresh_counts: dict[str, int] | None = None
         #: Step 2 was launched by this invocation (llm-cost R13: only then
@@ -1256,6 +1261,7 @@ class Orchestrator:
             from pipeline import research_digest
         except Exception as exc:  # a broken module: nothing can send it, nothing retries
             logger.warning("research digest failed: %s", type(exc).__name__)
+            self._discover_earnings()
             return
         if self.config.notifications_enabled and self.config.lark_trades_webhook_url:
             try:
@@ -1263,6 +1269,8 @@ class Orchestrator:
             except Exception as exc:  # still sent now, just without the retry mark
                 logger.warning("research digest not marked pending (%s) — sending without a retry",
                                type(exc).__name__)
+
+        self._discover_earnings()  # after the retry mark: a kill here still gets its digest
 
         def send() -> None:
             try:
@@ -1281,6 +1289,33 @@ class Orchestrator:
         if worker.is_alive():
             logger.warning("research digest not queued within %.0fs — the hourly watchdog retries it",
                            DIGEST_DEADLINE_S)
+
+    def _discover_earnings(self) -> None:
+        """specs/earnings-discovery.md: research only, on the scheduled us
+        slot after its lock is released; bounded, and never the slot's
+        failure."""
+        if not self.scheduled or self.session != "us":
+            return
+        try:
+            from pipeline import earnings_discovery
+
+            if not earnings_discovery.enabled():
+                return
+
+            def observe() -> None:
+                try:
+                    earnings_discovery.run(self.config.state_dir, self.config.macro_brief_dir,
+                                           self.config.pool_dir, slot_date=self.slot_date, now=self.clock())
+                except Exception as exc:
+                    logger.warning("earnings discovery failed: %s", type(exc).__name__)
+
+            worker = threading.Thread(target=observe, name="earnings-discovery", daemon=True)
+            worker.start()
+            worker.join(DISCOVERY_DEADLINE_S)
+            if worker.is_alive():
+                logger.warning("earnings discovery not finished within %.0fs — abandoned", DISCOVERY_DEADLINE_S)
+        except Exception as exc:
+            logger.warning("earnings discovery not started (%s)", type(exc).__name__)
 
     def _finalize(self) -> int:
         self._build_funnel()
@@ -2057,6 +2092,7 @@ def run_slot_if_due(
         notifier=notifier,
         clock=clock,
     )
+    orchestrator.scheduled = True
     try:
         return orchestrator.run_slot()
     except SlotLockHeld as exc:
