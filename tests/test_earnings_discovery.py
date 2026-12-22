@@ -638,35 +638,91 @@ def test_a_failing_issuer_rotates_behind_the_ones_not_yet_asked():
     assert all("accepted_at" in pool[f"S{i:02d}"]["disclosures"][0] for i in range(3))
 
 
-def test_old_entries_are_pruned_and_never_widen_the_price_window(monkeypatch):
+def accession(n):
+    return f"0000000001-26-{n:06d}"
+
+
+def test_old_entries_are_pruned_and_never_widen_the_price_window(tmp_path, monkeypatch):
     def ago(days):
         return (TODAY - timedelta(days=days)).isoformat()
 
-    def filing(adsh, days, status):
-        return {"adsh": adsh, "file_date": ago(days), "followup": {"status": status, "basis": "acceptance"}}
+    def filing(n, days, status):
+        return {"adsh": accession(n), "file_date": ago(days), "followup": {"status": status, "basis": "acceptance"}}
 
     pool = {"NVDA": {"cik": 1, "name": "Nvidia", "first_observed_at": "t0", "lookup_misses": 3,
-                     "leads": {ago(300): {"timing": "AMC"}}, "disclosures": [filing("old", 300, "done")],
+                     "leads": {ago(300): {"timing": "AMC"}}, "disclosures": [filing(1, 300, "done")],
                      "mentions": [{"brief": f"{ago(300)}.cn.md", "sha256": "x", "matched": "Nvidia"}]},
             "APP": {"cik": 2, "name": "AppLovin", "first_observed_at": "t0", "leads": {}, "mentions": [],
-                    "disclosures": [filing("settled", 30, "done"), filing("new", 1, "following")]}}
+                    "disclosures": [filing(2, 30, "done"), filing(3, 1, "following")]}}
     mention = {"symbol": "NVDA", "brief": f"{ago(0)}.cn.md", "sha256": "y", "matched": "Nvidia"}
     starts = []
     monkeypatch.setattr(alpaca_bars, "fetch_daily_bars_batch",
                         lambda symbols, start, **kwargs: starts.append(start.date()) or ({}, list(symbols)))
 
     ed.merge(pool, None, [], [], [mention], TODAY, "t", False)
+    ed._prune(tmp_path, pool, ago(ed.RETENTION_DAYS))
     ed.read_prices(pool, TODAY, NOW)
 
     nvda = pool["NVDA"]
     assert (nvda["leads"], nvda["disclosures"], [m["sha256"] for m in nvda["mentions"]]) == ({}, [], ["y"])
     assert nvda["first_observed_at"] == "t0" and "lookup_misses" not in nvda
-    assert [d["adsh"] for d in pool["APP"]["disclosures"]] == ["settled", "new"]
+    assert [d["adsh"] for d in pool["APP"]["disclosures"]] == [accession(2), accession(3)]
     assert starts == [TODAY - timedelta(days=1 + ed.PRICE_HISTORY_DAYS)]  # not from the settled one
 
     pool["APP"]["disclosures"][0]["followup"]["status"] = "following"  # still owed: it counts
     ed.read_prices(pool, TODAY, NOW)
     assert starts[-1] == TODAY - timedelta(days=30 + ed.PRICE_HISTORY_DAYS)
+
+
+def test_a_d10_no_snapshot_held_survives_pruning_in_the_archive(tmp_path, monkeypatch):
+    quotes(monkeypatch, {"SPY": series(price=500.0), "APP": series()})
+    friday, later = "0001751008-26-000001", "0001751008-26-000002"  # the second, filed 11-03
+    get = sec_get([hit(friday, file_date="2026-10-30"), hit(later, file_date="2026-11-03")])
+    for day in pd.bdate_range("2026-11-02", "2026-12-09"):  # past both filings' 35 days
+        run(tmp_path, get=get, prices=True, now=datetime(day.year, day.month, day.day, 13, tzinfo=timezone.utc))
+    root = ed.root_dir(tmp_path / "state")
+
+    listed = [c["disclosure"] for path in (root / "snapshots").glob("*.json")
+              for c in json.loads(path.read_text())["candidates"] if c["disclosure"]]
+    assert not any(isinstance(d.get("followup", {}).get("checkpoints", {}).get("D10"), float)
+                   for d in listed if d["adsh"] == friday)  # computed only after it had left
+    assert json.loads((root / "pool.json").read_text())["candidates"] == {}
+    for adsh in (friday, later):
+        record = json.loads((root / "disclosures" / f"{adsh}.APP.json").read_text())
+        assert (record["symbol"], record["cik"], record["disclosure"]["adsh"]) == ("APP", APPLOVIN, adsh)
+        assert isinstance(record["disclosure"]["followup"]["checkpoints"]["D10"], float)
+
+
+@pytest.mark.parametrize("existing", ['{"schema": 1}', "{broken", b"\xff", None])
+def test_a_disclosure_stays_until_its_archive_holds_it(tmp_path, monkeypatch, existing):
+    old = {"adsh": accession(1), "file_date": "2026-09-01"}
+    pool = {"APP": {"cik": 2, "name": "AppLovin", "leads": {}, "mentions": [], "disclosures": [old]}}
+    path = tmp_path / "disclosures" / f"{accession(1)}.APP.json"
+    write = ed.atomic_write
+    if existing is None:  # the write itself fails
+        def full(*args):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(ed, "atomic_write", full)
+    else:
+        path.parent.mkdir()
+        path.write_bytes(existing if isinstance(existing, bytes) else existing.encode())
+    before = path.read_bytes() if path.exists() else None
+
+    ed._prune(tmp_path, pool, "2026-10-01")
+
+    assert pool["APP"]["disclosures"] == [old]
+    assert (path.read_bytes() if path.exists() else None) == before
+    assert ed.read_prices(pool, TODAY, NOW)[2]["requested"] == 0  # awaiting archive, not followed
+
+    monkeypatch.setattr(ed, "atomic_write", write)
+    path.unlink(missing_ok=True)
+    crashed = json.loads(json.dumps(pool))  # pool.json as it was, had the run died after archiving
+    ed._prune(tmp_path, pool, "2026-10-01")
+    written = path.read_bytes()
+    ed._prune(tmp_path, crashed, "2026-10-01")
+
+    assert pool == crashed == {} and path.read_bytes() == written
 
 
 def test_a_publisher_citation_is_not_a_company_mention():

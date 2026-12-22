@@ -125,6 +125,10 @@ def _active_since(slot_date: date) -> str:
     return (slot_date - timedelta(days=ACTIVE_DAYS)).isoformat()
 
 
+def _retained_since(slot_date: date) -> str:
+    return (slot_date - timedelta(days=RETENTION_DAYS)).isoformat()
+
+
 def _fresh_since(slot_date: date) -> str:
     return (slot_date - timedelta(days=FRESH_DAYS)).isoformat()
 
@@ -624,13 +628,16 @@ def read_prices(pool: dict, slot_date: date, now: datetime) -> tuple[dict, dict,
         newest = max((d["file_date"] for d in row["disclosures"]), default="")
         return (not row["disclosures"], newest < _fresh_since(slot_date), not row["mentions"], upcoming, symbol)
 
-    since = _active_since(slot_date)
+    since, retained = _active_since(slot_date), _retained_since(slot_date)
+    # An entry past retention is only awaiting its archive: it is not followed.
+    live = {symbol: [d for d in row["disclosures"] if d["file_date"] >= retained] for symbol, row in pool.items()}
     wanted = [symbol for symbol, row in sorted(pool.items(), key=rank)
-              if not row["disclosures"] or any(_unsettled(d, since) for d in row["disclosures"])]
+              if any(_unsettled(d, since) for d in live[symbol])
+              or (not live[symbol] and (row["leads"] or row["mentions"]))]
     if not wanted:
         return {}, {}, {"status": "ok", "requested": 0, "priced": 0}
     # A settled record keeps its values without bars, so it never widens the read.
-    filed = [date.fromisoformat(d["file_date"]) for symbol in wanted for d in pool[symbol]["disclosures"]
+    filed = [date.fromisoformat(d["file_date"]) for symbol in wanted for d in live[symbol]
              if _unsettled(d, since)]
     start = datetime.combine(min([slot_date, *filed]) - timedelta(days=PRICE_HISTORY_DAYS), dtime(0),
                              tzinfo=timezone.utc)
@@ -816,17 +823,41 @@ def merge(pool: dict, companies: Companies | None, leads: list[dict], disclosure
         if all((m["brief"], m["sha256"]) != (item["brief"], item["sha256"]) for m in row["mentions"]):
             row["mentions"].append({**{k: item[k] for k in ("brief", "sha256", "matched")},
                                     "first_observed_at": observed})
-    _prune(pool, (slot_date - timedelta(days=RETENTION_DAYS)).isoformat())
     return len(unmapped)
 
 
-def _prune(pool: dict, cutoff: str) -> None:
-    """Drop every lead, disclosure and mention older than ``cutoff``, and rows
-    left empty. A kept row and entry keep their first observation; the dated
-    snapshots keep the history."""
+def _archive(root: Path, symbol: str, row: dict, disclosure: dict) -> bool:
+    """Write an aging disclosure once to ``disclosures/<accession>.<symbol>.json``;
+    True only when that file holds exactly this record."""
+    adsh = str(disclosure.get("adsh"))
+    if not (_ACCESSION_RE.fullmatch(adsh) and _SYMBOL_RE.fullmatch(symbol)):
+        logger.warning("earnings discovery: a disclosure without a safe archive name stays in the pool")
+        return False
+    path = root / "disclosures" / f"{adsh}.{symbol}.json"
+    content = _dump({"schema": 1, "symbol": symbol, "cik": row.get("cik"), "name": row.get("name"),
+                     "disclosure": disclosure})
+    try:
+        if not path.exists():
+            atomic_write(path, content)
+        elif path.read_text(encoding="utf-8") != content:
+            logger.warning("earnings discovery: archive %s differs and is not overwritten", path.name)
+            return False
+    except (OSError, ValueError) as exc:
+        logger.warning("earnings discovery: archive %s failed (%s)", path.name, type(exc).__name__)
+        return False
+    return True
+
+
+def _prune(root: Path, pool: dict, cutoff: str) -> None:
+    """Drop leads, mentions and disclosures older than ``cutoff``, and rows left
+    empty. Each disclosure, with its follow-up as last computed, is archived
+    first and stays in the pool while that fails. Leads and mentions are not
+    archived: only what a dated snapshot listed survives. Call under the writer
+    lock."""
     for symbol, row in list(pool.items()):
         row["leads"] = {d: v for d, v in row["leads"].items() if d >= cutoff}
-        row["disclosures"] = [d for d in row["disclosures"] if d["file_date"] >= cutoff]
+        row["disclosures"] = [d for d in row["disclosures"]
+                              if d["file_date"] >= cutoff or not _archive(root, symbol, row, d)]
         row["mentions"] = [m for m in row["mentions"] if m["brief"][:10] >= cutoff]
         if not row["disclosures"]:
             row.pop("lookup_misses", None)  # the next filing starts afresh
@@ -1087,6 +1118,7 @@ def _run_locked(root: Path, brief_dir: Path, pool_dir: Path, slot_date: date, no
     unmapped = merge(pool, companies, leads, disclosures, mentions, slot_date, observed,
                      calendar["status"] == "ok")
     calendar["unmapped"] = unmapped
+    _prune(root, pool, _retained_since(slot_date))
     # Bars first: liquidity orders the acceptance lookups, and the follow-up
     # needs the times they find.
     spy, found, price = read_prices(pool, slot_date, now) if prices else ({}, {}, {"status": "skipped"})

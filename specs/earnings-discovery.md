@@ -156,9 +156,21 @@ No candidate is capped out of the pool; only the digest shortlist is short.
 | File | Content |
 |---|---|
 | `pool.json` | the persistent candidate pool; leads, disclosures and mentions older than 35 days are dropped, and an emptied candidate leaves it |
+| `disclosures/<accession>.<symbol>.json` | each disclosure dropped for age, written once |
 | `snapshots/<date>.json` | the day's full list and coverage; a changed rerun archives the previous revision |
 | `reports/<date>.json` | the digest lines (read again on a digest retry) |
 | `sec_companies.json` | SEC ticker/CIK/name cache |
+
+**History.** A snapshot lists one disclosure per issuer, filed in the last 16
+days, so a D10 result (and the reversal it may set) can be computed after its
+filing has left the snapshots. Every disclosure dropped for age is therefore
+archived first, other filings by the same issuer included: issuer CIK and name,
+accession, filing date and link, first observation, acceptance time if found,
+and the follow-up as last computed. An archive file is never overwritten; if the
+write fails, or an existing file differs or is unreadable, the disclosure stays
+in `pool.json` and is retried, without widening the price read. Not retained:
+a follow-up never computed (it is archived unfinished), and leads, mentions and
+liquidity beyond what a dated snapshot listed.
 
 All writes are atomic and under a non-blocking lock. A rerun that read any of
 calendar, SEC, briefs, prices or the trading pool worse than the date's recorded
