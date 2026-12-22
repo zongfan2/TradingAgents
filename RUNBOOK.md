@@ -493,6 +493,8 @@ either log can show any of these lines:
   **not retried**: re-run the slot once fixed.
 - `research digest: macro brief unreadable` / `research digest: skipped a
   malformed funnel row` — that line or row only; the digest still goes out.
+- `research digest: earnings discovery unavailable` — the 财报发现 lines only
+  (§7e); the digest still goes out.
 - `research digest: Chinese summaries unavailable` — the one small model
   call failed or timed out (45 s); the digest goes out without the 要点 /
   per-name summary lines.
