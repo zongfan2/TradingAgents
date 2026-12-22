@@ -40,20 +40,31 @@ SUBDIR = "earnings_discovery"
 CALENDAR_DAYS = 7
 CALENDAR_PAGE = 100
 CALENDAR_MAX_PAGES = 20
-CALENDAR_BUDGET_S = 25.0
+CALENDAR_BUDGET_S = 20.0
 
 SEARCH_URL = "https://efts.sec.gov/LATEST/search-index"
 FILING_URL = "https://www.sec.gov/Archives/edgar/data/{cik}/{folder}/{accession}-index.htm"
 SEC_PAGE = 100
 SEC_MAX_PAGES_PER_DAY = 40
-SEC_BUDGET_S = 45.0
+SEC_BUDGET_S = 35.0
+#: The read budgets sum to less than the orchestrator's 120 s wait.
+COMPANIES_BUDGET_S = 10.0
+ACCEPT_BUDGET_S = 15.0
+ACCEPT_MAX_REQUESTS = 40
+ACCEPT_MAX_FAILURES = 2
+SESSION_OPEN = dtime(9, 30)
+FALLBACK_BASIS = "file-date-fallback"
+#: A filing this recent goes first (four days covers a weekend).
+FRESH_DAYS = 4
+#: Above this share of names without bars, the price read says so.
+MISSING_SHARE = 0.1
 #: Days re-read every run, and how far back an incomplete day is retried.
 SEC_OVERLAP_DAYS = 4
 SEC_LOOKBACK_DAYS = 7
 COMPANIES_CACHE_DAYS = 7
 
 BRIEF_DAYS = 3
-PRICE_BUDGET_S = 35.0
+PRICE_BUDGET_S = 30.0
 PRICE_HISTORY_DAYS = 45
 CHECKPOINTS = (1, 3, 5, 10)
 LIQUIDITY_USD = 20_000_000
@@ -106,6 +117,14 @@ def _bounded(call: Callable, seconds: float):
 
 def _read_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _active_since(slot_date: date) -> str:
+    return (slot_date - timedelta(days=ACTIVE_DAYS)).isoformat()
+
+
+def _fresh_since(slot_date: date) -> str:
+    return (slot_date - timedelta(days=FRESH_DAYS)).isoformat()
 
 
 def _dump(data) -> str:
@@ -473,11 +492,15 @@ def _excess(bars: dict, spy: dict, start: str, end: str) -> float:
     return (bars[end][0] / bars[start][0] - 1) - (spy[end][0] / spy[start][0] - 1)
 
 
+def _have(bars: dict, spy: dict, *days: str) -> bool:
+    return all(day in bars and day in spy for day in days)
+
+
 def _reaction(bars: dict, spy: dict, sessions: list[str], index: int) -> dict | None:
     """The reaction-day measures for session ``index``; None when a bar is
     missing."""
     prior = _prior(bars, sessions, index)
-    if prior is None or index < 1 or sessions[index] not in bars or sessions[index - 1] not in bars or prior[1] <= 0:
+    if prior is None or index < 1 or prior[1] <= 0 or not _have(bars, spy, sessions[index - 1], sessions[index]):
         return None
     dollar, volume = prior
     ratio = bars[sessions[index]][1] / volume
@@ -488,34 +511,71 @@ def _reaction(bars: dict, spy: dict, sessions: list[str], index: int) -> dict | 
             "breakout": liquid and ratio >= VOLUME_MULTIPLE and lead >= LEAD_OVER_SPY}
 
 
-def follow_up(disclosure: dict, leads: Mapping[str, dict], bars: dict, spy: dict) -> dict:
-    """The disclosure's follow-up record, extended from what was recorded
-    before: a fixed D1 stays fixed and a computed checkpoint is never erased."""
-    record = dict(disclosure.get("followup") or {})
-    sessions = sorted(spy)
-    filed = date.fromisoformat(disclosure["file_date"])
-    if "d1" not in record:
-        timing = next(((day, leads[day]["timing"]) for day in
-                       (filed.isoformat(), (filed - timedelta(days=1)).isoformat())
-                       if day in leads and leads[day].get("timing")), None)
+def _calendar_release(file_date: str, leads: Mapping[str, dict]) -> tuple[date, str] | None:
+    """(first day D1 may be, basis) from a calendar lead's timing on the filing
+    date or the day before."""
+    filed = date.fromisoformat(file_date)
+    for day in (filed, filed - timedelta(days=1)):
+        timing = (leads.get(day.isoformat()) or {}).get("timing")
         if timing:
-            day, when = timing
-            index = next((i for i, s in enumerate(sessions) if (s >= day if when == "BMO" else s > day)), None)
-            if index is None:
-                return {**record, "status": "pending"}
-            chosen, basis = _reaction(bars, spy, sessions, index), f"calendar-{when.lower()}"
-        else:
-            index = next((i for i, s in enumerate(sessions) if s >= disclosure["file_date"]), None)
-            if index is None or index + 1 >= len(sessions):
-                return {**record, "status": "pending"}
-            both = [_reaction(bars, spy, sessions, i) for i in (index, index + 1)]
-            if None in both:
-                return {**record, "status": "no-data"}
-            chosen = next((r for r in both if r["breakout"]), max(both, key=lambda r: r["volume_ratio"]))
-            basis = "volume-inferred"
-        if chosen is None:
-            return {**record, "status": "no-data"}
-        record.update(chosen, basis=basis)
+            return (day if timing == "BMO" else day + timedelta(days=1)), f"calendar-{timing.lower()}"
+    return None
+
+
+def _acceptance_release(accepted_at: datetime) -> date:
+    """First day whose 09:30 New York open comes after EDGAR accepted."""
+    if accepted_at.tzinfo is None:
+        raise ValueError("acceptance time needs a time zone")
+    local = accepted_at.astimezone(NEW_YORK)
+    return local.date() if local.time() < SESSION_OPEN else local.date() + timedelta(days=1)
+
+
+def _release(disclosure: dict, leads: Mapping[str, dict], accepted_at: datetime | None) -> tuple[date, str]:
+    """(first day D1 may be, basis), from release-time evidence only — never
+    from price or volume."""
+    calendar = _calendar_release(disclosure["file_date"], leads)
+    if accepted_at is None and disclosure.get("accepted_at"):
+        accepted_at = datetime.fromisoformat(disclosure["accepted_at"].replace("Z", "+00:00"))
+    if accepted_at is not None:
+        accepted = _acceptance_release(accepted_at)
+        # A filing cannot be accepted before its release was public.
+        if calendar is None or calendar[0] > accepted:
+            return accepted, "acceptance"
+    if calendar is not None:
+        return calendar
+    return date.fromisoformat(disclosure["file_date"]) + timedelta(days=1), FALLBACK_BASIS
+
+
+def _evidenced(basis: str | None) -> bool:
+    return basis == "acceptance" or str(basis).startswith("calendar-")
+
+
+def follow_up(disclosure: dict, leads: Mapping[str, dict], bars: dict, spy: dict,
+              accepted_at: datetime | None = None, sessions: list[str] | None = None) -> dict:
+    """The disclosure's follow-up record, extended from what was recorded
+    before: a computed checkpoint is never erased, and D1 moves only on better
+    release-time evidence (the earlier record is kept under ``revised_from``).
+
+    ``accepted_at`` (tz-aware) overrides the disclosure's own, for replays.
+    ``sessions`` is the session calendar; by default every date SPY or the
+    stock has a bar, so a bar SPY lacks is missing rather than a holiday."""
+    record = dict(disclosure.get("followup") or {})
+    sessions = sorted(set(spy) | set(bars)) if sessions is None else sessions
+    first, basis = _release(disclosure, leads, accepted_at)
+    index = next((i for i, s in enumerate(sessions) if s >= first.isoformat()), None)
+    better = "d1" in record and _evidenced(basis) and (
+        not _evidenced(record.get("basis"))
+        # acceptance shows the news was out before the recorded D1 opened
+        or (basis == "acceptance" and index is not None and sessions[index] < record["d1"]))
+    if "d1" not in record or better:
+        chosen = None if index is None else _reaction(bars, spy, sessions, index)
+        if chosen is not None:
+            fresh = {**chosen, "basis": basis}
+            if better:
+                fresh["revised_from"] = {k: record.get(k) for k in ("d1", "basis", "checkpoints")}
+            record = fresh
+        elif "d1" not in record:
+            return {**record, "status": "pending" if index is None else "no-data"}
     checkpoints = dict(record.get("checkpoints") or {})
     start = sessions.index(record["d1"]) if record["d1"] in sessions else None
     for n in CHECKPOINTS:
@@ -525,8 +585,8 @@ def follow_up(disclosure: dict, leads: Mapping[str, dict], bars: dict, spy: dict
         if start + n - 1 >= len(sessions):
             checkpoints[key] = "pending"
             continue
-        first, last = sessions[start - 1], sessions[start + n - 1]
-        checkpoints[key] = round(_excess(bars, spy, first, last), 4) if first in bars and last in bars else "missing"
+        before, last = sessions[start - 1], sessions[start + n - 1]
+        checkpoints[key] = round(_excess(bars, spy, before, last), 4) if _have(bars, spy, before, last) else "missing"
     record["checkpoints"] = checkpoints
     base = checkpoints.get("D1")
     record["reversal"] = bool(record.get("reversal")) or (isinstance(base, float) and any(
@@ -535,44 +595,162 @@ def follow_up(disclosure: dict, leads: Mapping[str, dict], bars: dict, spy: dict
     return record
 
 
-def price_candidates(pool: dict, slot_date: date, now: datetime) -> dict:
-    """Update liquidity and follow-ups in place; returns the price coverage."""
+def _unsettled(disclosure: dict, since: str) -> bool:
+    """Not yet followed to D10, or recent and still on a fallback day that
+    evidence may replace."""
+    record = disclosure.get("followup") or {}
+    return record.get("status") != "done" or (
+        disclosure["file_date"] >= since and not _evidenced(record.get("basis")))
+
+
+def read_prices(pool: dict, slot_date: date, now: datetime) -> tuple[dict, dict, dict]:
+    """``(spy bars, symbol -> bars, coverage)``; updates each priced row's
+    liquidity. A failed read returns no bars and leaves the pool as it was."""
     from tradingagents.dataflows.alpaca_bars import fetch_daily_bars_batch
 
     def rank(item: tuple[str, dict]) -> tuple:
         symbol, row = item
         upcoming = min((d for d in row["leads"] if d >= slot_date.isoformat()), default="9999")
-        return (not row["disclosures"], not row["mentions"], upcoming, symbol)
+        newest = max((d["file_date"] for d in row["disclosures"]), default="")
+        return (not row["disclosures"], newest < _fresh_since(slot_date), not row["mentions"], upcoming, symbol)
 
+    since = _active_since(slot_date)
     wanted = [symbol for symbol, row in sorted(pool.items(), key=rank)
-              if not row["disclosures"] or any((d.get("followup") or {}).get("status") != "done"
-                                               for d in row["disclosures"])]
+              if not row["disclosures"] or any(_unsettled(d, since) for d in row["disclosures"])]
     if not wanted:
-        return {"status": "ok", "requested": 0, "priced": 0}
+        return {}, {}, {"status": "ok", "requested": 0, "priced": 0}
     filed = [date.fromisoformat(d["file_date"]) for row in pool.values() for d in row["disclosures"]]
     start = datetime.combine(min([slot_date, *filed]) - timedelta(days=PRICE_HISTORY_DAYS), dtime(0),
                              tzinfo=timezone.utc)
     try:
         frames, unread = fetch_daily_bars_batch(["SPY", *wanted], start, now=now, budget_s=PRICE_BUDGET_S)
         spy = finished_bars(frames["SPY"], now)
+        if not spy:
+            raise ValueError("no SPY bars")
     except Exception as exc:  # quotes degrade the record, never erase it
         logger.warning("earnings discovery: prices unavailable (%s)", type(exc).__name__)
-        return {"status": "failed", "note": type(exc).__name__, "requested": len(wanted), "priced": 0}
-    sessions = sorted(spy)
-    priced = 0
-    for symbol in wanted:
-        if symbol not in frames:
-            continue
-        row = pool[symbol]
-        bars = finished_bars(frames[symbol], now)
-        priced += 1
+        return {}, {}, {"status": "failed", "note": type(exc).__name__, "requested": len(wanted), "priced": 0}
+    found = {symbol: finished_bars(frames[symbol], now) for symbol in wanted if symbol in frames}
+    found = {symbol: bars for symbol, bars in found.items() if bars}
+    sessions = _session_calendar(spy, found)
+    for symbol, bars in found.items():
         prior = _prior(bars, sessions, len(sessions))
         if prior is not None:
-            row["avg_dollar_volume"] = round(prior[0])
+            pool[symbol]["avg_dollar_volume"] = round(prior[0])
+    # "outage": the request failed or was never made; "unavailable": no bars.
+    outage = len({s for s in unread if s in set(wanted)} - set(found))
+    unavailable = len(wanted) - len(found) - outage
+    if outage:
+        status = "partial" if found else "failed"
+    else:
+        status = "unavailable" if unavailable > len(wanted) * MISSING_SHARE else "ok"
+    if status != "ok":
+        logger.warning("earnings discovery: priced %d of %d names (%d outage, %d without bars)",
+                       len(found), len(wanted), outage, unavailable)
+    return spy, found, {"status": status, "requested": len(wanted), "priced": len(found),
+                        "outage": outage, "unavailable": unavailable}
+
+
+def _session_calendar(spy: dict, found: Mapping[str, dict]) -> list[str]:
+    """Every date any series has a bar: a day SPY alone lacks is a session."""
+    return sorted(set(spy).union(*found.values()))
+
+
+def follow_all(pool: dict, spy: dict, found: Mapping[str, dict]) -> None:
+    """Extend the follow-up of every priced disclosure."""
+    sessions = _session_calendar(spy, found)
+    for symbol, bars in found.items():
+        row = pool[symbol]
         for disclosure in row["disclosures"]:
-            disclosure["followup"] = follow_up(disclosure, row["leads"], bars, spy)
-    status = "ok" if priced == len(wanted) else "partial"
-    return {"status": status, "requested": len(wanted), "priced": priced, "unread": len(unread)}
+            disclosure["followup"] = follow_up(disclosure, row["leads"], bars, spy, sessions=sessions)
+
+
+# ---------------------------------------------------------------------------
+# Acceptance times
+# ---------------------------------------------------------------------------
+
+
+def _acceptances(data: object, cik: int, now: datetime) -> dict[str, datetime]:
+    """accession -> acceptance instant of the issuer's 8-Ks, from its EDGAR
+    submissions. A naive or future stamp is left out; another CIK raises."""
+    if int(data["cik"]) != cik:  # type: ignore[index]
+        raise ValueError("submissions are for another CIK")
+    recent = data["filings"]["recent"]  # type: ignore[index]
+    out = {}
+    for accession, form, raw in zip(recent["accessionNumber"], recent["form"], recent["acceptanceDateTime"],
+                                    strict=True):
+        if form != "8-K":
+            continue
+        try:
+            stamp = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if stamp.tzinfo is not None and stamp <= now:
+            out[accession] = stamp.astimezone(timezone.utc)
+    return out
+
+
+def enrich_acceptance(pool: dict, slot_date: date, now: datetime, user_agent: str, get: news_feed.SecGet) -> dict:
+    """Look up EDGAR acceptance times for recent disclosures with no calendar
+    timing: one request per issuer, bounded in count and time, fresh and liquid
+    names first. Persists ``accepted_at``; returns the lookup coverage."""
+    pending: dict[str, list[dict]] = {}
+    for symbol, row in pool.items():
+        need = [d for d in row["disclosures"]
+                if d["file_date"] >= _active_since(slot_date) and not d.get("accepted_at")
+                and _calendar_release(d["file_date"], row["leads"]) is None]
+        if need and row.get("cik"):
+            pending[symbol] = need
+
+    def rank(symbol: str) -> tuple:
+        row = pool[symbol]
+        newest = max(d["file_date"] for d in pending[symbol])
+        volume = row.get("avg_dollar_volume") or 0
+        return (row.get("lookup_misses", 0), newest < _fresh_since(slot_date), volume < LIQUIDITY_USD,
+                not row["mentions"], -volume, symbol)
+
+    wanted = sum(map(len, pending.values()))
+    deadline = time.monotonic() + ACCEPT_BUDGET_S
+    requests = failures = answered = resolved = 0
+    for symbol in sorted(pending, key=rank):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or requests >= ACCEPT_MAX_REQUESTS or failures >= ACCEPT_MAX_FAILURES:
+            break
+        cik = pool[symbol]["cik"]
+        url = news_feed.SUBMISSIONS_URL.format(cik=cik)
+        requests += 1
+        try:
+            accepted = _acceptances(_bounded(lambda url=url: get(url, user_agent), remaining), cik, now)
+        except Exception as exc:
+            logger.warning("earnings discovery: acceptance lookup failed (%s)", type(exc).__name__)
+            failures += 1
+            continue
+        failures = 0
+        answered += 1
+        for disclosure in pending[symbol]:
+            stamp = accepted.get(disclosure["adsh"])
+            if stamp is None:
+                pool[symbol]["lookup_misses"] = pool[symbol].get("lookup_misses", 0) + 1
+                continue
+            disclosure["accepted_at"] = to_utc_iso(stamp)
+            disclosure["accepted_basis"] = "edgar-submissions"
+            resolved += 1
+    status = "ok" if resolved == wanted else "failed" if requests and not answered else "partial"
+    return {"status": status, "wanted": wanted, "resolved": resolved, "requests": requests}
+
+
+def timing_counts(pool: dict, slot_date: date) -> dict[str, int]:
+    """Recent disclosures' follow-ups by the evidence that dated D1."""
+    counts = {"calendar": 0, "acceptance": 0, "fallback": 0, "unfollowed": 0}
+    for row in pool.values():
+        for disclosure in row["disclosures"]:
+            if disclosure["file_date"] < _active_since(slot_date):
+                continue
+            basis = (disclosure.get("followup") or {}).get("basis")
+            key = ("unfollowed" if basis is None else "acceptance" if basis == "acceptance"
+                   else "calendar" if _evidenced(basis) else "fallback")
+            counts[key] += 1
+    return counts
 
 
 # ---------------------------------------------------------------------------
@@ -648,28 +826,29 @@ def trading_pool(pool_dir: Path, slot_date: date) -> set[str] | None:
 
 def prioritise(pool: dict, sics: Mapping[str, str], held: set[str] | None, slot_date: date) -> list[dict]:
     """The day's ordered candidate list, each with its tier and reasons."""
-    since = (slot_date - timedelta(days=ACTIVE_DAYS)).isoformat()
+    since = _active_since(slot_date)
     horizon = (slot_date + timedelta(days=CALENDAR_DAYS)).isoformat()
     active = {s: sorted((d for d in row["disclosures"] if d["file_date"] >= since),
                         key=lambda d: (d["file_date"], d["adsh"])) for s, row in pool.items()}
-
-    def broke_out(symbol: str) -> bool:
-        return any((d.get("followup") or {}).get("breakout") for d in active[symbol])
+    # An issuer's several filings reconcile to one: the latest that broke out,
+    # else the latest, so a tier-1 name shows the breakout that ranks it.
+    breakouts = {s: [d for d in rows if (d.get("followup") or {}).get("breakout")] for s, rows in active.items()}
 
     leaders: dict[str, str] = {}
-    for symbol in sorted(pool):
+    for symbol in sorted((s for s in pool if breakouts[s]),
+                         key=lambda s: (-date.fromisoformat(breakouts[s][-1]["file_date"]).toordinal(), s)):
         sic = sics.get(str(pool[symbol].get("cik")))
-        if sic and broke_out(symbol):
+        if sic:
             leaders.setdefault(sic, symbol)
     out = []
     for symbol, row in pool.items():
-        latest = active[symbol][-1] if active[symbol] else None
+        latest = (breakouts[symbol] or active[symbol] or [None])[-1]
         upcoming = min((d for d in row["leads"] if slot_date.isoformat() <= d <= horizon), default=None)
         recent = [m for m in row["mentions"]
                   if m["brief"][:10] >= (slot_date - timedelta(days=ACTIVE_DAYS)).isoformat()]
         peer = None if latest else leaders.get(sics.get(str(row.get("cik"))) or "")
         if latest:
-            tier = 1 if broke_out(symbol) else 2
+            tier = 1 if breakouts[symbol] else 2
         elif peer and (upcoming or recent):
             tier = 3
         elif recent:
@@ -685,7 +864,15 @@ def prioritise(pool: dict, sics: Mapping[str, str], held: set[str] | None, slot_
                     "in_trading_pool": None if held is None else symbol in held,
                     "upcoming": upcoming, "avg_dollar_volume": row.get("avg_dollar_volume"),
                     "disclosure": latest, "mentions": recent, "first_observed_at": row["first_observed_at"]})
-    out.sort(key=lambda c: (c["tier"], bool(c["in_trading_pool"]), -(c["avg_dollar_volume"] or -1), c["symbol"]))
+    fresh = _fresh_since(slot_date)
+
+    def order(c: dict) -> tuple:
+        filed = c["disclosure"]["file_date"] if c["disclosure"] else ""
+        return (c["tier"], filed < fresh, bool(c["in_trading_pool"]),
+                -date.fromisoformat(filed).toordinal() if filed else 0,
+                -(c["avg_dollar_volume"] or -1), c["symbol"])
+
+    out.sort(key=order)
     return out
 
 
@@ -700,10 +887,20 @@ def _move(candidate: dict) -> str:
     moves = " ".join(f"{k} {v * 100:+.1f}%" for k, v in sorted(
         (follow.get("checkpoints") or {}).items(), key=lambda kv: int(kv[0][1:])) if isinstance(v, float))
     marks = ("突破" if follow.get("breakout") else "") + ("反转" if follow.get("reversal") else "")
-    return " ".join(part for part in (candidate["symbol"], marks, moves) if part)
+    symbol = candidate["symbol"] + ("†" if follow.get("basis") == FALLBACK_BASIS else "")
+    return " ".join(part for part in (symbol, marks, moves) if part)
 
 
-_STATUS_WORDS = {"ok": "正常", "partial": "不完整", "failed": "失败", "empty": "无数据", "skipped": "未运行"}
+_STATUS_WORDS = {"ok": "正常", "partial": "不完整", "failed": "失败", "empty": "无数据", "skipped": "未运行",
+                 "unavailable": "缺数据"}
+
+
+def _source(coverage: dict, key: str, name: str) -> str:
+    read = coverage[key]
+    text = f"{name} {_STATUS_WORDS.get(read['status'], '未知')}"
+    if key == "prices" and read.get("requested") and read["status"] != "ok":
+        text += f" {read['priced']}/{read['requested']}"
+    return text
 
 
 def digest_text(candidates: list[dict], coverage: dict) -> list[str]:
@@ -717,7 +914,9 @@ def digest_text(candidates: list[dict], coverage: dict) -> list[str]:
         isinstance(v, float) for v in ((c["disclosure"].get("followup") or {}).get("checkpoints") or {}).values())]
     followed.sort(key=lambda c: not (c["tier"] == 1 or c["disclosure"]["followup"].get("reversal")))
     if followed:
-        lines.append("• 相对 SPY 跟踪（★突破仅供复核）：" + "；".join(_move(c) for c in followed[:4]))
+        moves = [_move(c) for c in followed[:4]]
+        legend = "★突破仅供复核" + ("；†发布时点未知，按申报次日" if any("†" in m for m in moves) else "")
+        lines.append(f"• 相对 SPY 跟踪（{legend}）：" + "；".join(moves))
     others = [c for c in candidates if c["tier"] in (3, 4)]
     if others:
         lines.append(f"• 同行/简报提及 {len(others)} 只：{_shortlist(others)}")
@@ -731,10 +930,12 @@ def digest_text(candidates: list[dict], coverage: dict) -> list[str]:
         lines.append(f"• 交易股票池未覆盖 {len(missed)} 只：{_shortlist(missed)}")
     sec = coverage["sec"]
     holes = sorted({d[5:10] for d in [*sec.get("incomplete_dates", []), *sec.get("gap_dates", [])]})
+    fallback = (coverage.get("timing") or {}).get("fallback")
     lines.append("• 来源：" + " · ".join(
-        f"{name} {_STATUS_WORDS.get(coverage[key]['status'], '未知')}"
+        _source(coverage, key, name)
         for key, name in (("calendar", "日历"), ("sec", "SEC"), ("briefs", "简报"), ("prices", "行情")))
-        + (f"（SEC 缺 {'、'.join(holes[:6])}）" if holes else ""))
+        + (f"（SEC 缺 {'、'.join(holes[:6])}）" if holes else "")
+        + (f"（时点未知按申报次日 {fallback} 条）" if fallback else ""))
     return [line[:DIGEST_LINE_CHARS] for line in lines[:DIGEST_MAX_LINES]]
 
 
@@ -786,6 +987,19 @@ def run(state_dir: str | Path, brief_dir: str | Path, pool_dir: str | Path, *, s
                            sec_get or news_feed.default_sec_get, prices)
 
 
+_STATUS_RANK = {"ok": 3, "partial": 2, "unavailable": 2, "empty": 1}  # anything else: 0
+
+
+def _worse(coverage: dict, previous: dict | None) -> list[str]:
+    """The sources this run read worse than the day's recorded one."""
+    before = (previous or {}).get("coverage") or {}
+
+    def rank(record: dict, key: str) -> int:
+        return _STATUS_RANK.get((record.get(key) or {}).get("status"), 0)
+
+    return [key for key in ("calendar", "sec", "briefs", "prices", "pool") if rank(coverage, key) < rank(before, key)]
+
+
 def _run_locked(root: Path, brief_dir: Path, pool_dir: Path, slot_date: date, now: datetime,
                 user_agent: str, get: news_feed.SecGet, prices: bool) -> dict:
     observed = to_utc_iso(now)
@@ -805,7 +1019,7 @@ def _run_locked(root: Path, brief_dir: Path, pool_dir: Path, slot_date: date, no
     briefs = {"status": "failed", "briefs": 0, "mentions": 0}
     companies = None
     try:
-        companies = _bounded(lambda: load_companies(root, user_agent, now, get), 25.0)
+        companies = _bounded(lambda: load_companies(root, user_agent, now, get), COMPANIES_BUDGET_S)
     except Exception as exc:
         logger.warning("earnings discovery: SEC ticker map unavailable (%s)", type(exc).__name__)
     if companies is not None:
@@ -822,22 +1036,37 @@ def _run_locked(root: Path, brief_dir: Path, pool_dir: Path, slot_date: date, no
     unmapped = merge(pool, companies, leads, disclosures, mentions, slot_date, observed,
                      calendar["status"] == "ok")
     calendar["unmapped"] = unmapped
-    price = price_candidates(pool, slot_date, now) if prices else {"status": "skipped"}
-    coverage = {"calendar": calendar, "sec": sec, "briefs": briefs, "prices": price}
-    candidates = prioritise(pool, sics, trading_pool(pool_dir, slot_date), slot_date)
+    # Bars first: liquidity orders the acceptance lookups, and the follow-up
+    # needs the times they find.
+    spy, found, price = read_prices(pool, slot_date, now) if prices else ({}, {}, {"status": "skipped"})
+    try:
+        lookup = enrich_acceptance(pool, slot_date, now, user_agent, get)
+    except Exception as exc:
+        logger.warning("earnings discovery: acceptance lookups failed (%s)", type(exc).__name__)
+        lookup = {"status": "failed"}
+    follow_all(pool, spy, found)
+    held = trading_pool(pool_dir, slot_date)
+    coverage = {"calendar": calendar, "sec": sec, "briefs": briefs, "prices": price,
+                "timing": {**lookup, **timing_counts(pool, slot_date)},
+                "pool": {"status": "failed" if held is None else "ok"}}
+    candidates = prioritise(pool, sics, held, slot_date)
     snapshot = {"schema": 1, "slot_date": slot_date.isoformat(), "observed_at": observed,
                 "coverage": coverage, "candidates": candidates}
 
     atomic_write(root / "pool.json", _dump({"schema": 1, "candidates": pool, "sec_days": done, "sics": sics}))
     path = root / "snapshots" / f"{slot_date.isoformat()}.json"
-    answered = calendar["status"] in ("ok", "partial") or sec["status"] in ("ok", "partial")
-    if path.exists() and not answered:
-        logger.warning("earnings discovery: no source answered — the earlier snapshot and report are kept")
-        return snapshot
     previous = None
     if path.exists():
         with contextlib.suppress(OSError, ValueError):
             previous = _read_json(path)
+    worse = _worse(coverage, previous)
+    if worse:
+        # pool.json keeps what this run did see; the day's record stays whole.
+        logger.warning("earnings discovery: %s read worse than before — the earlier snapshot and report are kept",
+                       ", ".join(worse))
+        _write_report(root, slot_date, previous["observed_at"],
+                      digest_text(previous["candidates"], previous["coverage"]))
+        return snapshot
     if previous is None or {**previous, "observed_at": observed} != json.loads(_dump(snapshot)):
         if path.exists():
             archive_existing(path, str((previous or {}).get("observed_at") or observed))
@@ -848,15 +1077,16 @@ def _run_locked(root: Path, brief_dir: Path, pool_dir: Path, slot_date: date, no
 
 def main(argv: list[str] | None = None) -> int:
     """Manual preview into an isolated state dir: no model, no message."""
-    import tradingagents  # noqa: F401 — loads .env, like the other entrypoints
     from pipeline.config import load_config
+    from pipeline.orchestrator import _load_repo_dotenv
 
-    parser =argparse.ArgumentParser(description=main.__doc__)
+    parser = argparse.ArgumentParser(description=main.__doc__)
     parser.add_argument("--state-dir", required=True, type=Path, help="isolated directory, not the live state")
     parser.add_argument("--brief-dir", type=Path, help="macro briefs (default: configured)")
     parser.add_argument("--pool-dir", type=Path, help="trading pools (default: configured)")
     parser.add_argument("--no-prices", action="store_true", help="skip the Alpaca read")
     args = parser.parse_args(argv)
+    _load_repo_dotenv()  # keys and the SEC agent, as the orchestrator reads them
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     config = load_config()
     state = args.state_dir.expanduser().resolve()

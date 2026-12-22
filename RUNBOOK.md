@@ -613,10 +613,18 @@ digest. It places no order, changes no pool and calls no model.
   without them the follow-up is marked failed and the list is still kept.
 - Only `orchestrator slot --session us` runs it (not `run` or `execute`). It
   adds at most 120 s between the slot's end and the digest.
-- Preview with real sources, no model and no message (run from the repo root):
+- Preview with real sources, no model and no message (run from the repo root;
+  keys and the SEC agent are read from its `.env`):
 
       .venv/bin/python -m pipeline.earnings_discovery --state-dir /tmp/ed-preview
 
+- `†` / `时点未知按申报次日 N 条`: no release-time evidence, so D1 is the session
+  after the filing date and may be later than the real reaction. The EDGAR
+  acceptance lookup is retried on later runs and corrects it.
+- `行情 … priced/requested`: 不完整 or 失败 is a request outage; 缺数据 means
+  Alpaca has no bars for over 10 % of the names.
+- A same-day rerun that reads any source worse than before keeps the earlier
+  snapshot and report.
 - Full list: `<state_dir>/earnings_discovery/snapshots/<date>.json`. ★ in the
   digest marks a breakout for review; it is not a buy signal.
 - `来源` shows each source. `SEC 缺 …` lists filing dates not read completely;

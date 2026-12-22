@@ -36,11 +36,25 @@ def hit(adsh, cik=APPLOVIN, ticker="APP", items=("2.02", "9.01"), form="8-K", fi
         "sics": [sic], "display_names": [f"Name  ({ticker})  (CIK {cik:010d})"]}}
 
 
-def sec_get(hits=(), fail_days=(), tickers=TICKERS, page=100):
+def submissions(cik, *filings):
+    """EDGAR submissions with ``(accession, form, acceptanceDateTime)`` rows."""
+    return {"cik": f"{cik:010d}", "filings": {"recent": {
+        "accessionNumber": [f[0] for f in filings], "form": [f[1] for f in filings],
+        "acceptanceDateTime": [f[2] for f in filings]}}}
+
+
+def sec_get(hits=(), fail_days=(), tickers=TICKERS, page=100, filed=None, asked=None):
     def get(url, agent):
         assert agent == AGENT
         if url == news_feed.COMPANY_TICKERS_URL:
             return tickers
+        if url.startswith("https://data.sec.gov/submissions/"):
+            cik = int(url.rsplit("CIK", 1)[1].split(".")[0])
+            if asked is not None:
+                asked.append(cik)
+            if cik not in (filed or {}):
+                raise ConnectionError("down")
+            return filed[cik]
         query = {k: v[0] for k, v in parse_qs(urlsplit(url).query).items()}
         assert query["forms"] == "8-K" and query["startdt"] == query["enddt"]
         if query["startdt"] in fail_days:
@@ -246,16 +260,77 @@ def test_breakout_day_counts_and_reversal():
     assert outage["checkpoints"] == later["checkpoints"]
 
 
-def test_unknown_timing_waits_for_both_sessions_and_keeps_non_breakouts():
-    disclosure = {"file_date": "2026-11-04"}
-    bars = series({"2026-11-05": (1.02, 1.5)})
-    spy = series(price=500.0)
+#: APP's shape: a strong, loud day before the announcement and the real
+#: reaction the day after it.
+DOUBLE = {"2026-11-04": (1.09, 3.0), "2026-11-05": (1.3545, 5.12)}
+ACCEPTED = datetime(2026, 11, 4, 21, 8, 17, tzinfo=timezone.utc)  # 16:08 New York
 
+
+def test_acceptance_after_the_close_picks_the_next_session_not_the_earlier_breakout():
+    record = ed.follow_up({"file_date": "2026-11-04"}, {}, series(DOUBLE), series(price=500.0), accepted_at=ACCEPTED)
+
+    assert (record["d1"], record["basis"], record["breakout"]) == ("2026-11-05", "acceptance", True)
+    assert (record["volume_ratio"] > 2, record["checkpoints"]["D1"]) == (True, pytest.approx(0.3545))
+
+
+@pytest.mark.parametrize("stamp,d1", [
+    ("2026-11-04T12:00:00+00:00", "2026-11-04"),  # 07:00 New York, before the open
+    ("2026-11-04T14:30:00+00:00", "2026-11-05"),  # 09:30: no longer opens after it
+    ("2026-11-04T17:00:00+00:00", "2026-11-05"),  # during the session
+    ("2026-11-07T12:00:00+00:00", "2026-11-09"),  # a Saturday
+])
+def test_d1_is_the_first_session_opening_after_acceptance(stamp, d1):
+    record = ed.follow_up({"file_date": "2026-11-04", "accepted_at": stamp}, {}, series(), series(price=500.0))
+
+    assert (record["d1"], record["basis"]) == (d1, "acceptance")
+
+
+def test_unknown_timing_falls_back_to_the_session_after_the_filing_date():
+    disclosure = {"file_date": "2026-11-04"}
+    bars, spy = series(DOUBLE), series(price=500.0)
+
+    # However strong the filing day was, it is not chosen, early or late.
     assert ed.follow_up(disclosure, {}, upto(bars, "2026-11-04"), upto(spy, "2026-11-04")) == {"status": "pending"}
     record = ed.follow_up(disclosure, {}, bars, spy)
 
-    assert (record["d1"], record["basis"], record["breakout"]) == ("2026-11-05", "volume-inferred", False)
-    assert record["status"] == "done"
+    assert (record["d1"], record["basis"], record["status"]) == ("2026-11-05", "file-date-fallback", "done")
+    with pytest.raises(ValueError, match="time zone"):
+        ed.follow_up(disclosure, {}, bars, spy, accepted_at=datetime(2026, 11, 4, 16, 8))
+
+
+def test_better_evidence_revises_a_fallback_and_keeps_what_it_replaces():
+    disclosure = {"file_date": "2026-11-04"}
+    bars, spy = series(DOUBLE), series(price=500.0)
+    fallback = {**disclosure, "followup": ed.follow_up(disclosure, {}, bars, spy)}
+    premarket = datetime(2026, 11, 4, 12, 0, tzinfo=timezone.utc)
+
+    blind = ed.follow_up(fallback, {}, {}, spy, accepted_at=premarket)
+    assert (blind["d1"], blind["basis"]) == ("2026-11-05", "file-date-fallback")
+    revised = ed.follow_up(fallback, {}, bars, spy, accepted_at=premarket)
+
+    assert (revised["d1"], revised["basis"]) == ("2026-11-04", "acceptance")
+    assert (revised["revised_from"]["d1"], revised["revised_from"]["basis"]) == ("2026-11-05", "file-date-fallback")
+    assert ed.follow_up({**disclosure, "followup": revised}, {}, bars, spy)["d1"] == "2026-11-04"
+
+
+def test_acceptance_overrules_only_a_calendar_it_contradicts():
+    bars, spy = series(), series(price=500.0)
+    disclosure = {"file_date": "2026-11-04"}
+    bmo, amc = {"2026-11-04": {"timing": "BMO"}}, {"2026-11-04": {"timing": "AMC"}}
+
+    # An 8-K filed late in the day does not move a pre-market release.
+    assert ed.follow_up(disclosure, bmo, bars, spy, accepted_at=ACCEPTED)["basis"] == "calendar-bmo"
+    early = datetime(2026, 11, 4, 12, 0, tzinfo=timezone.utc)
+    record = ed.follow_up(disclosure, amc, bars, spy, accepted_at=early)
+    assert (record["d1"], record["basis"]) == ("2026-11-04", "acceptance")
+
+
+def test_a_bar_spy_lacks_is_missing_not_a_holiday():
+    disclosure = {"file_date": "2026-11-04", "accepted_at": "2026-11-04T21:08:17Z"}
+
+    record = ed.follow_up(disclosure, {}, series(DOUBLE), series(price=500.0, skip={"2026-11-05"}))
+
+    assert record == {"status": "no-data"}  # never moved on to 11-06
 
 
 def test_liquidity_and_missing_bars_are_conservative():
@@ -315,6 +390,144 @@ def test_a_quote_outage_degrades_without_erasing(tmp_path):
 
     assert snapshot["coverage"]["prices"]["status"] == "failed"
     assert "APP" in by_symbol(snapshot)
+
+
+LATER = datetime(2026, 11, 7, 13, 0, tzinfo=timezone.utc)  # a Saturday morning
+FIRST = "0001751008-26-000068"
+
+
+def quotes(monkeypatch, data, unread=()):
+    """``fetch_daily_bars_batch`` over fixture series."""
+    def batch(symbols, start, **kwargs):
+        frames = {s: pd.DataFrame([(pd.Timestamp(d), c, v) for d, (c, v) in data[s].items()],
+                                  columns=["Date", "Close", "Volume"]) for s in symbols if s in data}
+        return frames, [s for s in symbols if s in unread]
+
+    monkeypatch.setattr(alpaca_bars, "fetch_daily_bars_batch", batch)
+
+
+def test_a_run_looks_up_acceptance_and_persists_it(tmp_path, monkeypatch):
+    quotes(monkeypatch, {"SPY": series(price=500.0), "APP": series(DOUBLE)})
+    filed = {APPLOVIN: submissions(APPLOVIN, (FIRST, "8-K", "2026-11-04T21:08:17.000Z"))}
+    asked = []
+
+    snapshot = run(tmp_path, get=sec_get([hit(FIRST)], filed=filed, asked=asked), prices=True, now=LATER)
+    again = run(tmp_path, get=sec_get([hit(FIRST)], asked=asked), prices=True, now=LATER + timedelta(hours=1))
+
+    assert asked == [APPLOVIN]  # known now: not asked again
+    for disclosure in (by_symbol(snapshot)["APP"]["disclosure"], by_symbol(again)["APP"]["disclosure"]):
+        assert disclosure["accepted_at"] == "2026-11-04T21:08:17Z"
+        assert disclosure["accepted_basis"] == "edgar-submissions"
+        assert (disclosure["followup"]["d1"], disclosure["followup"]["basis"]) == ("2026-11-05", "acceptance")
+    assert snapshot["coverage"]["timing"] == {"status": "ok", "wanted": 1, "resolved": 1, "requests": 1,
+                                              "calendar": 0, "acceptance": 1, "fallback": 0, "unfollowed": 0}
+
+
+def test_a_failed_lookup_is_labelled_fallback_and_retried(tmp_path, monkeypatch):
+    quotes(monkeypatch, {"SPY": series(price=500.0), "APP": series(DOUBLE)})
+
+    snapshot = run(tmp_path, get=sec_get([hit(FIRST)]), prices=True, now=LATER)
+
+    assert by_symbol(snapshot)["APP"]["disclosure"]["followup"]["basis"] == "file-date-fallback"
+    assert snapshot["coverage"]["timing"]["status"] == "failed"
+    text = "\n".join(ed.digest_lines(tmp_path / "state", LATER.date()))
+    assert "APP†" in text and "时点未知按申报次日 1 条" in text
+
+    filed = {APPLOVIN: submissions(APPLOVIN, (FIRST, "8-K", "2026-11-04T12:00:00.000Z"))}
+    later = run(tmp_path, get=sec_get([hit(FIRST)], filed=filed), prices=True, now=LATER + timedelta(hours=1))
+
+    followup = by_symbol(later)["APP"]["disclosure"]["followup"]
+    assert (followup["d1"], followup["revised_from"]["d1"]) == ("2026-11-04", "2026-11-05")
+
+
+@pytest.mark.parametrize("payload", [
+    submissions(APPLOVIN + 1, (FIRST, "8-K", "2026-11-04T21:08:17Z")),  # another CIK
+    submissions(APPLOVIN, ("0001751008-26-000069", "8-K", "2026-11-04T21:08:17Z")),
+    submissions(APPLOVIN, (FIRST, "8-K/A", "2026-11-04T21:08:17Z")),
+    submissions(APPLOVIN, (FIRST, "8-K", "2026-11-04T16:08:17")),  # no time zone
+    submissions(APPLOVIN, (FIRST, "8-K", "2026-11-08T21:08:17Z")),  # the future
+])
+def test_an_acceptance_is_taken_only_from_an_exact_past_match(payload):
+    pool = {"APP": {"cik": APPLOVIN, "leads": {}, "mentions": [],
+                    "disclosures": [{"adsh": FIRST, "file_date": "2026-11-04"}]}}
+
+    coverage = ed.enrich_acceptance(pool, LATER.date(), LATER, AGENT, lambda url, agent: payload)
+
+    assert coverage["resolved"] == 0 and "accepted_at" not in pool["APP"]["disclosures"][0]
+
+
+def lookup_pool(count, **extra):
+    return {f"S{i:02d}": {"cik": 100 + i, "leads": {}, "mentions": [], "avg_dollar_volume": i * 1_000_000,
+                          "disclosures": [{"adsh": "a", "file_date": "2026-11-04"}], **extra} for i in range(count)}
+
+
+def test_lookups_are_capped_ordered_and_stop_on_an_outage(monkeypatch):
+    asked = []
+
+    def answer(url, agent):
+        asked.append(int(url.rsplit("CIK", 1)[1].split(".")[0]))
+        return submissions(asked[-1])
+
+    coverage = ed.enrich_acceptance(lookup_pool(50), LATER.date(), LATER, AGENT, answer)
+    assert (coverage["requests"], coverage["status"]) == (ed.ACCEPT_MAX_REQUESTS, "partial")
+    assert asked[:2] == [149, 148]  # liquid and largest first
+
+    def down(url, agent):
+        raise ConnectionError("down")
+
+    assert ed.enrich_acceptance(lookup_pool(50), LATER.date(), LATER, AGENT, down)["requests"] == 2
+    monkeypatch.setattr(ed, "ACCEPT_BUDGET_S", 0.0)
+    assert ed.enrich_acceptance(lookup_pool(5), LATER.date(), LATER, AGENT, answer)["requests"] == 0
+
+
+def test_a_calendar_timed_disclosure_is_not_looked_up():
+    pool = lookup_pool(1, leads={"2026-11-04": {"timing": "AMC"}})
+
+    assert ed.enrich_acceptance(pool, LATER.date(), LATER, AGENT, None)["wanted"] == 0
+
+
+@pytest.mark.parametrize("unread,status", [((), "unavailable"), (("BBB",), "partial")])
+def test_missing_prices_are_counted_by_cause(tmp_path, monkeypatch, unread, status):
+    calendar(monkeypatch, [[s, s, pd.Timestamp("2026-11-06"), "AMC"] for s in ("AAA", "BBB")])
+    quotes(monkeypatch, {"SPY": series(price=500.0), "AAA": series()}, unread=unread)
+
+    prices = run(tmp_path, prices=True)["coverage"]["prices"]
+
+    assert (prices["status"], prices["priced"], prices["requested"]) == (status, 1, 2)
+    assert (prices["outage"], prices["unavailable"]) == ((1, 0) if unread else (0, 1))
+    assert "1/2" in ed.digest_lines(tmp_path / "state", TODAY)[-1]
+
+
+def test_a_worse_rerun_keeps_the_days_record(tmp_path, monkeypatch):
+    quotes(monkeypatch, {"SPY": series(price=500.0), "APP": series()})
+    run(tmp_path, get=sec_get([hit(FIRST)]), prices=True)
+    path = ed.root_dir(tmp_path / "state") / "snapshots" / "2026-11-05.json"
+    before, lines = path.read_text(), ed.digest_lines(tmp_path / "state", TODAY)
+    quotes(monkeypatch, {})  # prices gone, everything else answers
+
+    worse = run(tmp_path, get=sec_get([hit(FIRST), hit("0000000010-26-000001", 10, "AAA")]), prices=True,
+                now=NOW + timedelta(hours=1))
+
+    assert worse["coverage"]["prices"]["status"] == "failed"
+    assert path.read_text() == before and ed.digest_lines(tmp_path / "state", TODAY) == lines
+    pool = json.loads((ed.root_dir(tmp_path / "state") / "pool.json").read_text())
+    assert "AAA" in pool["candidates"]  # what it did see is not lost
+
+
+def test_duplicate_filings_rank_on_the_one_that_broke_out_and_fresh_leaders_lead():
+    companies = ed.Companies({10: ("Alpha", ["AAA"]), 11: ("Beta", ["BBB"])})
+    pool = {}
+    items = [{"symbol": s, "adsh": a, "file_date": d, "url": "u"}
+             for s, a, d in (("AAA", "a1", "2026-10-26"), ("BBB", "b1", "2026-11-03"), ("BBB", "b2", "2026-11-04"))]
+    ed.merge(pool, companies, [], items, [], TODAY, "t", True)
+    for symbol in pool:
+        pool[symbol]["disclosures"][0]["followup"] = {"breakout": True}
+    pool["AAA"]["avg_dollar_volume"] = 1e10
+
+    ranked = ed.prioritise(pool, {}, set(), TODAY)
+
+    assert [(c["symbol"], c["tier"]) for c in ranked] == [("BBB", 1), ("AAA", 1)]
+    assert ranked[0]["disclosure"]["adsh"] == "b1"
 
 
 def test_priority_peers_and_missed_names(tmp_path, monkeypatch):
@@ -417,5 +630,9 @@ def test_the_scheduled_entry_marks_itself(tmp_path, monkeypatch):
 def test_the_preview_refuses_the_live_state_dir(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("TRADINGAGENTS_STATE_DIR", str(tmp_path / "live"))
 
+    loaded = []
+    monkeypatch.setattr(orchestrator, "_load_repo_dotenv", lambda: loaded.append(True))  # never the real .env
+
     assert ed.main(["--state-dir", str(tmp_path / "live" / "x")]) == 2
+    assert loaded == [True]
     assert "outside the live state dir" in capsys.readouterr().err

@@ -57,14 +57,26 @@ Micron, …). Bare upper-case words never match. URLs are ignored.
 ## Prices and follow-up
 
 Daily SIP split-only bars through the Alpaca adapter (100 symbols per request,
-bounded requests and time), disclosed names first. Only finished sessions (a
-session finishes at 16:30 New York). SPY's bars are the session calendar.
+bounded requests and time), fresh disclosures first. Only finished sessions (a
+session finishes at 16:30 New York). The session calendar is every date any
+fetched series has a bar, so a day SPY alone lacks is `missing`, not a holiday.
 
 - Liquidity: mean close × volume of the 20 sessions before, ≥ $20 M.
-- Reaction day (D1): from a calendar lead's timing (BMO ⇒ that session, AMC ⇒
-  the next). Unknown timing waits for both the filing date's session and the
-  next, takes the first that meets the breakout rule, else the higher volume
-  ratio (`volume-inferred`).
+- Reaction day (D1) comes from release-time evidence only; price and volume
+  never choose it. A missing bar on that day is `no-data`, never a later day.
+  1. `calendar-bmo` / `calendar-amc`: a lead's timing on the filing date or the
+     day before (BMO ⇒ that session, AMC ⇒ the next).
+  2. `acceptance`: the first session whose 09:30 New York open is after EDGAR
+     accepted the 8-K. It also overrules a calendar timing that would put D1
+     later (a filing cannot precede its own release becoming public).
+  3. `file-date-fallback`: the first session strictly after `file_date`.
+     Labelled in the record (`basis`), the digest (`†` and a count) and
+     `coverage.timing`.
+- D1 moves only on better evidence: a fallback record is recomputed when a
+  calendar or acceptance time is known and its bars exist; an acceptance time
+  may also move a later calendar D1 earlier. The replaced D1, basis and
+  checkpoints stay under `revised_from`.
+- Replays may pass a tz-aware acceptance time to `follow_up(accepted_at=…)`.
 - Breakout (a review mark, never an order or a filter): liquid, D1 volume ≥ 2×
   the 20-session mean, and D1 return − SPY's ≥ 5 points.
 - Follow-up D1, D3, D5, D10: return from the close before D1 to the Dn close,
@@ -72,12 +84,33 @@ session finishes at 16:30 New York). SPY's bars are the session calendar.
   value is kept through later outages. A sign change against D1 marks
   `reversal`. Non-breakouts are followed the same way.
 
+## Acceptance lookup
+
+For disclosures filed in the last 16 days with no calendar timing and no stored
+time: EDGAR submissions (`news_feed.SUBMISSIONS_URL`, the same paced GET), one
+request per issuer. Taken only when the response's CIK and the accession match
+exactly, the form is `8-K`, and `acceptanceDateTime` carries a time zone (a
+literal `Z` is UTC) and is not in the future. At most 40 requests and 15 s per
+run, stopping after 2 consecutive failures. Order: fewest earlier misses, filed
+within 4 days, liquid, named in a brief, larger dollar volume. Stored on the
+disclosure as `accepted_at` with `accepted_basis: edgar-submissions`; a name
+not reached is retried next run, on the fallback day until then.
+
+## Price coverage
+
+`coverage.prices` gives `requested`, `priced`, `outage` (request failed or never
+made) and `unavailable` (no bars). Status: `partial` (some outage), `failed`
+(nothing priced because of one, or no SPY), `unavailable` (no outage, over 10 %
+without bars), else `ok`. The digest shows priced/requested when not `ok`.
+
 ## Priority (deterministic)
 
 Tier 1 disclosed with a breakout; 2 other disclosed; 3 sector peer (same SEC SIC
 code as a tier-1 name, not itself disclosed, with a lead or a mention); 4 brief
-mention; 5 upcoming.
-Within a tier: not in the trading pool first, then liquidity, then symbol.
+mention; 5 upcoming. A name with several recent filings shows the latest that
+broke out, else the latest, so tier 1 refers to the matching filing.
+Within a tier: filed within 4 days first, then not in the trading pool, newer
+filing, liquidity, symbol. The most recent breakout is its sector's leader.
 No candidate is capped out of the pool; only the digest shortlist is short.
 
 ## State (`<state_dir>/earnings_discovery/`)
@@ -89,21 +122,34 @@ No candidate is capped out of the pool; only the digest shortlist is short.
 | `reports/<date>.json` | the digest lines (read again on a digest retry) |
 | `sec_companies.json` | SEC ticker/CIK/name cache |
 
-All writes are atomic and under a non-blocking lock. A run in which neither the
-calendar nor SEC answered keeps the date's existing snapshot and report. An
-unreadable `pool.json` stops the run and is left as it is.
+All writes are atomic and under a non-blocking lock. A rerun that read any of
+calendar, SEC, briefs, prices or the trading pool worse than the date's recorded
+snapshot keeps that snapshot and its report; `pool.json` still keeps what the
+rerun did see, and the next day's run shows it. An unreadable `pool.json` stops
+the run and is left as it is.
+
+The read budgets (calendar 20 s, tickers 10 s, SEC search 35 s, prices 30 s,
+acceptance 15 s) sum to under the hook's 120 s.
 
 ## Preview
 
     python -m pipeline.earnings_discovery --state-dir /tmp/ed-preview
 
 Real sources, isolated state (the live state dir is refused), no model, no
-message. Briefs and pool are read from the configured directories.
+message. Keys and the SEC agent come from the environment or the code's
+repo-root `.env` (`orchestrator._load_repo_dotenv`; a worktree has its own root).
+Briefs and pool are read from the configured directories.
 
 ## Known limits
 
-- EDGAR gives no release time here: inferred reaction days can be wrong, and an
-  8-K filed a day or more after the release measures the wrong session.
+- Acceptance bounds the release from above: an 8-K filed well after the press
+  release dates D1 late, and a fallback D1 can fall after the real reaction.
+- Calendar timing is Yahoo's; where it exists no acceptance time is looked up,
+  so a wrong timing goes unnoticed.
+- `acceptanceDateTime` is read as literal UTC. `news_feed` distrusts the zone
+  and keeps the later of two readings; a New York time labelled `Z` would move
+  D1 one session early for filings accepted about 09:30–14:30.
+- A session absent from every fetched series cannot be told from a holiday.
 - Companies that announce without item 2.02, and foreign filers (6-K), are not
   seen as disclosures.
 - Name matching is conservative and will miss single-word names outside the
