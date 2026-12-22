@@ -75,6 +75,8 @@ RETENTION_DAYS = 35
 #: A disclosure this recent is listed in the digest (D10 is about 14 days).
 ACTIVE_DAYS = 16
 DIGEST_NAMES = 8
+DIGEST_FOLLOWED = 4
+DIGEST_HOLES = 6
 DIGEST_LINE_CHARS = 220
 DIGEST_MAX_LINES = 8
 
@@ -375,7 +377,9 @@ def fetch_disclosures(slot_date: date, user_agent: str, companies: Companies, do
 
 _SUFFIXES = {"inc", "incorporated", "corp", "corporation", "co", "company", "ltd", "limited", "plc", "llc", "lp",
              "holdings", "holding", "group", "sa", "nv", "ag", "se", "the", "&", "and"}
-_GENERIC = {"global", "industrial", "national", "american", "united", "states", "energy", "capital", "financial",
+# "s&p": a brief's "S&P Global" is nearly always the publisher of a PMI or a
+# rating, not the company; SPGI still matches by cashtag or exchange tag.
+_GENERIC = {"s&p", "global", "industrial", "national", "american", "united", "states", "energy", "capital", "financial",
             "first", "new", "technology", "technologies", "resources", "international", "general", "growth",
             "value", "income", "trust", "fund", "gold", "oil", "gas", "power", "digital", "data", "core", "main",
             "street", "central", "bank", "services", "solutions", "systems", "bancorp", "market", "markets",
@@ -625,7 +629,9 @@ def read_prices(pool: dict, slot_date: date, now: datetime) -> tuple[dict, dict,
               if not row["disclosures"] or any(_unsettled(d, since) for d in row["disclosures"])]
     if not wanted:
         return {}, {}, {"status": "ok", "requested": 0, "priced": 0}
-    filed = [date.fromisoformat(d["file_date"]) for row in pool.values() for d in row["disclosures"]]
+    # A settled record keeps its values without bars, so it never widens the read.
+    filed = [date.fromisoformat(d["file_date"]) for symbol in wanted for d in pool[symbol]["disclosures"]
+             if _unsettled(d, since)]
     start = datetime.combine(min([slot_date, *filed]) - timedelta(days=PRICE_HISTORY_DAYS), dtime(0),
                              tzinfo=timezone.utc)
     try:
@@ -730,6 +736,8 @@ def enrich_acceptance(pool: dict, slot_date: date, now: datetime, user_agent: st
         except Exception as exc:
             logger.warning("earnings discovery: acceptance lookup failed (%s)", type(exc).__name__)
             failures += 1
+            # An issuer's own bad data must not hold the front of the queue.
+            pool[symbol]["lookup_misses"] = pool[symbol].get("lookup_misses", 0) + 1
             continue
         failures = 0
         answered += 1
@@ -808,15 +816,22 @@ def merge(pool: dict, companies: Companies | None, leads: list[dict], disclosure
         if all((m["brief"], m["sha256"]) != (item["brief"], item["sha256"]) for m in row["mentions"]):
             row["mentions"].append({**{k: item[k] for k in ("brief", "sha256", "matched")},
                                     "first_observed_at": observed})
-    cutoff = (slot_date - timedelta(days=RETENTION_DAYS)).isoformat()
-    for symbol in [s for s, row in pool.items() if _last_activity(row) < cutoff]:
-        del pool[symbol]
+    _prune(pool, (slot_date - timedelta(days=RETENTION_DAYS)).isoformat())
     return len(unmapped)
 
 
-def _last_activity(row: dict) -> str:
-    return max([*row["leads"], *(d["file_date"] for d in row["disclosures"]),
-                *(m["brief"][:10] for m in row["mentions"])], default="")
+def _prune(pool: dict, cutoff: str) -> None:
+    """Drop every lead, disclosure and mention older than ``cutoff``, and rows
+    left empty. A kept row and entry keep their first observation; the dated
+    snapshots keep the history."""
+    for symbol, row in list(pool.items()):
+        row["leads"] = {d: v for d, v in row["leads"].items() if d >= cutoff}
+        row["disclosures"] = [d for d in row["disclosures"] if d["file_date"] >= cutoff]
+        row["mentions"] = [m for m in row["mentions"] if m["brief"][:10] >= cutoff]
+        if not row["disclosures"]:
+            row.pop("lookup_misses", None)  # the next filing starts afresh
+        if not (row["leads"] or row["disclosures"] or row["mentions"]):
+            del pool[symbol]
 
 
 def trading_pool(pool_dir: Path, slot_date: date) -> tuple[set[str] | None, dict]:
@@ -918,11 +933,11 @@ def _source(coverage: dict, key: str, name: str) -> str:
     return text
 
 
-def _whole_items(prefix: Callable[[list[str]], str], items: list[str]) -> str:
-    """``prefix`` + as many whole items as the line holds: a number is never
-    cut; a ``等`` marks the ones left out."""
+def _whole_items(prefix: Callable[[list[str]], str], items: list[str], limit: int) -> str:
+    """``prefix`` + up to ``limit`` whole items, as many as the line holds: a
+    number is never cut; a ``等`` marks any left out."""
     kept: list[str] = []
-    for item in items:
+    for item in items[:limit]:
         if len(prefix([*kept, item]) + "；".join([*kept, item]) + " 等") > DIGEST_LINE_CHARS:
             break
         kept.append(item)
@@ -944,7 +959,7 @@ def digest_text(candidates: list[dict], coverage: dict) -> list[str]:
             legend = "★突破仅供复核" + ("；†发布时点未知，按申报次日" if any("†" in m for m in moves) else "")
             return f"• 相对 SPY 跟踪（{legend}）："
 
-        lines.append(_whole_items(head, [_move(c) for c in followed[:4]]))
+        lines.append(_whole_items(head, [_move(c) for c in followed], DIGEST_FOLLOWED))
     others = [c for c in candidates if c["tier"] in (3, 4)]
     if others:
         lines.append(f"• 同行/简报提及 {len(others)} 只：{_shortlist(others)}")
@@ -961,12 +976,16 @@ def digest_text(candidates: list[dict], coverage: dict) -> list[str]:
     elif old:
         lines.append(f"• 交易股票池{old}非当日，遗漏比较仅供参考")
     sec = coverage["sec"]
-    holes = sorted({d[5:10] for d in [*sec.get("incomplete_dates", []), *sec.get("gap_dates", [])]})
+    # Sorted as full dates, so the latest stay latest across a new year.
+    holes = sorted({*sec.get("incomplete_dates", []), *sec.get("gap_dates", [])})
+    missing = "、".join(d[5:10] for d in holes[-DIGEST_HOLES:])
+    if len(holes) > DIGEST_HOLES:
+        missing = f"{len(holes)} 天，仅列最近 {DIGEST_HOLES} 天：{missing}"
     fallback = (coverage.get("timing") or {}).get("fallback")
     lines.append("• 来源：" + " · ".join(
         _source(coverage, key, name)
         for key, name in (("calendar", "日历"), ("sec", "SEC"), ("briefs", "简报"), ("prices", "行情")))
-        + (f"（SEC 缺 {'、'.join(holes[:6])}）" if holes else "")
+        + (f"（SEC 缺 {missing}）" if holes else "")
         + (f"（时点未知按申报次日 {fallback} 条）" if fallback else ""))
     return [line[:DIGEST_LINE_CHARS] for line in lines[:DIGEST_MAX_LINES]]
 

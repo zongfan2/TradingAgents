@@ -60,7 +60,9 @@ several listings uses the first plain one in SEC's order.
 Brief mentions match only: `$TICK`, `(NASDAQ: TICK)`/`(NYSE: TICK)`, a unique
 company name of two or more words with at least one non-generic word, a single
 internally capitalised word (`AppLovin`), or a short alias list (Nvidia,
-Micron, …). Bare upper-case words never match. URLs are ignored.
+Micron, …). Bare upper-case words never match. URLs are ignored. `S&P Global`
+is not matched by name: in a brief it is the publisher of a PMI or a rating;
+`$SPGI` and `(NYSE: SPGI)` still match.
 
 ## Prices and follow-up
 
@@ -68,6 +70,8 @@ Daily SIP split-only bars through the Alpaca adapter (100 symbols per request,
 bounded requests and time), fresh disclosures first. Only finished sessions (a
 session finishes at 16:30 New York). The session calendar is every date any
 fetched series has a bar, so a day SPY alone lacks is `missing`, not a holiday.
+The read starts 45 days before the oldest filing still being followed (or before
+the slot date), so a settled record, which keeps its values, never widens it.
 
 - Liquidity: mean close × volume of the 20 sessions before, ≥ $20 M.
 - Reaction day (D1) comes from release-time evidence only; price and volume
@@ -100,7 +104,9 @@ request per issuer. Taken only when the response's CIK and the accession match
 exactly, the form is `8-K`, and `acceptanceDateTime` carries a time zone (a
 literal `Z` is UTC) and is not in the future. At most 40 requests and 15 s per
 run, stopping after 2 consecutive failures. Order: fewest earlier misses, filed
-within 4 days, liquid, named in a brief, larger dollar volume. Stored on the
+within 4 days, liquid, named in a brief, larger dollar volume. A miss is a
+failed request or a response without the accession, so an issuer that always
+fails rotates behind those not yet tried. Stored on the
 disclosure as `accepted_at` with `accepted_basis: edgar-submissions`; a name
 not reached is retried next run, on the fallback day until then.
 
@@ -124,8 +130,10 @@ says which day it is. Older or unreadable is `failed`: no comparison.
 
 ## Digest
 
-Lines are at most 220 characters. The follow-up line holds whole names only
-(`等` marks omitted ones), so a percentage is never cut.
+Lines are at most 220 characters. The follow-up line holds up to four whole
+names (`等` marks omitted ones), so a percentage is never cut. The source line
+lists the six most recent SEC holes and gives the total when there are more;
+`coverage` keeps every date.
 
 The us digest is built under a per-slot, non-blocking claim
 (`trade_notify/research_claims/`): the slot holds it from before the retry mark,
@@ -147,7 +155,7 @@ No candidate is capped out of the pool; only the digest shortlist is short.
 
 | File | Content |
 |---|---|
-| `pool.json` | the persistent candidate pool; candidates idle > 35 days leave it |
+| `pool.json` | the persistent candidate pool; leads, disclosures and mentions older than 35 days are dropped, and an emptied candidate leaves it |
 | `snapshots/<date>.json` | the day's full list and coverage; a changed rerun archives the previous revision |
 | `reports/<date>.json` | the digest lines (read again on a digest retry) |
 | `sec_companies.json` | SEC ticker/CIK/name cache |
@@ -188,7 +196,17 @@ the installed releases. No code is copied.
   `news_feed.default_sec_get`.
 
 None of these was checked for EDGAR's full-text search (`efts.sec.gov`); its
-response shape rests on a live sample, so a changed shape fails into coverage.
+response shape rests on live reads, so a changed shape fails into coverage.
+
+Source contracts, as observed on real responses (reported by the maintainer; the
+tests use fixtures):
+
+- EDGAR full-text search, 2026-10-12 to 11-20: 8997 hits, of which 3636 carried
+  item `2.02` (`items` is a list of strings) and 3536 of those mapped to a
+  symbol. On 11-04 APP was number 59 of the day.
+- yfinance 1.5.2 earnings calendar: indexed by `Symbol`; columns include
+  `Company`, `Event Start Date` (time-zone aware, UTC) and `Timing` (`BMO`,
+  `AMC`, `TAS`; only the first two are used).
 
 ## Known limits
 

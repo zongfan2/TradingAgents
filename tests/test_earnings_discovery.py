@@ -235,6 +235,22 @@ def test_a_long_follow_up_line_keeps_whole_names_only():
     assert all(part.endswith("D1 +12.3% D3 -23.4% D5 +34.6% D10 -45.7%") for part in shown)
 
 
+def test_the_digest_marks_every_name_and_date_it_leaves_out():
+    candidates = [{"symbol": f"AA{c}", "tier": 1, "in_trading_pool": True,
+                   "disclosure": {"followup": {"checkpoints": {"D1": 0.01}}}} for c in "ABCDEF"]
+    read = {"status": "ok"}
+    dates = ["2026-12-24", "2026-12-28", "2026-12-29", "2026-12-30", "2026-12-31",
+             "2027-01-04", "2027-01-05", "2027-01-06"]
+    sec = {"status": "partial", "incomplete_dates": dates[3:], "gap_dates": dates[:4]}
+
+    lines = ed.digest_text(candidates, {"calendar": read, "sec": sec, "briefs": read, "prices": read})
+
+    line = next(line for line in lines if line.startswith("• 相对 SPY"))
+    assert line.endswith("AAD D1 +1.0% 等") and "AAE" not in line
+    assert "（SEC 缺 8 天，仅列最近 6 天：12-29、12-30、12-31、01-04、01-05、01-06）" in lines[-1]
+    assert len(lines[-1]) < ed.DIGEST_LINE_CHARS
+
+
 def test_prices_below_the_warning_share_still_show_the_count():
     read = {"status": "ok"}
     coverage = {"calendar": read, "sec": read, "briefs": read, "prices": {**read, "priced": 52, "requested": 57}}
@@ -601,6 +617,64 @@ def test_lookups_are_capped_ordered_and_stop_on_an_outage(monkeypatch):
     assert ed.enrich_acceptance(lookup_pool(50), LATER.date(), LATER, AGENT, down)["requests"] == 2
     monkeypatch.setattr(ed, "ACCEPT_BUDGET_S", 0.0)
     assert ed.enrich_acceptance(lookup_pool(5), LATER.date(), LATER, AGENT, answer)["requests"] == 0
+
+
+def test_a_failing_issuer_rotates_behind_the_ones_not_yet_asked():
+    pool, asked = lookup_pool(5), []
+
+    def answer(url, agent):
+        cik = int(url.rsplit("CIK", 1)[1].split(".")[0])
+        asked.append(cik)
+        if cik >= 103:  # the two ranked first fail every time
+            raise ValueError("bad submissions")
+        return submissions(cik, ("a", "8-K", "2026-11-04T21:08:17Z"))
+
+    first = ed.enrich_acceptance(pool, LATER.date(), LATER, AGENT, answer)
+    assert (asked, first["status"]) == ([104, 103], "failed")
+
+    second = ed.enrich_acceptance(pool, LATER.date(), LATER, AGENT, answer)
+
+    assert asked[2:] == [102, 101, 100, 104, 103] and second["resolved"] == 3
+    assert all("accepted_at" in pool[f"S{i:02d}"]["disclosures"][0] for i in range(3))
+
+
+def test_old_entries_are_pruned_and_never_widen_the_price_window(monkeypatch):
+    def ago(days):
+        return (TODAY - timedelta(days=days)).isoformat()
+
+    def filing(adsh, days, status):
+        return {"adsh": adsh, "file_date": ago(days), "followup": {"status": status, "basis": "acceptance"}}
+
+    pool = {"NVDA": {"cik": 1, "name": "Nvidia", "first_observed_at": "t0", "lookup_misses": 3,
+                     "leads": {ago(300): {"timing": "AMC"}}, "disclosures": [filing("old", 300, "done")],
+                     "mentions": [{"brief": f"{ago(300)}.cn.md", "sha256": "x", "matched": "Nvidia"}]},
+            "APP": {"cik": 2, "name": "AppLovin", "first_observed_at": "t0", "leads": {}, "mentions": [],
+                    "disclosures": [filing("settled", 30, "done"), filing("new", 1, "following")]}}
+    mention = {"symbol": "NVDA", "brief": f"{ago(0)}.cn.md", "sha256": "y", "matched": "Nvidia"}
+    starts = []
+    monkeypatch.setattr(alpaca_bars, "fetch_daily_bars_batch",
+                        lambda symbols, start, **kwargs: starts.append(start.date()) or ({}, list(symbols)))
+
+    ed.merge(pool, None, [], [], [mention], TODAY, "t", False)
+    ed.read_prices(pool, TODAY, NOW)
+
+    nvda = pool["NVDA"]
+    assert (nvda["leads"], nvda["disclosures"], [m["sha256"] for m in nvda["mentions"]]) == ({}, [], ["y"])
+    assert nvda["first_observed_at"] == "t0" and "lookup_misses" not in nvda
+    assert [d["adsh"] for d in pool["APP"]["disclosures"]] == ["settled", "new"]
+    assert starts == [TODAY - timedelta(days=1 + ed.PRICE_HISTORY_DAYS)]  # not from the settled one
+
+    pool["APP"]["disclosures"][0]["followup"]["status"] = "following"  # still owed: it counts
+    ed.read_prices(pool, TODAY, NOW)
+    assert starts[-1] == TODAY - timedelta(days=30 + ed.PRICE_HISTORY_DAYS)
+
+
+def test_a_publisher_citation_is_not_a_company_mention():
+    companies = ed.Companies({64040: ("S&P Global Inc.", ["SPGI"])})
+
+    assert ed.find_mentions("S&P Global Manufacturing PMI rose to 52.", companies) == {}
+    assert ed.find_mentions("$SPGI rallied.", companies) == {"SPGI": "SPGI"}
+    assert ed.find_mentions("S&P Global (NYSE: SPGI) reported.", companies) == {"SPGI": "SPGI"}
 
 
 def test_a_calendar_timed_disclosure_is_not_looked_up():
