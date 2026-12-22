@@ -156,12 +156,90 @@ def test_an_incomplete_day_is_reported_and_retried(tmp_path):
 
 
 def test_days_missed_beyond_the_lookback_are_gaps(tmp_path):
-    run(tmp_path)
+    run(tmp_path)  # 2026-11-05 is read at 08:00 New York only
 
     snapshot = run(tmp_path, now=NOW + timedelta(days=14))
+    again = run(tmp_path, now=NOW + timedelta(days=14, hours=1))
 
+    gaps = ["2026-11-05", "2026-11-06", "2026-11-09", "2026-11-10", "2026-11-11"]
     assert snapshot["coverage"]["sec"]["status"] == "partial"
-    assert snapshot["coverage"]["sec"]["gap_dates"] == ["2026-11-06", "2026-11-09", "2026-11-10", "2026-11-11"]
+    assert snapshot["coverage"]["sec"]["gap_dates"] == gaps
+    assert again["coverage"]["sec"]["gap_dates"] == gaps  # a rerun does not hide them
+    run(tmp_path, now=NOW + timedelta(days=35))  # past the 16 days its filings would be listed
+    last = run(tmp_path, now=NOW + timedelta(days=35, hours=1))
+    assert not set(gaps) & set(last["coverage"]["sec"]["gap_dates"])
+
+
+def test_a_day_read_before_it_ended_is_read_again(tmp_path):
+    first = run(tmp_path)
+    assert first["coverage"]["sec"]["status"] == "ok"  # today being unfinished is no hole
+    assert first["coverage"]["sec"]["provisional_date"] == "2026-11-05"
+    assert first["coverage"]["sec"]["incomplete_dates"] == []
+
+    late = hit("0001751008-26-000068", file_date="2026-11-05")  # filed after that morning
+    tuesday = run(tmp_path, get=sec_get([late]), now=NOW + timedelta(days=5))
+
+    assert "APP" in by_symbol(tuesday)
+    assert tuesday["coverage"]["sec"]["status"] == "ok" and not tuesday["coverage"]["sec"]["gap_dates"]
+
+
+def test_a_failed_read_of_today_is_listed(tmp_path):
+    coverage = run(tmp_path, get=sec_get(fail_days={"2026-11-05"}))["coverage"]["sec"]
+
+    assert (coverage["status"], coverage["incomplete_dates"]) == ("partial", ["2026-11-05"])
+
+
+@pytest.mark.parametrize("complete,companies_known,kept", [
+    (True, True, False), (False, True, True), (True, False, True)])
+def test_a_complete_calendar_supersedes_dates_it_no_longer_lists(complete, companies_known, kept):
+    companies = ed.Companies({10: ("Alpha", ["AAA"]), 11: ("Beta", ["BBB"])})
+    pool = {}
+    lead = {"symbol": "AAA", "date": "2026-11-10", "timing": "AMC"}
+    ed.merge(pool, companies, [lead, {**lead, "date": "2026-11-04"}], [], [], TODAY, "t", True)
+
+    ed.merge(pool, companies if companies_known else None, [{**lead, "symbol": "BBB"}], [], [], TODAY, "t",
+             complete)
+
+    assert ("2026-11-10" in pool["AAA"]["leads"]) == kept
+    assert "2026-11-04" in pool["AAA"]["leads"]  # the past date stays timing evidence
+    assert ("AAA" in [c["symbol"] for c in ed.prioritise(pool, {}, set(), TODAY)]) == kept
+
+
+def test_a_stale_trading_pool_is_named(tmp_path):
+    pools = tmp_path / "pools" / "us"
+    pools.mkdir(parents=True)
+    (pools / "2026-11-04.json").write_text(json.dumps({
+        "as_of_date": "2026-11-04", "session": "us", "generated_at": "2026-11-04T12:00:00Z", "generator": "test",
+        "core": [{"ticker": "AAA"}]}))
+
+    snapshot = run(tmp_path, get=sec_get([hit("0001751008-26-000068")]))
+
+    assert snapshot["coverage"]["pool"] == {"status": "stale", "as_of": "2026-11-04"}
+    assert any(line.startswith("• 交易股票池（11-04 旧池）未覆盖 1 只") for line in
+               ed.digest_lines(tmp_path / "state", TODAY))
+
+
+def test_a_long_follow_up_line_keeps_whole_names_only():
+    moves = {"D1": 0.1234, "D3": -0.2345, "D5": 0.3456, "D10": -0.4567}
+    candidates = [{"symbol": s, "tier": 1, "in_trading_pool": True, "disclosure": {"followup": {
+        "basis": ed.FALLBACK_BASIS, "breakout": True, "reversal": True, "checkpoints": moves}}}
+        for s in ("AAAA", "BBBB", "CCCC", "DDDD")]
+    read = {"status": "ok"}
+
+    lines = ed.digest_text(candidates, {"calendar": read, "sec": read, "briefs": read, "prices": read})
+
+    line = next(line for line in lines if line.startswith("• 相对 SPY"))
+    assert len(line) <= ed.DIGEST_LINE_CHARS and line.endswith(" 等")
+    shown = line.removesuffix(" 等").split("：", 1)[1].split("；")
+    assert 0 < len(shown) < 4
+    assert all(part.endswith("D1 +12.3% D3 -23.4% D5 +34.6% D10 -45.7%") for part in shown)
+
+
+def test_prices_below_the_warning_share_still_show_the_count():
+    read = {"status": "ok"}
+    coverage = {"calendar": read, "sec": read, "briefs": read, "prices": {**read, "priced": 52, "requested": 57}}
+
+    assert "行情 正常 52/57" in ed.digest_text([], coverage)[-1]
 
 
 def test_calendar_leads_are_paged_and_capped_pages_are_explicit(monkeypatch):
@@ -383,6 +461,51 @@ def test_batch_bars_are_split_only_and_isolate_a_bad_symbol(monkeypatch):
     assert set(frames) == {"AAA", "BRK-B"} and unread == ["BAD"]
 
 
+class Refused(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status_code = status
+
+
+@pytest.mark.parametrize("error", [
+    Refused(429, "too many requests"), Refused(401, "unauthorized"),
+    Refused(403, "subscription does not permit querying recent SIP data"),
+    Refused(400, "invalid timeframe"), RuntimeError("unexpected")])
+def test_a_systemic_refusal_ends_the_batch_read(monkeypatch, error):
+    calls = []
+
+    def get_stock_bars(request):
+        calls.append(request.symbol_or_symbols)
+        raise error
+
+    monkeypatch.setattr(alpaca_bars, "_bars_client", lambda *a: SimpleNamespace(get_stock_bars=get_stock_bars))
+    monkeypatch.setenv("ALPACA_API_KEY", "k")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "s")
+    symbols = [f"Q{a}{b}" for a in "ABCDEFGHIJKL" for b in "ABCDEFGHIJKLMNOPQRSTUVWXY"]
+
+    frames, unread = alpaca_bars.fetch_daily_bars_batch(symbols, NOW, now=NOW)
+
+    assert len(calls) == 1 and not frames and sorted(unread) == sorted(symbols)
+
+
+def test_a_400_naming_a_symbol_is_still_split(monkeypatch):
+    client = Bars({"AAA": [bar("2026-11-04")]})
+    answer = client.get_stock_bars
+
+    def get_stock_bars(request):
+        if "BAD" in request.symbol_or_symbols:
+            raise Refused(400, '{"message":"invalid symbol: BAD"}')
+        return answer(request)
+
+    monkeypatch.setattr(alpaca_bars, "_bars_client", lambda *a: SimpleNamespace(get_stock_bars=get_stock_bars))
+    monkeypatch.setenv("ALPACA_API_KEY", "k")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "s")
+
+    frames, unread = alpaca_bars.fetch_daily_bars_batch(["AAA", "BAD"], NOW, now=NOW)
+
+    assert list(frames) == ["AAA"] and unread == ["BAD"]
+
+
 def test_a_quote_outage_degrades_without_erasing(tmp_path):
     get = sec_get([hit("0001751008-26-000068")])
 
@@ -589,6 +712,57 @@ def test_the_digest_appends_the_report_after_the_summary_call(tmp_path, monkeypa
     assert text.endswith("\n\n🔎 财报发现 APP")
     assert prompts and all("财报发现" not in p and "APP" not in p for p in prompts)
     assert "财报发现" not in research_digest.build_digest(config, "cn", TODAY, now=NOW)
+
+
+def lark_slot(tmp_path, monkeypatch):
+    """A scheduled us slot with the trades channel: ``(config, slot, sent,
+    summary prompts)``."""
+    from pipeline import trade_monitor
+
+    config = PipelineConfig(state_dir=tmp_path / "state",
+                            lark_trades_webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/abc")
+    sent, prompts = [], []
+    monkeypatch.setattr(trade_monitor, "make_trades_sender", lambda c: lambda title, text: sent.append(text))
+    monkeypatch.setattr(research_digest, "_run_summary", lambda p: prompts.append(p) or '{"macro": "", "tickers": []}')
+    monkeypatch.setenv(news_feed.SEC_USER_AGENT_ENV, AGENT)
+    config.macro_brief_dir.mkdir(parents=True)
+    (config.macro_brief_dir / "2026-11-05.us.md").write_text("## Surprises & Watchlist\nRates.\n")
+    slot = orchestrator.Orchestrator(config, "us", registry=(), runner=lambda *a, **k: None, clock=lambda: NOW)
+    slot.scheduled = True
+    return config, slot, sent, prompts
+
+
+def test_the_watchdog_waits_for_the_slot_that_is_still_discovering(tmp_path, monkeypatch):
+    config, slot, sent, prompts = lark_slot(tmp_path, monkeypatch)
+    mark = research_digest._pending_dir(config) / "us_2026-11-05"
+    seen = []
+
+    def discover(*args, **kwargs):
+        seen.append((mark.exists(), research_digest.retry_pending(config, TODAY), mark.exists()))
+        ed._write_report(ed.root_dir(config.state_dir), TODAY, "t", ["🔎 财报发现 APP"])
+
+    monkeypatch.setattr(ed, "run", discover)
+
+    slot._send_research_digest()
+
+    assert seen == [(True, 0, True)]  # the watchdog neither sent nor dropped the mark
+    assert len(sent) == 1 and sent[0].endswith("🔎 财报发现 APP") and len(prompts) == 1
+    assert not mark.exists()
+    assert research_digest.retry_pending(config, TODAY) == 0 and len(sent) == 1
+
+
+def test_a_slot_that_finds_the_digest_claimed_leaves_it_for_the_retry(tmp_path, monkeypatch):
+    config, slot, sent, _prompts = lark_slot(tmp_path, monkeypatch)
+    monkeypatch.setattr(ed, "run", lambda *a, **k: None)
+
+    with research_digest.claim_slot(config, "us", TODAY):
+        assert research_digest.claim_slot(config, "us", TODAY) is None
+        with research_digest.claim_slot(config, "cn", TODAY), research_digest.claim_slot(config, "cn", TODAY):
+            pass  # cn takes no claim
+        slot._send_research_digest()
+        assert not sent
+
+    assert research_digest.retry_pending(config, TODAY) == 1 and len(sent) == 1
 
 
 @pytest.mark.parametrize("scheduled,session,agent,expected", [

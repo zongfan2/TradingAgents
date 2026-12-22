@@ -37,9 +37,17 @@ candidate pool that costs no model call and no prompt token.
 
 SEC requests go through `news_feed.default_sec_get` (declared User-Agent,
 process-wide pacing). Weekdays in the last 4 days are queried every run; older
-dates (≤ 7 days) only while not yet read completely. A date never read
-completely that leaves the window is reported as a gap. A disclosure is *not*
+dates (≤ 7 days) while they have no final read. A read is **final** only when
+made after the filing date ended in New York; today's is *provisional*
+(`coverage.sec.provisional_date`), is owed again, and is not itself a hole. A
+failed read, today's included, is listed in `incomplete_dates`. A date that
+leaves the 7 days without a final read is a gap, listed in `gap_dates` on every
+run while its filings would still be listed (16 days). A disclosure is *not*
 claimed to be a final result or a beat.
+
+A complete (`ok`) calendar read, with the ticker map available, removes every
+future lead date it no longer lists: moved inside the window, beyond it, or
+withdrawn. A partial, empty or failed read removes none.
 
 ## Symbol mapping
 
@@ -101,7 +109,29 @@ not reached is retried next run, on the fallback day until then.
 `coverage.prices` gives `requested`, `priced`, `outage` (request failed or never
 made) and `unavailable` (no bars). Status: `partial` (some outage), `failed`
 (nothing priced because of one, or no SPY), `unavailable` (no outage, over 10 %
-without bars), else `ok`. The digest shows priced/requested when not `ok`.
+without bars), else `ok`. The digest shows priced/requested whenever a name is
+not priced, whatever the status (`行情 正常 52/57`).
+
+A batch request is split only when it was rejected for a symbol. A rate limit,
+auth or plan refusal, or any other error ends the read; timeouts and 5xx stop it
+after 2 in a row.
+
+## Trading pool comparison
+
+`coverage.pool` carries the compared pool's `as_of`. An earlier day's pool
+(1–3 days, the pool contract's `warn`) is `stale`: logged, and the digest line
+says which day it is. Older or unreadable is `failed`: no comparison.
+
+## Digest
+
+Lines are at most 220 characters. The follow-up line holds whole names only
+(`等` marks omitted ones), so a percentage is never cut.
+
+The us digest is built under a per-slot, non-blocking claim
+(`trade_notify/research_claims/`): the slot holds it from before the retry mark,
+through discovery, to the send, and the hourly watchdog skips a claimed slot.
+The OS releases it if the process dies, and the retry mark then applies. cn
+takes no claim. The trades lock is not held during discovery.
 
 ## Priority (deterministic)
 
@@ -139,6 +169,26 @@ Real sources, isolated state (the live state dir is refused), no model, no
 message. Keys and the SEC agent come from the environment or the code's
 repo-root `.env` (`orchestrator._load_repo_dotenv`; a worktree has its own root).
 Briefs and pool are read from the configured directories.
+
+## Prior art (specs/README.md rule 6)
+
+Commits are those surveyed for [us-news-feed.md](us-news-feed.md); versions are
+the installed releases. No code is copied.
+
+- **ranaroussi/yfinance** 1.5.2 (Apache-2.0), `calendars.py`: used as a
+  dependency. Known issues avoided: a page is capped at 100 (paged by offset);
+  the default most-active filter narrows the list and does not work with an
+  offset (`filter_most_active=False`); a cached response (`force=True`).
+- **alpacahq/alpaca-py** @ `bcb514051ed5` (Apache-2.0; installed 0.43.5): the
+  official SDK for daily bars.
+- **dgunning/edgartools** @ `f828aafe988d` (MIT): the submissions endpoint with
+  a 10-digit CIK and `company_tickers.json`, as `news_feed` already does.
+- **jadchaar/sec-edgar-downloader** @ `185a5548e49f` (MIT): one limiter at SEC's
+  10 requests a second and a declared User-Agent, reused through
+  `news_feed.default_sec_get`.
+
+None of these was checked for EDGAR's full-text search (`efts.sec.gov`); its
+response shape rests on a live sample, so a changed shape fails into coverage.
 
 ## Known limits
 

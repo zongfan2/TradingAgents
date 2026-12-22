@@ -95,6 +95,16 @@ def _transient(exc: BaseException) -> bool:
     return isinstance(status, int) and status >= 500
 
 
+def _bad_symbol(exc: BaseException) -> bool:
+    """A rejection one symbol in the request can cause (worth splitting); a rate
+    limit or an auth/plan refusal is not."""
+    try:
+        status = getattr(exc, "status_code", None)
+    except Exception:
+        status = None
+    return status in (None, 400, 404, 422) and "symbol" in str(exc).lower()
+
+
 def _keys() -> tuple[str, str]:
     """Resolved like the execution adapter's S7 (canonical names win)."""
     api_key = os.environ.get("ALPACA_API_KEY") or os.environ.get("ALPACA_API_KEY_ID") or ""
@@ -192,8 +202,9 @@ def fetch_daily_bars_batch(symbols: list[str], start: datetime, *, now: datetime
 
     Frames are keyed by the caller's symbols; ``unread`` lists the symbols
     whose request failed or was never made (a symbol Alpaca simply has no
-    bars for is in neither). Symbols go in the given order. A rejected request
-    is split in two so one bad symbol does not cost its whole chunk. Never
+    bars for is in neither). Symbols go in the given order. A request rejected
+    for a symbol is split in two so one bad symbol does not cost its whole
+    chunk; any other refusal (rate limit, auth, plan) ends the read. Never
     raises for a request; raises ``VendorNotConfiguredError`` without keys.
     """
     api_key, secret = _keys()
@@ -230,6 +241,8 @@ def fetch_daily_bars_batch(symbols: list[str], start: datetime, *, now: datetime
         except Exception as exc:
             if _transient(exc):
                 outages += 1
+            elif not _bad_symbol(exc):
+                outages = BATCH_MAX_OUTAGES  # systemic: every further request would be refused too
             elif len(chunk) > 1:
                 half = len(chunk) // 2
                 queue[:0] = [chunk[:half], chunk[half:]]

@@ -1263,8 +1263,12 @@ class Orchestrator:
             logger.warning("research digest failed: %s", type(exc).__name__)
             self._discover_earnings()
             return
+        claim = None
         if self.config.notifications_enabled and self.config.lark_trades_webhook_url:
             try:
+                # Claimed before the mark: a watchdog that sees the mark finds
+                # the digest taken until discovery and the send are over.
+                claim = research_digest.claim_slot(self.config, self.session, self.slot_date)
                 research_digest.mark_pending(self.config, self.session, self.slot_date)
             except Exception as exc:  # still sent now, just without the retry mark
                 logger.warning("research digest not marked pending (%s) — sending without a retry",
@@ -1274,7 +1278,14 @@ class Orchestrator:
 
         def send() -> None:
             try:
-                research_digest.send_digest(self.config, self.session, self.slot_date)
+                # Unclaimed: the watchdog had it; it may have finished since.
+                held = claim or research_digest.claim_slot(self.config, self.session, self.slot_date)
+                if held is None:
+                    logger.info("research digest for %s %s is being sent by the watchdog", self.session,
+                                self.slot_date)
+                    return
+                with held:
+                    research_digest.send_digest(self.config, self.session, self.slot_date)
             except Exception as exc:
                 logger.warning("research digest failed: %s", type(exc).__name__)
 

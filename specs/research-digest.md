@@ -240,7 +240,10 @@ store lock, which has no timeout): a digest failure is logged and never changes 
 slot end first marks the digest pending
 (`trade_notify/research_pending/<session>_<date>`, a plain file, no lock);
 queuing it clears the mark, and the hourly watchdog retries any mark still
-there (one older than 3 days is dropped with an error). Once queued, a Lark
+there (one older than 3 days is dropped with an error). The us digest is also
+claimed per slot, non-blocking (`trade_notify/research_claims/`), so the
+watchdog skips a slot still being worked on
+([earnings-discovery.md](earnings-discovery.md)). Once queued, a Lark
 failure is the outbox's to retry; the hourly watchdog also flushes the outbox
 without the broker (`trade_notify.flush_outbox`), so a queued digest never
 waits for the broker to be healthy. The us digest goes

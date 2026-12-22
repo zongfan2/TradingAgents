@@ -621,14 +621,22 @@ digest. It places no order, changes no pool and calls no model.
 - `†` / `时点未知按申报次日 N 条`: no release-time evidence, so D1 is the session
   after the filing date and may be later than the real reaction. The EDGAR
   acceptance lookup is retried on later runs and corrects it.
-- `行情 … priced/requested`: 不完整 or 失败 is a request outage; 缺数据 means
-  Alpaca has no bars for over 10 % of the names.
+- `行情 … priced/requested` shows whenever a name is not priced: 正常 (up to
+  10 % have no bars), 缺数据 (more than that), 不完整 or 失败 (request outage,
+  rate limit or auth refusal).
 - A same-day rerun that reads any source worse than before keeps the earlier
   snapshot and report.
 - Full list: `<state_dir>/earnings_discovery/snapshots/<date>.json`. ★ in the
   digest marks a breakout for review; it is not a buy signal.
-- `来源` shows each source. `SEC 缺 …` lists filing dates not read completely;
-  they are retried for 7 days. A `本次运行未完成` line means the run was cut off.
+- `来源` shows each source. `SEC 缺 …` lists filing dates without a complete
+  read made after the day ended: retried for 7 days, then shown as a gap while
+  their filings would still be listed. Today is re-read later, not a gap. A
+  `本次运行未完成` line means discovery had not finished when the digest was
+  built.
+- `旧池`: the trading pool compared is an earlier day's; check the pool builder.
+- While the us slot runs discovery it holds that day's digest claim, so the
+  hourly watchdog leaves the digest to it (`claimed`/`sent by the watchdog` log
+  lines are informational).
 - An unreadable `pool.json` stops the run and is left untouched: move it aside
   to start a new pool (the dated snapshots keep the old lists).
 

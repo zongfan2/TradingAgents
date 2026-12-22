@@ -18,6 +18,7 @@ queued trade message.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
 import logging
 import re
@@ -1252,11 +1253,36 @@ def mark_pending(config: PipelineConfig, session: str, slot_date: date) -> None:
     path.touch()
 
 
+def claim_slot(config: PipelineConfig, session: str, slot_date: date) -> contextlib.AbstractContextManager | None:
+    """The right to build this slot's digest, held until the ``with`` ends (or
+    the process does); None while another holder has it. The us slot keeps it
+    from its pending mark, through earnings discovery, to its send, so the
+    watchdog never builds in between. Never waits, and is not the trades lock.
+    cn has no such step and no claim; a claim file that cannot be opened does
+    not cost the digest."""
+    if session != "us":
+        return contextlib.nullcontext()
+    path = config.state_dir / "trade_notify" / "research_claims" / f"{session}_{slot_date.isoformat()}.lock"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(path, "a", encoding="utf-8")  # noqa: SIM115 - held by the caller
+    except OSError as exc:
+        logger.info("research digest claim unavailable (%s)", type(exc).__name__)
+        return contextlib.nullcontext()
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
 def send_digest(config: PipelineConfig, session: str, slot_date: date) -> int:
     """Queue the slot's digest on the trades channel (once per key) and flush;
     nothing when notifications are off or the trades webhook is unset. Once
     queued its pending mark is cleared — a Lark failure afterwards is the
-    outbox's to retry. Returns messages sent; never raises."""
+    outbox's to retry. Callers hold :func:`claim_slot`. Returns messages sent;
+    never raises."""
     if not config.notifications_enabled or not config.lark_trades_webhook_url:
         return 0
     try:
@@ -1303,5 +1329,9 @@ def retry_pending(config: PipelineConfig, today: date) -> int:
                          session, slot_date, PENDING_MAX_DAYS)
             mark.unlink(missing_ok=True)
             continue
-        sent += send_digest(config, session, slot_date)
+        claim = claim_slot(config, session, slot_date)
+        if claim is None:  # the slot is still working on it
+            continue
+        with claim:
+            sent += send_digest(config, session, slot_date)
     return sent

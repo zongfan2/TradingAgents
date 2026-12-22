@@ -319,15 +319,20 @@ def fetch_disclosures(slot_date: date, user_agent: str, companies: Companies, do
             complete = False
         else:
             errors = 0 if complete else errors
+        key = day.isoformat()
         read += complete
-        done[day.isoformat()] = complete or done.get(day.isoformat(), False)
-        if not done[day.isoformat()]:
-            incomplete.append(day.isoformat())
-        elif not complete:  # read completely before, but this re-read did not finish
-            incomplete.append(day.isoformat() + " (re-read)")
+        # Only a read made after the filing date ended is final; today's is
+        # provisional: owed again, and not by itself a hole.
+        done[key] = done.get(key, False) or (complete and day < slot_date)
+        if not complete:
+            incomplete.append(key + (" (re-read)" if done[key] else ""))
+    for key in unseen:
+        done.setdefault(key, False)
+    # A day that left the lookback without a final read is a gap, reported for
+    # as long as its filings would still be listed.
     oldest = (slot_date - timedelta(days=SEC_LOOKBACK_DAYS)).isoformat()
-    gaps = sorted({*unseen, *(day for day, ok in done.items() if not ok and day < oldest)})
-    for day in [day for day in done if day < oldest]:
+    gaps = sorted(day for day, final in done.items() if not final and day < oldest)
+    for day in [day for day, final in done.items() if day < (oldest if final else _active_since(slot_date))]:
         del done[day]
 
     disclosures, sics, rejected = [], {}, {}
@@ -359,6 +364,7 @@ def fetch_disclosures(slot_date: date, user_agent: str, companies: Companies, do
                                                      accession=accession)})
     status = "ok" if not incomplete and not gaps else ("partial" if read or hits else "failed")
     coverage = {"status": status, "incomplete_dates": sorted(incomplete), "gap_dates": gaps,
+                "provisional_date": slot_date.isoformat() if done.get(slot_date.isoformat()) is False else None,
                 "filings": len(hits), "disclosures": len(disclosures), "rejected": rejected}
     return disclosures, sics, coverage
 
@@ -780,10 +786,14 @@ def merge(pool: dict, companies: Companies | None, leads: list[dict], disclosure
             unmapped.add(symbol)
             continue
         fresh.setdefault(symbol, {})[lead["date"]] = {"timing": lead["timing"]}
+    # A complete, mappable read supersedes every future date it no longer lists:
+    # moved within the window, beyond it, or withdrawn.
+    if calendar_complete and companies is not None:
+        for symbol, row in pool.items():
+            listed = fresh.get(symbol, {})
+            row["leads"] = {d: v for d, v in row["leads"].items() if d < slot_date.isoformat() or d in listed}
     for symbol, days in fresh.items():
         row = _row(pool, symbol, companies, observed)
-        if calendar_complete:  # a rescheduled date replaces the old future one
-            row["leads"] = {d: v for d, v in row["leads"].items() if d < slot_date.isoformat() or d in days}
         for day, lead in days.items():
             old = row["leads"].get(day, {})
             row["leads"][day] = {"timing": lead["timing"] or old.get("timing"),
@@ -809,19 +819,24 @@ def _last_activity(row: dict) -> str:
                 *(m["brief"][:10] for m in row["mentions"])], default="")
 
 
-def trading_pool(pool_dir: Path, slot_date: date) -> set[str] | None:
-    """The US trading pool's symbols (all layers but removed); None unread."""
+def trading_pool(pool_dir: Path, slot_date: date) -> tuple[set[str] | None, dict]:
+    """``(the US trading pool's symbols, coverage)``: all layers but removed,
+    None when unread. An earlier day's pool is usable but marked ``stale``."""
     from pipeline.contracts.pool import read_pool
 
     try:
         result = read_pool(pool_dir, "us", slot_date)
     except Exception as exc:
         logger.warning("earnings discovery: trading pool unreadable (%s)", type(exc).__name__)
-        return None
+        return None, {"status": "failed"}
     if result.pool is None or result.staleness == "absent":
-        return None
-    return {e.ticker.upper().replace(".", "-")
+        return None, {"status": "failed"}
+    as_of = result.as_of_date.isoformat()
+    if result.staleness != "fresh":
+        logger.warning("earnings discovery: comparing against the stale trading pool of %s", as_of)
+    held = {e.ticker.upper().replace(".", "-")
             for layer in (result.pool.core, result.pool.opportunity, result.pool.watch) for e in layer}
+    return held, {"status": "ok" if result.staleness == "fresh" else "stale", "as_of": as_of}
 
 
 def prioritise(pool: dict, sics: Mapping[str, str], held: set[str] | None, slot_date: date) -> list[dict]:
@@ -898,9 +913,20 @@ _STATUS_WORDS = {"ok": "正常", "partial": "不完整", "failed": "失败", "em
 def _source(coverage: dict, key: str, name: str) -> str:
     read = coverage[key]
     text = f"{name} {_STATUS_WORDS.get(read['status'], '未知')}"
-    if key == "prices" and read.get("requested") and read["status"] != "ok":
+    if key == "prices" and read.get("priced", 0) < read.get("requested", 0):
         text += f" {read['priced']}/{read['requested']}"
     return text
+
+
+def _whole_items(prefix: Callable[[list[str]], str], items: list[str]) -> str:
+    """``prefix`` + as many whole items as the line holds: a number is never
+    cut; a ``等`` marks the ones left out."""
+    kept: list[str] = []
+    for item in items:
+        if len(prefix([*kept, item]) + "；".join([*kept, item]) + " 等") > DIGEST_LINE_CHARS:
+            break
+        kept.append(item)
+    return prefix(kept) + "；".join(kept) + (" 等" if len(kept) < len(items) else "")
 
 
 def digest_text(candidates: list[dict], coverage: dict) -> list[str]:
@@ -914,9 +940,11 @@ def digest_text(candidates: list[dict], coverage: dict) -> list[str]:
         isinstance(v, float) for v in ((c["disclosure"].get("followup") or {}).get("checkpoints") or {}).values())]
     followed.sort(key=lambda c: not (c["tier"] == 1 or c["disclosure"]["followup"].get("reversal")))
     if followed:
-        moves = [_move(c) for c in followed[:4]]
-        legend = "★突破仅供复核" + ("；†发布时点未知，按申报次日" if any("†" in m for m in moves) else "")
-        lines.append(f"• 相对 SPY 跟踪（{legend}）：" + "；".join(moves))
+        def head(moves: list[str]) -> str:
+            legend = "★突破仅供复核" + ("；†发布时点未知，按申报次日" if any("†" in m for m in moves) else "")
+            return f"• 相对 SPY 跟踪（{legend}）："
+
+        lines.append(_whole_items(head, [_move(c) for c in followed[:4]]))
     others = [c for c in candidates if c["tier"] in (3, 4)]
     if others:
         lines.append(f"• 同行/简报提及 {len(others)} 只：{_shortlist(others)}")
@@ -924,10 +952,14 @@ def digest_text(candidates: list[dict], coverage: dict) -> list[str]:
     if upcoming:
         lines.append(f"• 待发布（日历线索，未核实）{len(upcoming)} 只：{_shortlist(upcoming)}")
     missed = [c for c in candidates if c["tier"] <= 4 and c["in_trading_pool"] is False]
+    compared = coverage.get("pool") or {}
+    old = f"（{compared['as_of'][5:]} 旧池）" if compared.get("status") == "stale" else ""
     if any(c["in_trading_pool"] is None for c in candidates):
         lines.append("• 交易股票池未读到，无法比较遗漏")
     elif missed:
-        lines.append(f"• 交易股票池未覆盖 {len(missed)} 只：{_shortlist(missed)}")
+        lines.append(f"• 交易股票池{old}未覆盖 {len(missed)} 只：{_shortlist(missed)}")
+    elif old:
+        lines.append(f"• 交易股票池{old}非当日，遗漏比较仅供参考")
     sec = coverage["sec"]
     holes = sorted({d[5:10] for d in [*sec.get("incomplete_dates", []), *sec.get("gap_dates", [])]})
     fallback = (coverage.get("timing") or {}).get("fallback")
@@ -987,7 +1019,7 @@ def run(state_dir: str | Path, brief_dir: str | Path, pool_dir: str | Path, *, s
                            sec_get or news_feed.default_sec_get, prices)
 
 
-_STATUS_RANK = {"ok": 3, "partial": 2, "unavailable": 2, "empty": 1}  # anything else: 0
+_STATUS_RANK = {"ok": 3, "partial": 2, "unavailable": 2, "stale": 2, "empty": 1}  # anything else: 0
 
 
 def _worse(coverage: dict, previous: dict | None) -> list[str]:
@@ -1045,10 +1077,9 @@ def _run_locked(root: Path, brief_dir: Path, pool_dir: Path, slot_date: date, no
         logger.warning("earnings discovery: acceptance lookups failed (%s)", type(exc).__name__)
         lookup = {"status": "failed"}
     follow_all(pool, spy, found)
-    held = trading_pool(pool_dir, slot_date)
+    held, compared = trading_pool(pool_dir, slot_date)
     coverage = {"calendar": calendar, "sec": sec, "briefs": briefs, "prices": price,
-                "timing": {**lookup, **timing_counts(pool, slot_date)},
-                "pool": {"status": "failed" if held is None else "ok"}}
+                "timing": {**lookup, **timing_counts(pool, slot_date)}, "pool": compared}
     candidates = prioritise(pool, sics, held, slot_date)
     snapshot = {"schema": 1, "slot_date": slot_date.isoformat(), "observed_at": observed,
                 "coverage": coverage, "candidates": candidates}
