@@ -58,7 +58,8 @@ studies).
   re-decided. Exception, `execute`: a **live** order an earlier run placed
   stays at the broker whatever a rerun emits (its feeds-arm non-candidate,
   `dedupe`), so the latest run with a live `submitted` (`details.dry_run`
-  false) decides — a rerun never downgrades a placed order. Dry-run
+  exactly `false`, `broker_status` not `rejected`) decides, by that event —
+  a rerun never downgrades a placed order. Dry-run
   submissions place nothing and follow the general rule, so a later live
   run's skip replaces them.
 - Emitters are best-effort: an event-write failure logs a warning and never
@@ -118,7 +119,8 @@ stage is `unknown` exactly when its `code` is null.
   `stages`: per stage `outcome`, `code`, `reason`, `provenance`, `details`
   and the `events` behind it (both decide arms of a pair; every execute row
   and the superseded attempts).
-- `final`: `order-live` / `order-dry` (execute `passed`), `excluded` (a
+- `final`: `order-live` / `order-dry` (execute `passed` with `dry_run`
+  exactly `false` / `true`; anything else is `unknown`), `excluded` (a
   stop), `pending` (us, execute not run yet, and some arm is an execution
   candidate — a ticker with none, e.g. brief HOLD + feeds BUY, is excluded
   at execute by `non_candidate_reason` already), `unknown`
@@ -176,19 +178,38 @@ stage is `unknown` exactly when its `code` is null.
   is no evidence either way: when it is the only execute trace,
   `context.execute_uncertain` is true and a would-be `pending` ticker is
   `unknown` (never `pending`, never `manual-shadowed`). It is hashed under
-  `orders.jsonl#manual-trigger` / `<date>.events.jsonl#manual-trigger`. They do
-  share the attempt counter, though: when a manual attempt is the latest
-  for a (ticker, arm) **and was decided before an execute run** (some slot
-  submit row — `intent`/`submitted`/`skip`, not refresh — or execute event
-  is later than its `decided_at`), that run
-  superseded the slot's row and skipped the manual one, so the arm's
-  execute stage is `manual-shadowed` (`excluded`,
-  `details.manual_run_id`), overriding the recorded `superseded`. A manual
-  rerun after execution shadows nothing, and a live order the slot's row
-  placed (order row or recorded event) always stands. Execute
+  `orders.jsonl#manual-trigger` / `<date>.events.jsonl#manual-trigger`. Execute
   events, like order rows, count only when written on the slot day
   (session-local): a later-day re-execution under the slot's run_id never
   changes the old snapshot.
+- **Live orders stand** (us): an order row that is `submitted`, `dry_run`
+  exactly `false`, not `rejected`, and bound to a scheduled decision of the
+  slot — its `run_id`, ticker and session match, a superseded attempt
+  included — makes the ticker `order-live` whatever was decided, skipped or
+  recorded later, because events are best-effort and the ledger is not. The
+  latest such row gives the details. The stage stays `recorded` when the
+  deciding event is that attempt's live `submitted`; otherwise it is
+  `reconstructed` and `events` holds the deciding run's recorded events
+  followed by the ledger trail. A live `submitted` event counts only when
+  bound to a scheduled decision the same way. A row or event without a
+  boolean `dry_run` is never an order, live or dry. Likewise a recorded
+  `superseded` note alone never hides what the ledger shows for the brief
+  arm's current scheduled attempt.
+- **`manual-shadowed`** (`excluded`, `details.manual_run_id`): manual runs
+  share the attempt counter, so a manual attempt can make the adapter
+  supersede the slot's decision and skip the manual one. This is claimed only
+  on the adapter's own evidence: a `superseded` event with the exact
+  `run_id` of the arm's latest scheduled attempt, a manual attempt with a
+  greater number decided no later than that event, no later result of that
+  `run_id` (event, or `intent`/`submitted`/`skip` row), and no live order of
+  the ticker. It overrides the recorded `superseded` or an earlier dry
+  result. Timing alone proves nothing: a submit run selects its decisions
+  once and then writes for a while, so another ticker's or arm's later rows
+  do not show which attempt it selected.
+  Limit: without that event (slots before R1, a lost event write) a manual
+  shadow cannot be told apart; the scheduled attempt's own last result
+  stands, else the stage is `unknown`. Snapshots that inferred it from
+  timing change when rebuilt.
 - Built in-process by the orchestrator, recorded as status component
   `funnel`: at the end of every slot (cn and us) and again after the us
   `execute` job. A build failure is a `warn` on `funnel` (its error is

@@ -180,12 +180,15 @@ def _decides(event: dict) -> bool:
     return event.get("stage") == "evaluate" and event.get("code") in _EVAL_VERDICTS
 
 
-def _is_live_submission(event: dict) -> bool:
+def is_live_submission(event: dict) -> bool:
+    """A real order: ``dry_run`` is exactly False (missing or malformed is no
+    evidence) and the broker did not reject it."""
     details = event.get("details") or {}
     return (
         event.get("outcome") == "passed"
         and event.get("code") == "submitted"
         and details.get("dry_run") is False
+        and str(details.get("broker_status") or "").lower() != "rejected"
     )
 
 
@@ -193,8 +196,8 @@ def current_outcomes(events: list[dict]) -> dict[tuple[str, str | None], dict]:
     """Reduce a slot's events (file order) to one outcome per
     ``(stage, ticker)`` — the documented supersession rule (module docstring).
 
-    Each value holds the chosen ``outcome``/``code``/``reason``, the deciding
-    ``run``, that run's ``events`` for the key (both arms of a pair, …) and
+    Each value holds the chosen ``event`` and its ``outcome``/``code``/
+    ``reason``, the deciding ``run``, that run's ``events`` for the key (both arms of a pair, …) and
     ``notes``: the other runs' events (superseded decisions, info-only
     reruns)."""
     grouped: dict[tuple[str, str | None], list[dict]] = {}
@@ -204,15 +207,17 @@ def current_outcomes(events: list[dict]) -> dict[tuple[str, str | None], dict]:
     for key, group in grouped.items():
         deciding = [e.get("run") for e in group if _decides(e)]
         run = deciding[-1] if deciding else group[-1].get("run")
-        if key[0] == "execute":
-            # A LIVE order stays at the broker whatever a later run emits, so
-            # the latest run that placed one decides; dry runs place nothing.
-            placed = [e.get("run") for e in group if _is_live_submission(e)]
-            if placed:
-                run = placed[-1]
+        # A LIVE order stays at the broker whatever a later run emits, so the
+        # latest one decides; dry runs place nothing.
+        placed = [e for e in group if key[0] == "execute" and is_live_submission(e)]
+        if placed:
+            run = placed[-1].get("run")
         own = [e for e in group if e.get("run") == run]
-        best = max(own, key=lambda e: _STRENGTH.get(e.get("outcome"), -1))
+        best = placed[-1] if placed else max(
+            own, key=lambda e: _STRENGTH.get(e.get("outcome"), -1)
+        )
         result[key] = {
+            "event": best,
             "outcome": best.get("outcome"),
             "code": best.get("code"),
             "reason": best.get("reason"),

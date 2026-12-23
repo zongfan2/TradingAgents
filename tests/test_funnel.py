@@ -64,14 +64,14 @@ def write_brief(config, ticker, score, verdict=None, session="us", tamper=False)
 
 
 def write_order(config, ticker, kind, *, dry_run=False, reason=None, status="accepted", arm="brief",
-                written_at=f"{D}T13:45:00Z", attempt=1):
+                written_at=f"{D}T13:45:00Z", attempt=1, **overrides):
     row = {
         "run_id": f"{D}-us-{ticker}-{arm}-{attempt}", "written_at": written_at,
         "session": "us", "ticker": ticker, "kind": kind, "dry_run": dry_run,
         "reason": reason, "client_order_id": f"{D}-us-{ticker}-entry",
         "order_kind": None if kind == "skip" else "bracket", "tif": "gtc", "qty": 10,
         "limit_price": 100.0, "stop_price": 90.0, "target_price": 110.0,
-        "broker_status": None if kind == "skip" else status,
+        "broker_status": None if kind == "skip" else status, **overrides,
     }
     path = config.ledger_dir / "orders.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -457,19 +457,154 @@ def append_manual(config, ticker, n, decided_at):
     path.write_text("\n".join(lines) + "\n")
 
 
+def emit_execute(config, ticker, outcome, code, *, attempt=1, arm="brief", at="13:45:00", **details):
+    """One execute event, each from its own submit run."""
+    clock = datetime.fromisoformat(f"{D}T{at}+00:00")
+    FunnelEvents(config.state_dir, "us", DAY, "execution_adapter", clock=lambda: clock).emit(
+        "execute", ticker, outcome, code, code,
+        run_id=f"{D}-us-{ticker}-{arm}-{attempt}", arm=arm, **details)
+
+
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "decided_at, expected",
-    [(f"{D}T15:00:00Z", "stale-quote"), (f"{D}T12:00:00Z", "manual-shadowed")],
-)
-def test_manual_shadowing_follows_the_execute_timing(tmp_path, decided_at, expected):
-    """Review 887c5a8 finding 1: with no live order involved, only a manual
-    attempt decided before the execute run (13:45Z) shadows CCC's row."""
+@pytest.mark.parametrize("decided, notes, rerun, expected", [
+    ("12:00:00", [("CCC", "brief")], False, "manual-shadowed"),
+    ("12:00:00", [], False, "stale-quote"),  # manual first, but no evidence it was selected
+    ("12:00:00", [("AAA", "brief")], False, "stale-quote"),  # another ticker's
+    ("12:00:00", [("CCC", "feeds")], False, "stale-quote"),  # another arm's
+    ("15:00:00", [("CCC", "brief")], False, "stale-quote"),  # manual attempt came after the note
+    ("12:00:00", [("CCC", "brief")], True, "halt"),  # attempt 1 was executed again afterwards
+])
+def test_manual_shadowing_needs_the_superseded_event(tmp_path, decided, notes, rerun, expected):
+    """Only the adapter's `superseded` event for the exact scheduled run_id
+    proves a manual shadow; otherwise the attempt's own last result stands."""
     config = make_config(tmp_path)
     seed_slot(config)  # CCC brief-1: skip stale-quote at 13:45Z
-    append_manual(config, "CCC", 2, decided_at)
+    append_manual(config, "CCC", 2, f"{D}T{decided}Z")
+    for ticker, arm in notes:
+        emit_execute(config, ticker, "info", "superseded", arm=arm)
+    if rerun:
+        write_order(config, "CCC", "skip", reason="halt", written_at=f"{D}T14:30:00Z")
     snap = funnel.build_snapshot(config, "us", DAY)
     assert stage(snap, "CCC", "execute") == ("excluded", expected, "reconstructed")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("recorded", [True, False])
+def test_other_tickers_rows_never_shadow_an_earlier_dry_order(tmp_path, recorded):
+    """One batch: AAA's dry order, a manual AAA decision, then CCC's row."""
+    config = make_config(tmp_path)
+    seed_slot(config, orders=False)
+    write_order(config, "AAA", "submitted", dry_run=True, written_at=f"{D}T13:45:01Z")
+    if recorded:
+        emit_execute(config, "AAA", "passed", "submitted", at="13:45:01", dry_run=True)
+    append_manual(config, "AAA", 2, f"{D}T13:45:05Z")
+    write_order(config, "CCC", "skip", reason="stale-quote", written_at=f"{D}T13:45:10Z")
+    emit_execute(config, "CCC", "excluded", "stale-quote", at="13:45:10")
+    snap = funnel.build_snapshot(config, "us", DAY)
+    assert ticker_map(snap)["AAA"]["final"] == "order-dry"
+    assert stage(snap, "AAA", "execute") == (
+        "passed", "submitted", "recorded" if recorded else "reconstructed")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("superseded", [True, False])
+@pytest.mark.parametrize("recorded", [True, False])
+@pytest.mark.parametrize("later", ["manual", "scheduled"])
+def test_a_live_order_stands_over_any_later_attempt(tmp_path, later, recorded, superseded):
+    config = make_config(tmp_path)
+    write_decision(config, ticker="AAA", date_iso=D, plan=BUY_PLAN)
+    write_order(config, "AAA", "submitted")
+    if recorded:
+        emit_execute(config, "AAA", "passed", "submitted", dry_run=False, broker_status="accepted")
+    if later == "manual":
+        append_manual(config, "AAA", 2, f"{D}T14:00:00Z")
+    else:
+        write_decision(config, ticker="AAA", n=2, date_iso=D, plan=None, decision="HOLD")
+    if superseded:
+        emit_execute(config, "AAA", "info", "superseded", at="14:30:00")
+    snap = json.loads(funnel.write_snapshot(config, "us", DAY).read_text(encoding="utf-8"))
+    aaa = ticker_map(snap)["AAA"]
+    execute = aaa["stages"]["execute"]
+    assert (aaa["final"], aaa["stop"]) == ("order-live", None)
+    assert stage(snap, "AAA", "execute") == (
+        "passed", "submitted", "recorded" if recorded else "reconstructed")
+    assert execute["details"]["run_id"] == f"{D}-us-AAA-brief-1"
+    assert execute["details"]["dry_run"] is False
+    codes = [e["code"] for e in execute["events"]]
+    assert "submitted" in codes
+    if superseded:
+        assert execute["notes"] == 1 if recorded else "superseded" in codes
+
+
+@pytest.mark.unit
+def test_a_live_order_with_a_lost_event_stands_over_later_recorded_results(tmp_path):
+    config = make_config(tmp_path)
+    seed_slot(config)  # AAA brief-1 live in the ledger, no event
+    for ticker, outcome, code, details in (
+        ("AAA", "excluded", "feeds-arm", {"arm": "feeds"}),
+        ("AAA", "info", "cancel", {}),
+        ("AAA", "excluded", "stale-quote", {"dry_run": False}),
+        ("AAA", "passed", "submitted", {"dry_run": True}),
+    ):
+        emit_execute(config, ticker, outcome, code, at="14:30:00", **details)
+        snap = funnel.build_snapshot(config, "us", DAY)
+        assert ticker_map(snap)["AAA"]["final"] == "order-live", code
+        execute = ticker_map(snap)["AAA"]["stages"]["execute"]
+        assert execute["details"]["dry_run"] is False
+        assert execute["events"][0]["code"] in (code, "feeds-arm")  # recorded trail kept
+
+
+@pytest.mark.unit
+def test_the_newest_live_order_and_a_newer_dry_order_beat_older_notes(tmp_path):
+    config = make_config(tmp_path)
+    for ticker in ("AAA", "BBB"):
+        write_decision(config, ticker=ticker, date_iso=D, plan=BUY_PLAN)
+        write_decision(config, ticker=ticker, n=2, date_iso=D, plan=BUY_PLAN)
+        emit_execute(config, ticker, "info", "superseded", at="14:00:00")
+    # AAA: attempt 1 live and recorded, attempt 2 live with its event lost.
+    write_order(config, "AAA", "submitted")
+    emit_execute(config, "AAA", "passed", "submitted", dry_run=False)
+    write_order(config, "AAA", "submitted", attempt=2, written_at=f"{D}T14:00:00Z")
+    # BBB: attempt 2 dry with its event lost.
+    write_order(config, "BBB", "submitted", dry_run=True, attempt=2, written_at=f"{D}T14:00:00Z")
+    snap = funnel.build_snapshot(config, "us", DAY)
+    for ticker, final in (("AAA", "order-live"), ("BBB", "order-dry")):
+        entry = ticker_map(snap)[ticker]
+        assert entry["final"] == final
+        assert entry["stages"]["execute"]["details"]["run_id"] == f"{D}-us-{ticker}-brief-2"
+        assert entry["stages"]["execute"]["provenance"] == "reconstructed"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("row", [
+    {"dry_run": None}, {"dry_run": "false"}, {"dry_run": 0},
+    {"status": "rejected"}, {"status": "REJECTED"},
+    {"ticker": "ZZZ", "run_id": f"{D}-us-AAA-brief-1"}, {"session": "cn"},
+    {"attempt": 9},  # no such decision
+    {"attempt": 2},  # the manual attempt's own order
+    {"written_at": "2026-10-24T13:45:00Z"},
+])
+def test_rows_that_are_no_live_order_of_the_slot(tmp_path, row):
+    config = make_config(tmp_path)
+    write_decision(config, ticker="AAA", date_iso=D, plan=BUY_PLAN)
+    append_manual(config, "AAA", 2, f"{D}T12:00:00Z")
+    write_order(config, **{"ticker": "AAA", "kind": "submitted", **row})
+    snap = json.loads(funnel.write_snapshot(config, "us", DAY).read_text(encoding="utf-8"))
+    assert ticker_map(snap)["AAA"]["final"] not in ("order-live", "order-dry")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("event", [
+    {}, {"dry_run": "false"}, {"dry_run": False, "broker_status": "rejected"},
+    {"dry_run": False, "attempt": 9}, {"dry_run": False, "attempt": 2},
+])
+def test_events_that_are_no_live_order_of_the_slot(tmp_path, event):
+    config = make_config(tmp_path)
+    write_decision(config, ticker="AAA", date_iso=D, plan=BUY_PLAN)
+    append_manual(config, "AAA", 2, f"{D}T12:00:00Z")
+    emit_execute(config, "AAA", "passed", "submitted", **event)
+    snap = json.loads(funnel.write_snapshot(config, "us", DAY).read_text(encoding="utf-8"))
+    assert ticker_map(snap)["AAA"]["final"] not in ("order-live", "order-dry")
 
 
 @pytest.mark.unit
@@ -529,6 +664,7 @@ def test_manual_rows_are_a_declared_input(tmp_path):
     they are hashed (under #manual)."""
     config = make_config(tmp_path)
     seed_slot(config)
+    emit_execute(config, "CCC", "info", "superseded")
     before = funnel.build_snapshot(config, "us", DAY)
     append_manual(config, "CCC", 2, f"{D}T12:00:00Z")
     after = funnel.build_snapshot(config, "us", DAY)
@@ -599,14 +735,17 @@ def test_collector_rerun_skip_reads_exists(tmp_path):
 
 @pytest.mark.unit
 def test_refresh_rows_do_not_count_as_an_execute_run(tmp_path):
-    """Review 3a34391 finding 3: refresh never applies the latest-attempt
-    rule, so a refresh after a manual attempt shadows nothing."""
+    """Review 3a34391 finding 3: a refresh neither shadows a decision nor
+    counts as a later execution of a shadowed one."""
     config = make_config(tmp_path)
     seed_slot(config)  # CCC skip stale-quote at 13:45Z
-    append_manual(config, "CCC", 2, f"{D}T15:00:00Z")
+    append_manual(config, "CCC", 2, f"{D}T12:00:00Z")
     write_order(config, "CCC", "refresh", written_at=f"{D}T16:00:00Z")
     snap = funnel.build_snapshot(config, "us", DAY)
     assert stage(snap, "CCC", "execute") == ("excluded", "stale-quote", "reconstructed")
+    emit_execute(config, "CCC", "info", "superseded")
+    snap = funnel.build_snapshot(config, "us", DAY)
+    assert stage(snap, "CCC", "execute") == ("excluded", "manual-shadowed", "reconstructed")
 
 
 @pytest.mark.unit
