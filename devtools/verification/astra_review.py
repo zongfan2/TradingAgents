@@ -60,12 +60,32 @@ EXIT_BLOCKED = 5
 MAX_INPUT_BYTES = 600_000
 MAX_TIMEOUT = 3600
 
+# Everything below was reviewed against exactly this CLI version and narrowed
+# catalog; the feature names alone do not remove every tool. Change them only
+# together, as specs/development-review.md ("Updating the CLI") says.
+CODEX_VERSION = "codex-cli 0.178.0"
+CATALOG_SHA256 = "4008c955b3891ee8f10e183c087cc9489614454d40ab606cd3a29c0595ec7572"
+# Order matters: fields the bundled row lacks are appended, and the digest sees it.
+_NARROWED_FIELDS = {
+    "shell_type": "disabled",
+    "multi_agent_version": "disabled",
+    "experimental_supported_tools": [],
+    "supports_search_tool": False,
+    "node_repl_disabled": True,
+    "apply_patch_tool_type": None,
+    "include_skills_usage_instructions": False,
+}
 _DISABLED_FEATURES = (
-    "shell_tool", "unified_exec", "apps", "plugins", "hooks", "browser_use",
-    "computer_use", "image_generation", "in_app_browser", "shell_snapshot",
-    "skill_mcp_dependency_install", "memories", "multi_agent", "multi_agent_v2",
-    "request_permissions_tool",
+    "shell_tool", "unified_exec", "unified_exec_tty", "shell_snapshot", "code_mode_host",
+    "browser_use", "browser_use_external", "browser_use_full_cdp_access", "in_app_browser",
+    "browser_annotation_api", "computer_use", "image_generation", "view_image",
+    "multi_agent", "multi_agent_v2", "collaboration_modes", "plugins", "remote_plugin",
+    "plugin_sharing", "apps", "hooks", "skill_search", "skill_mcp_dependency_install",
+    "memories", "goals", "sleep_tool", "in_app_local_automation", "workspace_dependencies",
+    "worktrees", "tool_suggest", "realtime_conversation", "request_permissions_tool",
+    "model_catalog_lookup", "pets_creation",
 )
+_ENABLED_FEATURES = ("skip_host_skill_discovery",)
 _ENV_ALLOWLIST = ("HOME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "TERM")
 _POLICY_SOURCES = (
     "AGENTS.md", "specs/development-review.md",
@@ -135,6 +155,8 @@ class Binding(StrictModel):
     provider: str
     requested_model: str
     effort: str
+    codex_version: str
+    catalog_sha256: str
 
 
 class Receipt(StrictModel):
@@ -409,19 +431,31 @@ def make_binding(
         provider=PROVIDER,
         requested_model=MODEL,
         effort=EFFORT,
+        # A run is refused unless the installed CLI matches both pins.
+        codex_version=CODEX_VERSION,
+        catalog_sha256=CATALOG_SHA256,
     )
 
 
 # --- Codex transport --------------------------------------------------------
 
 
-def codex_argv() -> list[str]:
-    disabled = [arg for feature in _DISABLED_FEATURES for arg in ("--disable", feature)]
+def codex_argv(catalog: Path) -> list[str]:
+    """The review command; it cannot be built without a narrowed catalog."""
+    features = [arg for feature in _DISABLED_FEATURES for arg in ("--disable", feature)]
+    features += [arg for feature in _ENABLED_FEATURES for arg in ("--enable", feature)]
     return [
         "codex", "exec", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
         "--ephemeral", "--sandbox", "read-only", "-m", MODEL,
         "-c", f'model_reasoning_effort="{EFFORT}"', "-c", 'web_search="disabled"',
-        "--json", *disabled, "-",
+        "--json", *features,
+        # Only the startup notice about the enabled feature; real errors still arrive.
+        "-c", "suppress_unstable_features_warning=true",
+        "-c", f"model_catalog_json={json.dumps(str(catalog))}",
+        "-c", "features.multi_agent_v2.disable_native_tools=true",
+        "-c", "tools.update_plan.enabled=false",
+        "-c", "tools.experimental_request_user_input.enabled=false",
+        "-",
     ]
 
 
@@ -468,7 +502,8 @@ def _isolated_codex() -> Iterator[tuple[Path, dict[str, str]]]:
 
 
 def _codex_preflight(runner: Runner, cwd: Path, env: dict[str, str]) -> None:
-    """Require subscription login and no global instructions; no model call."""
+    """Require the reviewed CLI version, subscription login and no global
+    instructions; no model call."""
     if not env.get("HOME"):
         raise ReviewError("HOME is not set", code="unavailable")
     codex_home = Path(env["HOME"]) / ".codex"
@@ -476,11 +511,49 @@ def _codex_preflight(runner: Runner, cwd: Path, env: dict[str, str]) -> None:
         raise ReviewError(
             "global Codex instructions would reach the reviewer", code="global-instructions"
         )
+    result = _invoke(runner, ["codex", "--version"], cwd, env, None, 30)
+    if result.returncode or f"{result.stderr}\n{result.stdout}".strip() != CODEX_VERSION:
+        raise ReviewError(
+            f"the reviewer requires exactly {CODEX_VERSION}", code="unsupported-version"
+        )
     result = _invoke(runner, ["codex", "login", "status"], cwd, env, None, 30)
     # Exact match: an error or a second account beside the login line is refused.
     status = f"{result.stderr}\n{result.stdout}".strip()
     if result.returncode or status != "Logged in using ChatGPT":
         raise ReviewError("Codex CLI is not logged in using ChatGPT", code="unavailable")
+
+
+def _narrowed_catalog(bundled: str) -> str:
+    """The review model's bundled row without tool access, or refuse any drift."""
+    try:
+        catalog = _strict_json(bundled)
+        (row,) = [row for row in catalog["models"] if row["slug"] == MODEL]
+        model = {**row, **_NARROWED_FIELDS}
+    except (ValueError, TypeError, KeyError) as exc:
+        raise ReviewError(
+            "the bundled model catalog has an unexpected shape", code="unsupported-catalog"
+        ) from exc
+    model.pop("tool_mode", None)  # the bundled default needs the disabled code_mode_host
+    text = json.dumps({"models": [model]})
+    if _digest(text) != CATALOG_SHA256:
+        raise ReviewError(
+            "the bundled model catalog is not the reviewed one", code="unsupported-catalog"
+        )
+    return text
+
+
+@contextmanager
+def _reviewed_catalog(runner: Runner, cwd: Path, env: dict[str, str]) -> Iterator[Path]:
+    """Preflight, then keep the narrowed catalog outside the reviewer's empty directory."""
+    _codex_preflight(runner, cwd, env)
+    result = _invoke(runner, ["codex", "debug", "models", "--bundled"], cwd, env, None, 30)
+    if result.returncode:
+        raise ReviewError("Codex CLI could not list its models", code="unsupported-catalog")
+    text = _narrowed_catalog(result.stdout)
+    with tempfile.TemporaryDirectory(prefix="tradingagents-review-catalog-") as directory:
+        path = Path(directory).resolve() / "models.json"
+        path.write_text(text, encoding="utf-8")
+        yield path
 
 
 def _strict_json(text: str) -> Any:
@@ -735,8 +808,10 @@ def run_review(
         _publish(root, Receipt(**record, outcome="running"))
         try:
             policy = policy_digest()
-            with _isolated_codex() as (cwd, env):
-                _codex_preflight(runner, cwd, env)
+            with (
+                _isolated_codex() as (cwd, env),
+                _reviewed_catalog(runner, cwd, env) as catalog,
+            ):
                 ensure_tracked_clean(repo)
                 material = collect_material(repo, request)
                 # Refuse an oversized prompt before spending minutes on the gate.
@@ -751,7 +826,7 @@ def run_review(
                 _require_same_policy(binding.policy_sha256, policy)
                 record["binding"] = binding  # kept by every later failure
                 _codex_preflight(runner, cwd, env)
-                result = _invoke(runner, codex_argv(), cwd, env, packet, timeout)
+                result = _invoke(runner, codex_argv(catalog), cwd, env, packet, timeout)
             message, returned_model, usage = parse_stream(result)
             record.update(returned_model=returned_model, usage=usage)
             judgment = parse_judgment(message)

@@ -1,5 +1,6 @@
 """Offline tests for the opt-in Astra review: real Git, stubbed Codex and gate."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -12,11 +13,36 @@ import pytest
 
 from devtools.verification import astra_review as astra
 from devtools.verification.claude_review import ReviewError
+from pipeline.claude_cli import CODEX_DISABLED_FEATURES
 
 pytestmark = pytest.mark.unit
 
 GATE_OUTPUT = "==> tests: pytest\n3 passed in 0.10s\n"
 CLEAN = {"coverage": "complete", "findings": [], "limitations": [], "review_notes": []}
+
+# Synthetic: real catalog content must never be committed.
+ROW = {
+    "slug": "gpt-6.3-astra", "shell_type": "synthetic", "tool_mode": "code_mode_only",
+    "multi_agent_version": "synthetic", "experimental_supported_tools": ["synthetic"],
+    "supports_search_tool": True, "apply_patch_tool_type": "synthetic",
+    "include_skills_usage_instructions": True, "base_instructions": "SYNTHETIC-PROMPT \u00e9",
+    "context_window": 1000,
+}
+NARROWED = {
+    "slug": "gpt-6.3-astra", "shell_type": "disabled", "multi_agent_version": "disabled",
+    "experimental_supported_tools": [], "supports_search_tool": False,
+    "apply_patch_tool_type": None, "include_skills_usage_instructions": False,
+    "base_instructions": "SYNTHETIC-PROMPT \u00e9", "context_window": 1000,
+    "node_repl_disabled": True,
+}
+NARROWED_SHA256 = hashlib.sha256(json.dumps({"models": [NARROWED]}).encode()).hexdigest()
+
+
+def bundled(*rows):
+    return json.dumps({"models": rows})
+
+
+BUNDLED = bundled({"slug": "gpt-other"}, ROW)
 
 
 def finding(severity):
@@ -44,23 +70,40 @@ def isolated_environment(monkeypatch):
         if name.startswith(("GIT_", "CODEX_", "XDG_")):
             monkeypatch.delenv(name)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setattr(astra, "CATALOG_SHA256", NARROWED_SHA256)
 
 
 class FakeCodex:
-    """Answers ``login status`` and ``exec``; anything else fails the test."""
+    """Answers the version, login and catalog probes and ``exec``; anything else fails."""
 
-    def __init__(self, stdout=None, *, code=0, stderr="", error=None, login=(0, "Logged in using ChatGPT\n")):
+    def __init__(
+        self, stdout=None, *, code=0, stderr="", error=None,
+        login=(0, "Logged in using ChatGPT\n"), version=(0, "codex-cli 0.178.0\n"),
+        catalog=(0, BUNDLED),
+    ):
         self.stdout = stream(json.dumps(CLEAN)) if stdout is None else stdout
         self.code, self.stderr, self.error, self.login = code, stderr, error, login
-        self.execs = []
+        self.version, self.catalog = version, catalog
+        self.probes, self.execs = [], []
 
     def __call__(self, argv, *, cwd, env, input, timeout):
+        assert set(env) <= set(astra._ENV_ALLOWLIST)
+        if argv[:2] != ["codex", "exec"]:
+            self.probes.append(argv[1])
+        if argv == ["codex", "--version"]:
+            return subprocess.CompletedProcess(argv, *self.version, "")
         if argv == ["codex", "login", "status"]:
             return subprocess.CompletedProcess(argv, self.login[0], "", self.login[1])
+        if argv == ["codex", "debug", "models", "--bundled"]:
+            return subprocess.CompletedProcess(argv, *self.catalog, "")
         assert argv[:2] == ["codex", "exec"]
-        self.execs.append(
-            {"argv": argv, "cwd": cwd, "env": env, "input": input, "files": list(cwd.iterdir())}
-        )
+        (setting,) = [value for value in argv if value.startswith("model_catalog_json=")]
+        path = Path(json.loads(setting.partition("=")[2]))
+        self.execs.append({
+            "argv": argv, "cwd": cwd, "env": env, "input": input, "files": list(cwd.iterdir()),
+            "catalog": path, "catalog_text": path.read_text(encoding="utf-8"),
+            "catalog_mode": path.parent.stat().st_mode & 0o777,
+        })
         if self.error:
             raise self.error
         return subprocess.CompletedProcess(argv, self.code, self.stdout, self.stderr)
@@ -131,6 +174,10 @@ def refused(code):
     assert error.value.code == code
 
 
+def flag_values(argv, flag):
+    return {value for name, value in zip(argv, argv[1:], strict=False) if name == flag}
+
+
 def test_routine_pass_is_isolated_bound_and_checkable(lab, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "must-not-leak")
     monkeypatch.setenv("CODEX_HOME", "/elsewhere")
@@ -152,11 +199,97 @@ def test_routine_pass_is_isolated_bound_and_checkable(lab, monkeypatch):
     for flag in ("--ignore-user-config", "--ignore-rules", "--ephemeral", "--json"):
         assert flag in argv
     assert 'model_reasoning_effort="high"' in argv and 'web_search="disabled"' in argv
-    assert argv.count("--disable") == len(astra._DISABLED_FEATURES) == 15
+    disabled = flag_values(argv, "--disable")
+    # No exceptions: unlike the pipeline, this review has no web search to keep.
+    assert set(CODEX_DISABLED_FEATURES) <= disabled
+    assert {
+        "shell_tool", "unified_exec", "apps", "plugins", "hooks", "browser_use",
+        "computer_use", "image_generation", "in_app_browser", "shell_snapshot",
+        "skill_mcp_dependency_install", "memories", "multi_agent", "multi_agent_v2",
+        "request_permissions_tool", "code_mode_host", "model_catalog_lookup", "pets_creation",
+    } <= disabled
+    assert flag_values(argv, "--enable") == {"skip_host_skill_discovery"}
+    assert {
+        "suppress_unstable_features_warning=true",
+        "features.multi_agent_v2.disable_native_tools=true",
+        "tools.update_plan.enabled=false",
+        "tools.experimental_request_user_input.enabled=false",
+    } <= flag_values(argv, "-c")
+    assert receipt.binding.codex_version == "codex-cli 0.178.0"
+    assert receipt.binding.catalog_sha256 == NARROWED_SHA256
 
     stored = "".join(path.read_text() for path in lab.root.rglob("*.json"))
     assert "+value = 2" not in stored and "Governing notes" not in stored
+    assert "SYNTHETIC-PROMPT" not in stored
     assert not list(lab.root.rglob("*.claude.json"))
+
+
+@pytest.fixture
+def scratch(tmp_path, monkeypatch):
+    """The only place temporary directories are created."""
+    path = tmp_path / "scratch"
+    path.mkdir()
+    monkeypatch.setattr(astra.tempfile, "tempdir", str(path))
+    return path
+
+
+def test_catalog_removes_tools_and_nothing_else(lab):
+    codex = FakeCodex()
+    lab.run(codex)
+    (call,) = codex.execs
+    assert call["catalog_text"] == json.dumps({"models": [NARROWED]})
+    # The gate separates two preflights, but the catalog is built once.
+    assert codex.probes == ["--version", "login", "debug", "--version", "login"]
+
+
+@pytest.mark.parametrize("error", [None, subprocess.TimeoutExpired(["codex"], 1)])
+def test_catalog_is_private_and_removed_after_the_run(lab, scratch, error):
+    codex = FakeCodex(error=error)
+    if error:
+        with refused("timeout"):
+            lab.run(codex)
+    else:
+        lab.run(codex)
+    (call,) = codex.execs
+    assert scratch in call["catalog"].parents and call["cwd"] not in call["catalog"].parents
+    assert call["catalog_mode"] == 0o700
+    assert list(scratch.iterdir()) == []
+
+
+@pytest.mark.parametrize("catalog", [
+    (1, BUNDLED),
+    (0, ""),
+    (0, "[]"),
+    (0, "{}"),
+    (0, '{"models": null}'),
+    (0, '{"models": ["gpt-6.3-astra"]}'),
+    (0, '{"models": [], ' + BUNDLED[1:]),
+    (0, bundled()),
+    (0, bundled({**ROW, "slug": "gpt-other"})),
+    (0, bundled(ROW, ROW)),
+    (0, bundled({**ROW, "context_window": 2000})),  # drift under the same version
+    (0, bundled({**ROW, "a_future_tool": True})),
+])
+def test_an_unreviewed_catalog_is_refused_before_the_gate(lab, monkeypatch, scratch, catalog):
+    monkeypatch.setattr(astra, "run_layer1", lambda *args, **kwargs: pytest.fail("gate ran"))
+    codex = FakeCodex(catalog=catalog)
+    with refused("unsupported-catalog"):
+        lab.run(codex)
+    assert codex.execs == [] and lab.latest()["reason_code"] == "unsupported-catalog"
+    assert list(scratch.iterdir()) == []
+
+
+def test_cli_upgrade_during_the_gate_is_refused_before_the_model(lab, monkeypatch):
+    codex = FakeCodex()
+
+    def upgrade(*args, **kwargs):
+        codex.version = (0, "codex-cli 0.179.0\n")
+        return GATE_OUTPUT
+
+    monkeypatch.setattr(astra, "run_layer1", upgrade)
+    with refused("unsupported-version"):
+        lab.run(codex)
+    assert codex.execs == [] and lab.latest()["reason_code"] == "unsupported-version"
 
 
 @pytest.mark.parametrize(("changes", "outcome", "code"), [
@@ -243,6 +376,15 @@ def test_incoherent_turns_are_refused(events):
         parse(*events)
 
 
+@pytest.mark.parametrize("phase", ["started", "completed"])
+@pytest.mark.parametrize("kind", [
+    "command_execution", "file_change", "mcp_tool_call", "web_search", "a_future_tool",
+])
+def test_any_tool_item_is_refused(phase, kind):
+    with refused("tool-use"):
+        parse(THREAD, TURN, item(phase, "t", kind), MESSAGE, DONE)
+
+
 @pytest.mark.parametrize("events", [
     [THREAD, {**TURN, "model": "gpt-other"}, MESSAGE, DONE],
     [{**THREAD, "model": astra.MODEL}, TURN, item("completed", model="gpt-other"), DONE],
@@ -256,6 +398,10 @@ def test_a_conflicting_model_anywhere_is_refused(events):
 @pytest.mark.parametrize(("codex", "reason"), [
     (FakeCodex(error=subprocess.TimeoutExpired(["codex"], 1)), "timeout"),
     (FakeCodex(error=FileNotFoundError()), "unavailable"),
+    (FakeCodex(version=(0, "codex-cli 0.177.0\n")), "unsupported-version"),
+    (FakeCodex(version=(0, "codex-cli 0.178.0-alpha.1\n")), "unsupported-version"),
+    (FakeCodex(version=(0, "")), "unsupported-version"),
+    (FakeCodex(version=(1, "codex-cli 0.178.0\n")), "unsupported-version"),
     (FakeCodex(login=(1, "Not logged in")), "unavailable"),
     (FakeCodex(login=(0, "Logged in using an API key")), "unavailable"),
     (FakeCodex(login=(0, "Error: token expired\nLogged in using ChatGPT\n")), "unavailable"),
@@ -482,6 +628,7 @@ def test_check_rejects_any_changed_request(lab, changes):
 
 @pytest.mark.parametrize(("name", "value"), [
     ("MODEL", "gpt-next"), ("EFFORT", "low"), ("PROVIDER", "other"),
+    ("CODEX_VERSION", "codex-cli 0.179.0"), ("CATALOG_SHA256", "0" * 64),
     ("policy_digest", lambda: "changed"),
 ])
 def test_check_rejects_changed_configuration(lab, monkeypatch, name, value):
