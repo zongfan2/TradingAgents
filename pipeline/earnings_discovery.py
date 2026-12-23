@@ -18,9 +18,12 @@ import json
 import logging
 import os
 import re
+import stat
 import sys
+import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta, timezone
@@ -29,7 +32,7 @@ from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from pipeline import news_feed
-from pipeline.common import archive_existing, atomic_write, sha256_text, to_utc_iso
+from pipeline.common import atomic_write, sha256_text, to_utc_iso
 
 logger = logging.getLogger("pipeline.earnings_discovery")
 
@@ -82,6 +85,7 @@ DIGEST_MAX_LINES = 8
 
 _SYMBOL_RE = re.compile(r"[A-Z]{1,5}(?:-[A-Z])?")
 _ACCESSION_RE = re.compile(r"\d{10}-\d{2}-\d{6}")
+_INSTANT_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")  # as to_utc_iso writes it
 _DISPLAY_TICKERS_RE = re.compile(r"\(([A-Z0-9.\-]+(?:,\s*[A-Z0-9.\-]+)*)\)\s+\(CIK ")
 
 
@@ -675,13 +679,16 @@ def _session_calendar(spy: dict, found: Mapping[str, dict]) -> list[str]:
     return sorted(set(spy).union(*found.values()))
 
 
-def follow_all(pool: dict, spy: dict, found: Mapping[str, dict]) -> None:
-    """Extend the follow-up of every priced disclosure."""
-    sessions = _session_calendar(spy, found)
+def follow_all(pool: dict, spy: dict, found: Mapping[str, dict], slot_date: date) -> None:
+    """Extend the follow-up of every priced disclosure within retention. An
+    older one is only awaiting its archive, which may already be published:
+    changing it would make every retry differ from that file."""
+    sessions, retained = _session_calendar(spy, found), _retained_since(slot_date)
     for symbol, bars in found.items():
         row = pool[symbol]
         for disclosure in row["disclosures"]:
-            disclosure["followup"] = follow_up(disclosure, row["leads"], bars, spy, sessions=sessions)
+            if disclosure["file_date"] >= retained:
+                disclosure["followup"] = follow_up(disclosure, row["leads"], bars, spy, sessions=sessions)
 
 
 # ---------------------------------------------------------------------------
@@ -826,9 +833,113 @@ def merge(pool: dict, companies: Companies | None, leads: list[dict], disclosure
     return len(unmapped)
 
 
+def _plain_opener(name: str, flags: int) -> int:
+    """For ``open``: a symlink is not followed and a FIFO does not block."""
+    return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+
+def _holds(path: Path, data: bytes, on_sync_error: Callable[[], None],
+           own: os.stat_result | None = None) -> bool | None:
+    """Whether ``path`` is a regular file of exactly ``data`` (and the file
+    ``own``, if given), synced here since its writer may not have done so; None
+    only when opening it finds nothing (ENOENT). Any other error raises, a
+    failed sync after ``on_sync_error()``."""
+    try:
+        handle = open(path, "rb", opener=_plain_opener)  # noqa: SIM115 — closed by the with below
+    except FileNotFoundError:
+        return None
+    with handle:
+        opened = os.fstat(handle.fileno())
+        if own is not None and not os.path.samestat(opened, own):
+            return False
+        if not stat.S_ISREG(opened.st_mode) or handle.read(len(data) + 1) != data:
+            return False
+        try:
+            os.fsync(handle.fileno())  # the descriptor just read, not a reopened path
+        except OSError:
+            on_sync_error()  # recorded here: a failing close would replace this error
+            raise
+        return True
+
+
+def _link_new(path: Path, data: bytes) -> os.stat_result | None:
+    """Link a new synced file of ``data`` at ``path`` and return its identity;
+    None when the name is taken, which is left as it is."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+            own = os.fstat(handle.fileno())
+        try:
+            os.link(tmp_name, path)  # unlike a rename, fails when the name is taken
+        except FileExistsError:
+            return None
+        return own
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+
+
+def _publish_once(path: Path, data: bytes, suspect: bool, on_sync_error: Callable[[], None]) -> str | None:
+    """Create ``path`` with ``data``, never replacing what is there: "fresh" when
+    linked here, "reused" when an equal file was there first, None when it does
+    not hold exactly ``data``. Either way it was read back and synced. For a
+    ``suspect`` path only a file linked here counts."""
+    if not suspect:
+        held = _holds(path, data, on_sync_error)
+        if held is not None:
+            return "reused" if held else None
+    own = _link_new(path, data)
+    if own is None and suspect:
+        return None
+    if _holds(path, data, on_sync_error, own) is not True:
+        return None
+    return "reused" if own is None else "fresh"  # reused: another writer won the link
+
+
+def _sync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _recovery_copy(root: Path, stem: str, data: bytes) -> Path:
+    """Write ``data`` to a new, synced and verified
+    ``disclosure_recovery/<stem>.<32 hex>.json``. Any failure raises, after
+    removing (best effort) the file linked here and no other."""
+    path = root / "disclosure_recovery" / f"{stem}.{uuid.uuid4().hex}.json"
+    own = _link_new(path, data)
+    if own is None:
+        raise FileExistsError(path.name)
+    try:
+        if _holds(path, data, lambda: None, own) is not True:
+            raise OSError("recovery copy does not read back")
+        _sync_dir(path.parent)
+        _sync_dir(root)  # disclosure_recovery/ itself may be new
+    except OSError:
+        with contextlib.suppress(OSError):
+            if os.path.samestat(os.lstat(path), own):
+                os.unlink(path)
+        raise
+    return path
+
+
 def _archive(root: Path, symbol: str, row: dict, disclosure: dict) -> bool:
-    """Write an aging disclosure once to ``disclosures/<accession>.<symbol>.json``;
-    True only when that file holds exactly this record."""
+    """Write an aging disclosure once to ``disclosures/<accession>.<symbol>.json``.
+    True only when that file holds exactly this record and both it and its
+    directory entries are synced. A file that was already there may hide an
+    earlier failed writeback, which no marker need record, so it also takes a new
+    recovery copy.
+
+    A failed sync of that file puts the accession in ``row["archive_unsynced"]``:
+    Linux may then mark the unwritten pages clean, so a later read and sync of
+    the same file prove nothing. Only a file published here afterwards, once the
+    operator has moved the suspect one aside, clears it."""
     adsh = str(disclosure.get("adsh"))
     if not (_ACCESSION_RE.fullmatch(adsh) and _SYMBOL_RE.fullmatch(symbol)):
         logger.warning("earnings discovery: a disclosure without a safe archive name stays in the pool")
@@ -836,15 +947,32 @@ def _archive(root: Path, symbol: str, row: dict, disclosure: dict) -> bool:
     path = root / "disclosures" / f"{adsh}.{symbol}.json"
     content = _dump({"schema": 1, "symbol": symbol, "cik": row.get("cik"), "name": row.get("name"),
                      "disclosure": disclosure})
+    suspect = adsh in row.get("archive_unsynced", [])
+    step = "archive"
+
+    def mark() -> None:
+        row["archive_unsynced"] = sorted({*row.get("archive_unsynced", []), adsh})
+
     try:
-        if not path.exists():
-            atomic_write(path, content)
-        elif path.read_text(encoding="utf-8") != content:
-            logger.warning("earnings discovery: archive %s differs and is not overwritten", path.name)
+        data = content.encode("utf-8")
+        published = _publish_once(path, data, suspect, mark)
+        if published is None:
+            logger.warning("earnings discovery: archive %s %s", path.name,
+                           "failed a sync earlier and is not trusted: move it aside (specs/earnings-discovery.md)"
+                           if suspect else "differs and is not overwritten")
             return False
+        _sync_dir(path.parent)
+        _sync_dir(root)  # disclosures/ itself may be new
+        if published == "reused":
+            step = "recovery copy of archive"
+            copy = _recovery_copy(root, path.stem, data)
+            logger.info("earnings discovery: archive %s was already there — also kept as %s/%s",
+                        path.name, copy.parent.name, copy.name)
     except (OSError, ValueError) as exc:
-        logger.warning("earnings discovery: archive %s failed (%s)", path.name, type(exc).__name__)
+        logger.warning("earnings discovery: %s %s failed (%s)", step, path.name, type(exc).__name__)
         return False
+    if suspect:
+        row["archive_unsynced"].remove(adsh)
     return True
 
 
@@ -1072,6 +1200,58 @@ def run(state_dir: str | Path, brief_dir: str | Path, pool_dir: str | Path, *, s
 _STATUS_RANK = {"ok": 3, "partial": 2, "unavailable": 2, "stale": 2, "empty": 1}  # anything else: 0
 
 
+_SOURCES = ("calendar", "sec", "briefs", "prices", "pool")
+
+
+def _read_snapshot(path: Path, slot_date: date) -> dict | None:
+    """The day's recorded snapshot; None only when opening it finds none
+    (ENOENT). Raises when it cannot be read or is malformed: it can then be
+    neither compared nor named in the archive."""
+    try:
+        try:
+            handle = open(path, encoding="utf-8", opener=_plain_opener)  # noqa: SIM115 — closed by the with below
+        except FileNotFoundError:
+            return None
+        with handle:
+            record = json.load(handle)
+        coverage = record.get("coverage") if isinstance(record, dict) else None
+        if not (isinstance(coverage, dict)
+                and type(record.get("schema")) is int and record["schema"] == 1  # true and 1.0 also equal 1
+                and all(isinstance(coverage.get(key), dict) and isinstance(coverage[key].get("status"), str)
+                        for key in _SOURCES)
+                and isinstance(record.get("candidates"), list)
+                and record.get("slot_date") == slot_date.isoformat()
+                and isinstance(record.get("observed_at"), str) and _INSTANT_RE.fullmatch(record["observed_at"])):
+            raise ValueError(f"malformed snapshot {path.name}")
+        # A real instant, not just its shape. Newer fromisoformat() takes 24:00:00; strptime never does.
+        datetime.strptime(record["observed_at"], "%Y-%m-%dT%H:%M:%SZ")
+        return record
+    except (OSError, ValueError) as exc:
+        logger.warning("earnings discovery: snapshot %s unreadable (%s) — it and its report are left as they are",
+                       path.name, type(exc).__name__)
+        raise
+
+
+def _archive_snapshot(path: Path, observed_at: str) -> None:
+    """Hard-link the snapshot to ``archive/<date>.<observed_at>[.N].json``, never
+    over another revision, and sync. ``path`` stays until it is replaced; the
+    link of a run that failed in between is used again. Any error raises."""
+    folder = path.parent / "archive"
+    folder.mkdir(exist_ok=True)
+    target, counter = folder / f"{path.stem}.{observed_at}{path.suffix}", 1
+    while True:
+        try:
+            os.link(path, target)
+            break
+        except FileExistsError:
+            if os.path.samestat(os.lstat(path), os.lstat(target)):
+                break
+            counter += 1
+            target = folder / f"{path.stem}.{observed_at}.{counter}{path.suffix}"
+    _sync_dir(folder)
+    _sync_dir(path.parent)  # archive/ itself may be new
+
+
 def _worse(coverage: dict, previous: dict | None) -> list[str]:
     """The sources this run read worse than the day's recorded one."""
     before = (previous or {}).get("coverage") or {}
@@ -1079,20 +1259,27 @@ def _worse(coverage: dict, previous: dict | None) -> list[str]:
     def rank(record: dict, key: str) -> int:
         return _STATUS_RANK.get((record.get(key) or {}).get("status"), 0)
 
-    return [key for key in ("calendar", "sec", "briefs", "prices", "pool") if rank(coverage, key) < rank(before, key)]
+    return [key for key in _SOURCES if rank(coverage, key) < rank(before, key)]
 
 
 def _run_locked(root: Path, brief_dir: Path, pool_dir: Path, slot_date: date, now: datetime,
                 user_agent: str, get: news_feed.SecGet, prices: bool) -> dict:
     observed = to_utc_iso(now)
-    if not (root / "reports" / f"{slot_date.isoformat()}.json").exists():
+    try:
+        os.stat(root / "reports" / f"{slot_date.isoformat()}.json")
+    except FileNotFoundError:
         # What a digest sent before this run ends says.
         _write_report(root, slot_date, observed, ["🔎 财报发现（仅研究）：本次运行未完成"])
+    except OSError as exc:  # there may be a report: no placeholder over it
+        logger.warning("earnings discovery: report not checked (%s)", type(exc).__name__)
     try:
-        state = _read_json(root / "pool.json")
-        pool, done, sics = state["candidates"], state["sec_days"], state["sics"]
+        stored = open(root / "pool.json", encoding="utf-8")  # noqa: SIM115 — closed by the with below
     except FileNotFoundError:
         pool, done, sics = {}, {}, {}
+    else:
+        with stored:
+            state = json.load(stored)
+        pool, done, sics = state["candidates"], state["sec_days"], state["sics"]
 
     leads, calendar = fetch_calendar(slot_date)
     disclosures: list[dict] = []
@@ -1119,6 +1306,9 @@ def _run_locked(root: Path, brief_dir: Path, pool_dir: Path, slot_date: date, no
                      calendar["status"] == "ok")
     calendar["unmapped"] = unmapped
     _prune(root, pool, _retained_since(slot_date))
+    state = {"schema": 1, "candidates": pool, "sec_days": done, "sics": sics}
+    if any(row.get("archive_unsynced") for row in pool.values()):
+        atomic_write(root / "pool.json", _dump(state))  # the kernel may not report that error again
     # Bars first: liquidity orders the acceptance lookups, and the follow-up
     # needs the times they find.
     spy, found, price = read_prices(pool, slot_date, now) if prices else ({}, {}, {"status": "skipped"})
@@ -1127,7 +1317,7 @@ def _run_locked(root: Path, brief_dir: Path, pool_dir: Path, slot_date: date, no
     except Exception as exc:
         logger.warning("earnings discovery: acceptance lookups failed (%s)", type(exc).__name__)
         lookup = {"status": "failed"}
-    follow_all(pool, spy, found)
+    follow_all(pool, spy, found, slot_date)
     held, compared = trading_pool(pool_dir, slot_date)
     coverage = {"calendar": calendar, "sec": sec, "briefs": briefs, "prices": price,
                 "timing": {**lookup, **timing_counts(pool, slot_date)}, "pool": compared}
@@ -1135,12 +1325,9 @@ def _run_locked(root: Path, brief_dir: Path, pool_dir: Path, slot_date: date, no
     snapshot = {"schema": 1, "slot_date": slot_date.isoformat(), "observed_at": observed,
                 "coverage": coverage, "candidates": candidates}
 
-    atomic_write(root / "pool.json", _dump({"schema": 1, "candidates": pool, "sec_days": done, "sics": sics}))
+    atomic_write(root / "pool.json", _dump(state))
     path = root / "snapshots" / f"{slot_date.isoformat()}.json"
-    previous = None
-    if path.exists():
-        with contextlib.suppress(OSError, ValueError):
-            previous = _read_json(path)
+    previous = _read_snapshot(path, slot_date)
     worse = _worse(coverage, previous)
     if worse:
         # pool.json keeps what this run did see; the day's record stays whole.
@@ -1150,8 +1337,8 @@ def _run_locked(root: Path, brief_dir: Path, pool_dir: Path, slot_date: date, no
                       digest_text(previous["candidates"], previous["coverage"]))
         return snapshot
     if previous is None or {**previous, "observed_at": observed} != json.loads(_dump(snapshot)):
-        if path.exists():
-            archive_existing(path, str((previous or {}).get("observed_at") or observed))
+        if previous is not None:
+            _archive_snapshot(path, previous["observed_at"])
         atomic_write(path, _dump(snapshot))
     _write_report(root, slot_date, observed, digest_text(candidates, coverage))
     return snapshot

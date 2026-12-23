@@ -157,6 +157,7 @@ No candidate is capped out of the pool; only the digest shortlist is short.
 |---|---|
 | `pool.json` | the persistent candidate pool; leads, disclosures and mentions older than 35 days are dropped, and an emptied candidate leaves it |
 | `disclosures/<accession>.<symbol>.json` | each disclosure dropped for age, written once |
+| `disclosure_recovery/<accession>.<symbol>.<32 hex>.json` | a second copy, only where the archive file was already there when the disclosure was dropped |
 | `snapshots/<date>.json` | the day's full list and coverage; a changed rerun archives the previous revision |
 | `reports/<date>.json` | the digest lines (read again on a digest retry) |
 | `sec_companies.json` | SEC ticker/CIK/name cache |
@@ -166,9 +167,81 @@ days, so a D10 result (and the reversal it may set) can be computed after its
 filing has left the snapshots. Every disclosure dropped for age is therefore
 archived first, other filings by the same issuer included: issuer CIK and name,
 accession, filing date and link, first observation, acceptance time if found,
-and the follow-up as last computed. An archive file is never overwritten; if the
-write fails, or an existing file differs or is unreadable, the disclosure stays
-in `pool.json` and is retried, without widening the price read. Not retained:
+and the follow-up as last computed. An archive file is never overwritten: it is
+published by hard-linking a synced temporary file, which fails if the name is
+taken. Only "no such file" on opening it counts as absent. The disclosure leaves the pool only
+once the path reads back as a regular file (not a symlink) with exactly the
+record's bytes, whoever wrote it, that file has been synced through the same
+descriptor that read it (a restored file or another writer's may never have
+been), and `disclosures/` and its parent directory have then been synced. A file
+that differs or is not regular is not synced. If this run did not create the
+file itself, a new *recovery copy* is needed too (below). Otherwise (it differs
+or is unreadable, the write or any sync fails, or the filesystem has no hard
+links) it stays in `pool.json` with a warning and is retried, without widening
+the price read.
+
+*Recovery copy.* A file that was already there, or that another writer linked
+first, may read back and sync from the page cache although an earlier writeback
+of it failed (next paragraph), and nothing on disk need say so: the writer was
+another program, or our own run died before saving `archive_unsynced`. Such a
+file alone therefore never releases a disclosure. After it and both directories
+have passed the checks above, the expected bytes are written from the pool again
+to a new file, `disclosure_recovery/<accession>.<symbol>.<32 hex>.json`: a
+synced temporary file, hard-linked under a new random name, read back as that
+same regular file with exactly those bytes, synced, then `disclosure_recovery/`
+and its parent synced. Only then does the disclosure leave the pool. A taken name
+is a failure, and an existing recovery copy, even an equal one, is never accepted
+instead. If any step fails the disclosure stays, `archive_unsynced` is not
+touched (it is about the archive file), and the next run tries again with a new
+file. No recovery copy is written for an archive file this run created, one that
+differs, or one listed in `archive_unsynced`.
+
+A failed attempt removes, best effort and under the writer lock, only the file it
+had just linked, so a lasting fault does not pile copies up. No other recovery
+copy is ever removed or replaced. A run that dies, or cannot save `pool.json`,
+after the copy was made leaves that copy, and the next run adds another: at most
+one per waiting disclosure and run. They are small and harmless.
+
+For operators: the log names each new copy (INFO). To find and compare them:
+
+    cd <state_dir>/earnings_discovery
+    ls disclosure_recovery/<accession>.<symbol>.*.json
+    cmp disclosures/<accession>.<symbol>.json disclosure_recovery/<accession>.<symbol>.<32 hex>.json
+
+`cmp` reads the page cache; for what is on disk, compare after a reboot or a
+remount. If they differ, trust the recovery copy: it was written whole from the
+pool, and the archive file is the unproven one. Leave both where they are, since
+nothing reads either back. Keep every recovery copy as long as the archive: it
+may be the only good one. Names starting with `.` are temporary files of a
+killed run and hold nothing the pool lacks; they may be removed under the writer
+lock (`flock -n .lock rm ...`).
+
+*Failed file sync.* After a failed writeback Linux filesystems may mark the
+pages clean while they still hold the unwritten bytes
+([Rebello et al., USENIX ATC 2020](https://www.usenix.org/conference/atc20/presentation/rebello)),
+so a later read and sync of that file can succeed though the disk is wrong. When
+the sync of the archive file itself fails, whoever wrote the file, its accession
+is therefore added to the candidate's `archive_unsynced` list in `pool.json`
+(optional; absent means none), which is saved before the run's price reads.
+While it is listed nothing already at the path is accepted: each run warns, and
+the disclosure leaves the pool, and the accession the list, only when the run
+publishes a new synced file there itself and every later sync succeeds. Other
+failures (open, stat, read, temporary file, directory sync) are retried
+automatically as before. To recover, fix the disk, then move the file aside
+under the writer lock, keeping it as evidence, and let the next run republish:
+
+    cd <state_dir>/earnings_discovery
+    flock -n .lock mv -n disclosures/<accession>.<symbol>.json disclosures/<accession>.<symbol>.json.suspect
+
+Do not copy it back or edit the list. If the republishing run fails or dies
+after creating the new file (a directory sync error, for example), that file is
+not accepted either: move it aside the same way, under another name. Entries
+saved by earlier versions mean the same and are not lifted by a recovery copy.
+
+While it waits its record is frozen: once a filing is more than 35 days old no
+follow-up is computed for it, even when its issuer is priced for another filing,
+a lead or a mention, so every retry offers the bytes first published. A filing
+exactly 35 days old is still followed. Not retained:
 a follow-up never computed (it is archived unfinished), and leads, mentions and
 liquidity beyond what a dated snapshot listed.
 
@@ -176,7 +249,25 @@ All writes are atomic and under a non-blocking lock. A rerun that read any of
 calendar, SEC, briefs, prices or the trading pool worse than the date's recorded
 snapshot keeps that snapshot and its report; `pool.json` still keeps what the
 rerun did see, and the next day's run shows it. An unreadable `pool.json` stops
-the run and is left as it is.
+the run and is left as it is; only "no such file" on opening it starts an empty
+pool.
+
+A changed rerun first hard-links the day's snapshot to
+`snapshots/archive/<date>.<observed_at>.json` (`.2`, `.3`, ... when another
+revision has that name) and syncs `archive/` and `snapshots/`; only then does
+the new snapshot atomically replace it. If any step fails the run stops with the
+earlier snapshot and report in place, and a retry uses the same link again. Only
+"no such file" on opening it counts as no snapshot: one that is unreadable or malformed stops
+the run after `pool.json` is written and is left, with its report, as it is.
+Only the fields needed to name and compare snapshots are checked: the file is a
+JSON object; `schema` is the integer 1, the only version this writer stores;
+`slot_date` is the file's date; `observed_at` is a real UTC instant written
+`YYYY-MM-DDTHH:MM:SSZ`; `coverage` is an object whose `calendar`, `sec`,
+`briefs`, `prices` and `pool` entries are objects with a string `status`; and
+`candidates` is a list. The candidates themselves, the `status` values and the
+rest of `coverage` are not validated. Likewise the "run not finished"
+placeholder is written only when the day has no report, not when checking for
+one fails.
 
 The read budgets (calendar 20 s, tickers 10 s, SEC search 35 s, prices 30 s,
 acceptance 15 s) sum to under the hook's 120 s.
@@ -236,3 +327,15 @@ tests use fixtures):
   alias list.
 - Sector peers exist only for companies whose SIC has been seen in an 8-K.
 - The calendar is Yahoo's and is unverified.
+- `archive_unsynced` covers only a sync error this code saw and then saved. For
+  any other (reported to another process, or its `pool.json` update lost) the
+  archive file may still be wrong on disk after its disclosure left the pool; the
+  recovery copy is then the good one, and nothing detects or repairs the archive
+  file. The price of the marker is that one failed sync, even a harmless one,
+  needs an operator.
+- A recovery copy guards against a failed writeback, not against losing the disk:
+  it is on the same filesystem, and trusts what `fsync` of a new file and of its
+  directories reports. A disk that lies about that, or an earlier failed sync of
+  a directory that a later one hides, is not caught.
+- Disclosures dropped before recovery copies existed have none, and none can be
+  made: the pool no longer holds them.
