@@ -862,12 +862,23 @@ def _holds(path: Path, data: bytes, on_sync_error: Callable[[], None],
         return True
 
 
+def _make_dir(path: Path) -> None:
+    """Create ``path``, and missing parents, unless it is a directory already.
+    ``mkdir(exist_ok=True)`` would also hide any other error, such as EIO, when
+    the directory exists."""
+    try:
+        path.mkdir(parents=True)
+    except FileExistsError:
+        if not stat.S_ISDIR(os.stat(path).st_mode):
+            raise
+
+
 def _link_new(path: Path, data: bytes) -> os.stat_result | None:
     """Link a new synced file of ``data`` at ``path`` and return its identity;
     None when the name is taken, which is left as it is. Raises when the
     temporary name cannot be removed: it may be a writable alias of ``path``,
     which stays."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _make_dir(path.parent)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -896,11 +907,34 @@ def _drop_temporary(name: str, suppress: bool = False) -> None:
             raise
 
 
+def _ack_path(path: Path) -> Path:
+    return path.with_name(path.name + ".republish")
+
+
+def _stray_acknowledgement(path: Path) -> bool:
+    """Whether anything has the acknowledgement's name although ``path`` has no
+    recorded failure, with a warning; True also when that cannot be checked. It
+    is left there: an attempt now could fail a sync, and an acknowledgement older
+    than that failure must not answer it."""
+    ack = _ack_path(path)
+    try:
+        os.lstat(ack)
+        found = "present"
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        found = f"not checked: {type(exc).__name__}"
+    logger.warning("earnings discovery: archive %s has no recorded sync failure, but %s may be stale (%s): not "
+                   "archived until the operator has checked and removed it (specs/earnings-discovery.md)",
+                   path.name, ack.name, found)
+    return True
+
+
 def _acknowledged(path: Path) -> bool:
     """Use up the operator's one-time permission to republish ``path``: the empty
     directory ``<name>.republish`` beside it. False, with a warning, when it is
     absent or invalid or its removal is not synced."""
-    ack = path.with_name(path.name + ".republish")
+    ack = _ack_path(path)
     try:
         os.rmdir(ack)  # refuses a symlink, a file and a directory with content
         _sync_dir(path.parent)
@@ -969,7 +1003,8 @@ def _archive(root: Path, symbol: str, row: dict, disclosure: dict) -> bool:
     Linux may then mark the unwritten pages clean, so a later read and sync of
     the same file prove nothing. Only a file published here afterwards clears it,
     and each attempt, even with nothing at the path, uses up an acknowledgement
-    from the operator."""
+    from the operator. One that is there before any failure is recorded blocks
+    the attempt instead."""
     adsh = str(disclosure.get("adsh"))
     if not (_ACCESSION_RE.fullmatch(adsh) and _SYMBOL_RE.fullmatch(symbol)):
         logger.warning("earnings discovery: a disclosure without a safe archive name stays in the pool")
@@ -978,7 +1013,7 @@ def _archive(root: Path, symbol: str, row: dict, disclosure: dict) -> bool:
     content = _dump({"schema": 1, "symbol": symbol, "cik": row.get("cik"), "name": row.get("name"),
                      "disclosure": disclosure})
     suspect = adsh in row.get("archive_unsynced", [])
-    if suspect and not _acknowledged(path):
+    if not _acknowledged(path) if suspect else _stray_acknowledgement(path):
         return False
     step = "archive"
 
@@ -1270,7 +1305,7 @@ def _archive_snapshot(path: Path, observed_at: str) -> None:
     over another revision, and sync. ``path`` stays until it is replaced; the
     link of a run that failed in between is used again. Any error raises."""
     folder = path.parent / "archive"
-    folder.mkdir(exist_ok=True)
+    _make_dir(folder)
     target, counter = folder / f"{path.stem}.{observed_at}{path.suffix}", 1
     while True:
         try:
