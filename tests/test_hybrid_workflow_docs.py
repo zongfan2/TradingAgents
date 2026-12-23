@@ -2,6 +2,8 @@ from pathlib import Path
 
 import pytest
 
+from devtools.verification.astra_review import CATALOG_SHA256, CODEX_VERSION
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -37,6 +39,41 @@ def test_agent_guide_declares_claude_led_roles_and_required_gate():
     )
     assert "only Read capability" in guide
     assert "does not run shell commands" in guide
+
+
+@pytest.mark.unit
+def test_subscription_free_profile_is_opt_in_and_never_clears_required_review():
+    guide = " ".join((ROOT / "AGENTS.md").read_text(encoding="utf-8").split())
+    profile = guide.partition("### Opt-in subscription-free profile")[2]
+    assert "the Claude-led workflow above stays the default" in profile
+    assert "astra_review run" in profile and "astra_review check" in profile
+    assert "correlated, not independent" in profile
+    assert "always ends `blocked` (exit 5), even when Astra passes" in profile
+    assert "explicit user waiver for the exact SHA" in profile
+    spec = " ".join((ROOT / "specs/development-review.md").read_text(encoding="utf-8").split())
+    for text in (profile, spec):
+        assert "a current, **passing** independent `claude_review` report" in text
+    assert "(development-review.md)" in (ROOT / "specs/README.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.unit
+def test_development_review_spec_records_prior_art_and_the_pinned_cli():
+    spec = (ROOT / "specs/development-review.md").read_text(encoding="utf-8")
+    prior_art = spec.partition("\n## Prior art\n")[2].partition("\n## ")[0]
+    for link, license_name in (
+        ("https://github.com/openai/codex/blob/1009efd55b938f3e7c7e04d2ca19e4e54b2d389d/"
+         "codex-rs/exec/src/cli.rs", "Apache-2.0"),
+        ("https://github.com/pre-commit/pre-commit/blob/e2d26b6868e6eeb7cced42d72e49efb5530876d4/"
+         "pre_commit/store.py", "MIT"),
+    ):
+        (row,) = [line for line in prior_art.splitlines() if link in line]
+        assert f"| {license_name} |" in row
+    assert f"`{CODEX_VERSION}`" in spec and f"`{CATALOG_SHA256}`" in spec
+    updating = spec.partition("\n### Updating the CLI\n")[2].partition("\n## ")[0]
+    assert "Inspect the real request locally" in updating and "`input[*].tools`" in updating
+    index = (ROOT / "specs/README.md").read_text(encoding="utf-8")
+    (row,) = [line for line in index.splitlines() if "(development-review.md)" in line]
+    assert "opt-in; adoption requires a passing independent review gate" in row
 
 
 @pytest.mark.unit

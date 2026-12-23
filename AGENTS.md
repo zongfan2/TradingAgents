@@ -3,8 +3,10 @@
 This is a local research fork of [TauricResearch/TradingAgents](https://github.com/TauricResearch/TradingAgents)
 used to compare LLM backends (DeepSeek V4 / Claude Sonnet 5 / GPT-5.6) on one
 multi-agent trading pipeline, and to build a **macro-brief subsystem** around it.
-Claude Code leads development in this repo; independent review runs as separate,
-isolated Claude sessions. **Specs are the source of truth for cross-agent work:
+Claude Code leads development in this repo by default; independent review runs as
+separate, isolated Claude sessions. The user may opt in to a
+[subscription-free profile](#opt-in-subscription-free-profile) for routine work;
+it does not replace required independent review. **Specs are the source of truth for cross-agent work:
 see [`specs/README.md`](specs/README.md).**
 
 ## Layout
@@ -62,8 +64,9 @@ Environment lives in `.venv` (Python 3.14, `pip install -e .`). API keys are in
   reviewer receives only Read capability; it does not run shell commands or inspect
   the primary checkout. The builder must not grade its own work in place of this
   review.
-- Codex is no longer part of the development loop. Codex `Builder` entries in
-  existing specs and docs are historical.
+- Codex is not part of this default loop; it builds only under the opt-in
+  subscription-free profile below. Codex `Builder` entries in existing specs and
+  docs are historical.
 
 Run the deterministic gate for every completed change and before handoff:
 
@@ -102,6 +105,34 @@ the reviewed head SHA (reports live under `~/.tradingagents/verification/`):
 Only the user may authorize a waiver, explicitly for the exact bound revision.
 Use `claude_review waive` only with that authorization; its report remains
 visibly `waived`, never `pass`, and becomes stale if the revision changes.
+
+### Opt-in subscription-free profile
+
+Use this only when the user chooses it because no Claude subscription is
+available; the Claude-led workflow above stays the default. A Codex builder
+makes the change, and a separate, isolated Astra 6.3 session at high effort
+reviews it. Both run on the same provider, so the review is correlated, not
+independent. Contract: [`specs/development-review.md`](specs/development-review.md).
+
+```bash
+review=(--base "$(git rev-parse HEAD~1)" --head "$(git rev-parse HEAD)" --scope routine --acceptance "describe the accepted behavior" --risk "why no trigger or score applies" --original-symptom "describe the bug, or none")
+.venv/bin/python -m devtools.verification.astra_review run "${review[@]}"
+.venv/bin/python -m devtools.verification.astra_review check "${review[@]}"
+```
+
+- `run` includes the deterministic gate. Add `--context-file PATH` (repeatable)
+  for tracked files the reviewer needs; it sees nothing else beyond the diff.
+- A `routine` pass covers routine work only. Every mandatory trigger and score
+  above still applies: use `--scope required` for those and for the final
+  merge/PR checkpoint. That scope always ends `blocked` (exit 5), even when
+  Astra passes.
+- Only two things clear `blocked`: a current, **passing** independent
+  `claude_review` report for the intended range and exact head, never a `warn`
+  or `fail`; or an explicit user waiver for the exact SHA through
+  `claude_review waive`. No other cross-provider reviewer is qualified:
+  Bedrock Opus 4.6 is advisory only and DeepSeek is unqualified. Never treat an
+  Astra result as either one, and do not run `claude_review run` or any Claude
+  probe automatically while Claude is disabled.
 
 This development-review policy is separate from runtime D20 (superseding
 D19's collection default): Claude performs collection on Sonnet 5.5 and
