@@ -268,9 +268,37 @@ _SUBSCRIPTION_ENV_KEEP = (*_CODEX_ENV_KEEP, "HOME", "CODEX_HOME", "USER", "LOGNA
 _LOGIN_METHOD_PREFIX = "Logged in using"
 
 
+def _unambiguous_absolute(value: str) -> bool:
+    """An already-absolute path the instruction guard, ``codex login status``
+    and ``codex exec`` all resolve identically, whatever their cwd: no
+    padding/whitespace, no ``~`` (never expanded by codex), no relative path."""
+    return bool(value) and value == value.strip() and not value.startswith("~") and os.path.isabs(value)
+
+
 def subscription_env() -> dict[str, str]:
-    """E4: the sanitized env of a subscription call (no inherited API keys)."""
-    return {name: os.environ[name] for name in _SUBSCRIPTION_ENV_KEEP if name in os.environ}
+    """E4: the sanitized env of a subscription call (no inherited API keys).
+
+    The codex home must be unambiguous before any process starts: an empty
+    ``CODEX_HOME`` is dropped (codex's default ``$HOME/.codex`` applies); a
+    non-empty one, or ``HOME`` when that default is used, must be an absolute
+    path as-is — relative, ``~``-prefixed, padded or whitespace values raise
+    :class:`SubscriptionExitError` (no path echoed). No path is transformed."""
+    from pipeline.llm_routing import SubscriptionExitError
+
+    env = {name: os.environ[name] for name in _SUBSCRIPTION_ENV_KEEP if name in os.environ}
+    if env.get("CODEX_HOME") == "":
+        del env["CODEX_HOME"]
+    if "CODEX_HOME" in env:
+        if not _unambiguous_absolute(env["CODEX_HOME"]):
+            raise SubscriptionExitError(
+                "CODEX_HOME must be an absolute path (no ~, relative path or surrounding "
+                "whitespace) or unset — subscription-exit refuses an ambiguous codex home")
+    elif "HOME" in env and not _unambiguous_absolute(env["HOME"]):
+        raise SubscriptionExitError(
+            "HOME must be an absolute path (no ~, relative path or surrounding whitespace) "
+            "for the default codex home — subscription-exit refuses; or set CODEX_HOME to "
+            "an absolute path")
+    return env
 
 
 #: Global personal-instruction files codex may load from its home even with
@@ -281,17 +309,19 @@ GLOBAL_CODEX_INSTRUCTION_FILES = ("AGENTS.md", "AGENTS.override.md")
 def refuse_global_codex_instructions(env: dict[str, str]) -> None:
     """E4: the subscription call runs on the user's own codex home, so it
     refuses (before any login check or exec) when that home — ``CODEX_HOME``,
-    or ``$HOME/.codex`` when unset/empty — holds a global AGENTS.md or
+    or ``$HOME/.codex`` when unset — holds a global AGENTS.md or
     AGENTS.override.md, symlinks (even dangling) included. Presence only:
     ``lstat``, never read, copied or removed. Any inspection error other
-    than "absent" fails closed. Messages carry no path or content."""
+    than "absent" fails closed. Messages carry no path or content. ``env`` is
+    :func:`subscription_env`'s (already validated absolute, used verbatim so
+    this check, the login check and the exec see the same path)."""
     from pipeline.llm_routing import SubscriptionExitError
 
-    configured = (env.get("CODEX_HOME") or "").strip()
+    configured = env.get("CODEX_HOME")
     label = "$CODEX_HOME" if configured else "~/.codex"
     try:
-        home = Path(configured).expanduser() if configured else (
-            Path(env["HOME"]) if env.get("HOME") else Path.home()) / ".codex"
+        home = Path(configured) if configured else (
+            Path(env["HOME"]) if "HOME" in env else Path.home()) / ".codex"
     except (KeyError, RuntimeError, OSError) as exc:
         raise SubscriptionExitError(
             f"cannot locate the codex home to check for global instructions ({type(exc).__name__})") from None
@@ -573,10 +603,10 @@ def _codex_command(
         from pipeline.llm_routing import SubscriptionExitError
 
         model, effort_value, flags = SUBSCRIPTION_EXIT_MODEL, SUBSCRIPTION_EXIT_EFFORT, SUBSCRIPTION_EXIT_CODEX_FLAGS
+        env = subscription_env()  # validates CODEX_HOME/HOME before anything runs
         resolved = codex_executable()
         if resolved is None:
             raise SubscriptionExitError("no native codex binary found")
-        env = subscription_env()
         refuse_global_codex_instructions(env)  # before the login check and the exec
         verify_chatgpt_login(resolved[0], env)
     else:

@@ -205,6 +205,47 @@ def test_a_codex_home_without_global_instructions_proceeds(exit_mode, tmp_path, 
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("name, value", [
+    ("CODEX_HOME", "rel-home"),
+    ("CODEX_HOME", "~/alt-home"),
+    ("CODEX_HOME", "~"),
+    ("CODEX_HOME", "   "),
+    ("CODEX_HOME", " /padded/codex "),
+    ("HOME", "rel-home"),
+    ("HOME", "~/alt-home"),
+    ("HOME", ""),
+    ("HOME", "/padded/home "),
+])
+def test_an_ambiguous_codex_home_is_refused_before_any_process(exit_mode, monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+
+    def no_process(argv, **kwargs):
+        raise AssertionError(f"launched {argv!r}")
+
+    monkeypatch.setattr(claude_cli.subprocess, "run", no_process)
+    with pytest.raises(SubscriptionExitError, match="absolute path") as info:
+        claude_cli.claude_command("claude-sonnet-5-5", "medium")
+    assert "alt-home" not in str(info.value) and "rel-home" not in str(info.value)
+    assert "padded" not in str(info.value)
+    assert not (exit_mode.state / "codex_home" / "calls").exists() or not any(
+        (exit_mode.state / "codex_home" / "calls").iterdir())
+
+
+@pytest.mark.unit
+def test_empty_codex_home_uses_the_default_and_absolute_values_pass_verbatim(exit_mode, tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", "")  # dropped: codex's default $HOME/.codex applies
+    command = claude_cli.claude_command("claude-sonnet-5-5", "medium")
+    assert "CODEX_HOME" not in claude_cli.call_env(command)
+    assert "CODEX_HOME" not in exit_mode.login.calls[-1][1]["env"]
+    absolute = str(tmp_path / "abs-codex")
+    monkeypatch.setenv("CODEX_HOME", absolute)
+    monkeypatch.setenv("HOME", "relative-home-ignored")  # HOME is not the codex home here
+    command = claude_cli.claude_command("claude-sonnet-5-5", "medium")
+    assert claude_cli.call_env(command)["CODEX_HOME"] == absolute
+    assert exit_mode.login.calls[-1][1]["env"]["CODEX_HOME"] == absolute
+
+
+@pytest.mark.unit
 def test_an_uninspectable_codex_home_fails_closed(exit_mode, monkeypatch):
     real_lstat = claude_cli.os.lstat
 

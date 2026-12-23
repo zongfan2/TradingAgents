@@ -72,12 +72,22 @@ login, a non-zero exit, a timeout (30 s) or a missing binary raises
 `SubscriptionExitError` (the status output is never echoed). No credential
 file is read and the login is never changed.
 
+The codex home must be unambiguous, so the guard below, `codex login status`
+and `codex exec` (which run in different working directories) all resolve
+the same path. When the sanitized env is built — before any check or
+process — an empty `CODEX_HOME` is dropped (codex's default `$HOME/.codex`
+applies); a non-empty `CODEX_HOME`, or `HOME` when the default is used, must
+already be an absolute path: a relative path, a `~`-prefixed value (never
+expanded) or one with surrounding/only whitespace raises
+`SubscriptionExitError` asking for an absolute path, naming no path. Valid
+values are passed verbatim (no expansion or resolution).
+
 Known limit: the call runs on the user's real codex home, and
 `--ignore-user-config --ephemeral` are not guaranteed to keep codex from
 loading a global `AGENTS.md` or `AGENTS.override.md` from it. So before
 every login check and exec (same per-call cadence, no cache) the wrapper
 checks the effective codex home — `CODEX_HOME`, or `$HOME/.codex` when
-`CODEX_HOME` is unset or empty — for either name and, if present (a regular
+`CODEX_HOME` is unset or empty (dropped) — for either name and, if present (a regular
 file or any symlink, even a dangling one), raises `SubscriptionExitError`
 naming only `$CODEX_HOME/<name>` or `~/.codex/<name>`; no process is
 started. Presence only (`lstat`): no file there is read, copied, moved or
@@ -131,6 +141,14 @@ unchanged.
   enabled, so such a call fails rather than silently using outside facts.
 - Not a scheduled shadow test and no runtime Bedrock; the orchestrator's
   schedule is unchanged.
+- The mode is read from the process environment. The orchestrator (and the
+  jobs that call its `.env` load, e.g. daily review) and `pipeline.run_one`
+  fill it from the repo `.env`; direct component commands (`macro_collector`,
+  `ticker_collector`, `pool_builder`, `evaluator`, `analysis_runner`, …) do
+  not, so for manual runs it must be exported in the shell (RUNBOOK 7c) or
+  they take the default Claude CLI route. A direct `analysis_runner` likewise
+  needs `DEEPSEEK_API_KEY` in its environment. By design no `.env` load is
+  added to those commands (production secrets stay out of direct processes).
 
 ## Prior art (specs/README.md rule 6)
 
@@ -142,6 +160,9 @@ covered by [llm-cost.md](llm-cost.md)); no new dependency.
 
 1. The built argv is the native codex binary with the flags of E3, the env
    of E4 has no key, and the login is checked with that env on every command.
+   A relative, `~`-prefixed, padded or whitespace `CODEX_HOME`/`HOME` is
+   refused before any process; an empty `CODEX_HOME` falls back to the
+   default and absolute values pass verbatim.
 2. Each non-ChatGPT or contradictory login status (also after the same
    binary switches to an API key), a status timeout and a missing binary
    fail closed; harmless warning lines do not.

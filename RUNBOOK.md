@@ -709,6 +709,31 @@ grep -q DEEPSEEK_API_KEY .env && echo ok   # required — the slot fails closed 
   an unreadable home fails closed too. The check only tests presence and never
   touches the files: move such a file out yourself, or point `CODEX_HOME` at a
   logged-in home without one, before the slot.
+- `CODEX_HOME` (and `HOME`, when `CODEX_HOME` is unset) must be an absolute
+  path as written: a relative path, `~/…` (not expanded) or surrounding
+  whitespace is refused (`SubscriptionExitError`, no process started). An
+  empty `CODEX_HOME` counts as unset (`~/.codex`). E.g.
+  `export CODEX_HOME="$HOME/.codex-alt"` (the shell expands it), not
+  `CODEX_HOME='~/.codex-alt'`.
+- **Direct commands.** The orchestrator (`orchestrator run …`) and
+  `python -m pipeline.run_one` load the repo `.env`, so the routing set there
+  applies to them. Direct component commands — manual backfills and
+  re-evaluations with `pipeline.macro_collector`, `pipeline.ticker_collector`,
+  `pipeline.pool_builder`, `pipeline.evaluator`, `pipeline.analysis_runner`,
+  etc. — do **not** read `.env`; with the variable only there they silently
+  take the default Claude CLI route. Export it in the same shell first and
+  check it:
+
+  ```bash
+  export TRADINGAGENTS_LLM_ROUTING=subscription-exit
+  python -c 'from pipeline.llm_routing import subscription_exit_active as a; print("subscription-exit" if a() else "NOT ACTIVE")'
+  ```
+
+  A direct `pipeline.analysis_runner` additionally needs `DEEPSEEK_API_KEY`
+  in its environment (it fails closed otherwise): provide it through your
+  usual secret mechanism — never paste the key into docs or history, and do
+  not `source .env` into the shell. Unset the variable (or close the shell)
+  afterwards so later manual commands take the default route again.
 - Recommended for a trial: isolated `TRADINGAGENTS_STATE_DIR`,
   `TRADINGAGENTS_MACRO_BRIEF_DIR` and `TRADINGAGENTS_TICKER_BRIEF_DIR`, so
   the run neither reuses nor overwrites historical briefs, pools and caches.
@@ -785,7 +810,9 @@ collector falls back to core-only.
 flagged claims. Verdicts are revision-bound (`brief_sha256`): re-collecting a
 brief invalidates its old eval, and re-evaluation happens automatically next
 slot (or manually: `python -m pipeline.evaluator <brief-path>`; `--force` to
-override a hash match).
+override a hash match). Under the subscription-exit experiment, export the
+routing in the shell first (§7c "Direct commands") — the evaluator does not
+read `.env`.
 
 **Subscription quota exhaustion.** Under D20 collection *and* evals burn
 the Claude quota (D19 had moved collection to Codex after Claude's monthly
@@ -803,7 +830,9 @@ slot_time + 1 h. Backfill any gap with
 `python -m pipeline.macro_collector --session <s> --date <d>` (and the
 ticker collector likewise, `--tickers CSV` for a subset). Same-day rewrites
 archive the displaced revision (`archive/<name>.<generated_at>`), so ledger
-hashes keep resolving.
+hashes keep resolving. Under the subscription-exit experiment, export the
+routing in the shell first (§7c "Direct commands") — the collectors do not
+read `.env`.
 
 **Timezone notes.** Slot dates and weekday gates resolve in the **session**
 timezone, never host time: the cn slot for Monday fires Sunday evening
