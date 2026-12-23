@@ -40,6 +40,21 @@ def test_agent_guide_declares_claude_led_roles_and_required_gate():
 
 
 @pytest.mark.unit
+def test_subscription_free_profile_is_opt_in_and_never_clears_required_review():
+    guide = " ".join((ROOT / "AGENTS.md").read_text(encoding="utf-8").split())
+    profile = guide.partition("### Opt-in subscription-free profile")[2]
+    assert "the Claude-led workflow above stays the default" in profile
+    assert "astra_review run" in profile and "astra_review check" in profile
+    assert "correlated, not independent" in profile
+    assert "always ends `blocked` (exit 5), even when Astra passes" in profile
+    assert "explicit user waiver for the exact SHA" in profile
+    spec = " ".join((ROOT / "specs/development-review.md").read_text(encoding="utf-8").split())
+    for text in (profile, spec):
+        assert "a current, **passing** independent `claude_review` report" in text
+    assert "(development-review.md)" in (ROOT / "specs/README.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.unit
 def test_review_packet_names_claude_builder_not_codex():
     source = (ROOT / "devtools/verification/claude_review.py").read_text(encoding="utf-8")
     assert "Codex is the builder" not in source

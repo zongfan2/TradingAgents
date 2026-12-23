@@ -50,6 +50,7 @@ specifies Flash for every model-assisted backup role without activating it.
 | [llm-provider-ladder.md](llm-provider-ladder.md) | Claude → OpenAI (GPT, hermetic codex) → DeepSeek routing; monthly OpenAI balance confirmation (`pipeline.llm_budget`) | Claude Code | **Implemented** |
 | [ohlcv-fallback.md](ohlcv-fallback.md) | Incomplete Yahoo OHLCV frames (priceless or missing recent sessions) re-read from Alpaca SIP daily bars when newer | Claude Code | **Implemented** (off until `TRADINGAGENTS_OHLCV_FALLBACK=alpaca`) |
 | [ticker-brief-dossier.md](ticker-brief-dossier.md) | Ticker brief dossier + daily delta (cross-day research dedup) | Claude Code | **Draft** |
+| [development-review.md](development-review.md) | Opt-in subscription-free development review (Astra, same-provider; required scope stays blocked) | Claude Code | **Implemented**, awaiting independent review |
 
 ## System overview
 
