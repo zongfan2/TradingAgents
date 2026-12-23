@@ -157,6 +157,7 @@ No candidate is capped out of the pool; only the digest shortlist is short.
 |---|---|
 | `pool.json` | the persistent candidate pool; leads, disclosures and mentions older than 35 days are dropped, and an emptied candidate leaves it |
 | `disclosures/<accession>.<symbol>.json` | each disclosure dropped for age, written once |
+| `disclosures/<accession>.<symbol>.json.republish` | an empty directory only the operator creates: allows one republication after a failed file sync |
 | `disclosure_recovery/<accession>.<symbol>.<32 hex>.json` | a second copy, only where the archive file was already there when the disclosure was dropped |
 | `snapshots/<date>.json` | the day's full list and coverage; a changed rerun archives the previous revision |
 | `reports/<date>.json` | the digest lines (read again on a digest retry) |
@@ -180,6 +181,11 @@ or is unreadable, the write or any sync fails, or the filesystem has no hard
 links) it stays in `pool.json` with a warning and is retried, without widening
 the price read.
 
+The temporary file is a second name (hard link) of the published one until it is
+removed. If removing it fails, for an archive file or a recovery copy, the
+attempt fails: the disclosure stays, the log names the leftover, and no published
+file is removed or replaced, then or on a retry (*Leftover names* below).
+
 *Recovery copy.* A file that was already there, or that another writer linked
 first, may read back and sync from the page cache although an earlier writeback
 of it failed (next paragraph), and nothing on disk need say so: the writer was
@@ -197,24 +203,59 @@ file. No recovery copy is written for an archive file this run created, one that
 differs, or one listed in `archive_unsynced`.
 
 A failed attempt removes, best effort and under the writer lock, only the file it
-had just linked, so a lasting fault does not pile copies up. No other recovery
-copy is ever removed or replaced. A run that dies, or cannot save `pool.json`,
-after the copy was made leaves that copy, and the next run adds another: at most
-one per waiting disclosure and run. They are small and harmless.
+had just linked, so most lasting faults pile no copies up. When its temporary
+name could not be removed it leaves both names. No other recovery copy is ever
+removed or replaced. A run that dies, or cannot save `pool.json`, after the copy
+was made leaves that copy, and the next run adds another: at most one per waiting
+disclosure and run.
 
-For operators: the log names each new copy (INFO). To find and compare them:
+*For operators.* The commands in this section are for GNU/Linux, in one shell,
+with the filing's own values (an unexported `.env` setting must be typed in):
 
-    cd <state_dir>/earnings_discovery
-    ls disclosure_recovery/<accession>.<symbol>.*.json
-    cmp disclosures/<accession>.<symbol>.json disclosure_recovery/<accession>.<symbol>.<32 hex>.json
+    ACCESSION=0001751008-26-000001
+    SYMBOL=APP
+    ARCHIVE="$ACCESSION.$SYMBOL.json"
+    cd "${TRADINGAGENTS_STATE_DIR:-$HOME/.tradingagents}/earnings_discovery"
 
-`cmp` reads the page cache; for what is on disk, compare after a reboot or a
-remount. If they differ, trust the recovery copy: it was written whole from the
-pool, and the archive file is the unproven one. Leave both where they are, since
-nothing reads either back. Keep every recovery copy as long as the archive: it
-may be the only good one. Names starting with `.` are temporary files of a
-killed run and hold nothing the pool lacks; they may be removed under the writer
-lock (`flock -n .lock rm ...`).
+To find and compare the copies:
+
+    for COPY in disclosure_recovery/"$ACCESSION.$SYMBOL".*.json; do
+      cmp "disclosures/$ARCHIVE" "$COPY" && echo "same: $COPY"
+    done
+
+A file in `disclosure_recovery/` is not proof by being there: a failed or killed
+attempt can leave one that was never verified. Verified copies are those a run
+logged as `also kept as disclosure_recovery/...` (INFO), which it does only after
+every check and sync. `cmp` reads the page cache; for what is on disk, compare
+after a reboot or a remount. If files differ:
+
+1. While the disclosure is in `pool.json`, that record is the reference.
+2. Otherwise prefer a copy the log names as verified over the archive file.
+3. If no log names one, or verified copies differ, none is known to be right:
+   check against the filing on EDGAR and the dated snapshots.
+
+Keep every conflicting file, unedited, where it is; nothing reads them back. Keep
+recovery copies as long as the archive: one may be the only good copy.
+
+*Leftover names.* Names starting with `.` in `disclosures/` and
+`disclosure_recovery/` are temporary names a run could not remove or died before
+removing. One may be another name of a published file, so writing to it, truncating
+it or changing its mode changes that file too: never edit one. To see which files
+share its data (use the name from the log):
+
+    LEFTOVER="disclosures/.$ARCHIVE.abcd1234"
+    find disclosures disclosure_recovery -samefile "$LEFTOVER"
+
+If `find` prints another name as well, removing the leftover name (nothing else)
+leaves the file under the other one:
+
+    flock -n .lock rm -- "$LEFTOVER"
+
+If it prints only the leftover, that is the last name of its data, perhaps
+incomplete: keep it until the archive file or a verified recovery copy has been
+checked. No run removes a leftover. A later run may release the disclosure while
+one still shares data with the archive file; as that file was already there, the
+release then rests on a new recovery copy, whose own temporary name was removed.
 
 *Failed file sync.* After a failed writeback Linux filesystems may mark the
 pages clean while they still hold the unwritten bytes
@@ -223,20 +264,61 @@ so a later read and sync of that file can succeed though the disk is wrong. When
 the sync of the archive file itself fails, whoever wrote the file, its accession
 is therefore added to the candidate's `archive_unsynced` list in `pool.json`
 (optional; absent means none), which is saved before the run's price reads.
-While it is listed nothing already at the path is accepted: each run warns, and
-the disclosure leaves the pool, and the accession the list, only when the run
-publishes a new synced file there itself and every later sync succeeds. Other
-failures (open, stat, read, temporary file, directory sync) are retried
-automatically as before. To recover, fix the disk, then move the file aside
-under the writer lock, keeping it as evidence, and let the next run republish:
+While it is listed nothing already at the path, or linked there first by another
+writer, is accepted, and an absent file is not republished either: the fault may
+have lost the name (or all of `disclosures/`), which is no sign that anyone
+looked at the disk. Each run warns and keeps the disclosure until the operator
+acknowledges the fault. Other failures (open, stat, read, temporary file,
+directory sync) of an accession not listed are retried automatically as before.
 
-    cd <state_dir>/earnings_discovery
-    flock -n .lock mv -n disclosures/<accession>.<symbol>.json disclosures/<accession>.<symbol>.json.suspect
+*Acknowledgement.* An empty directory next to the archive file, named after it
+plus `.republish`: `disclosures/<accession>.<symbol>.json.republish`. Only the
+operator creates it, and it allows one attempt for that accession and symbol. For
+a listed accession the run, under the writer lock, first removes it with `rmdir`
+(which refuses a symlink, a file and a directory with content) and syncs
+`disclosures/`. Only then does it try to publish a new file, with all the checks
+and syncs above. If the acknowledgement is absent or invalid, or either step
+fails, nothing is published. Once removed it is used up whatever follows: a
+taken name, a failed write or sync, or a killed run. The disclosure leaves the
+pool, and the accession the list, only when that attempt succeeds completely.
+For an accession that is not listed the name is never looked at.
 
-Do not copy it back or edit the list. If the republishing run fails or dies
-after creating the new file (a directory sync error, for example), that file is
-not accepted either: move it aside the same way, under another name. Entries
-saved by earlier versions mean the same and are not lifted by a recovery copy.
+To recover, first repair the disk or filesystem and make sure it is mounted
+writable; an acknowledgement given earlier only repeats the fault. Then, in the
+shell set up above, move whatever is at the path into a new evidence directory
+and acknowledge:
+
+    flock -n .lock sh -eu -c '
+      archive="disclosures/$1"
+      mkdir -p disclosures
+      if [ -e "$archive" ] || [ -L "$archive" ]; then
+        evidence=$(mktemp -d "$archive.suspect.XXXXXX")
+        mv -nT "$archive" "$evidence/$1"
+        sync "$evidence"
+      fi
+      sync disclosures .
+      mkdir "$archive.republish"
+    ' sh "$ARCHIVE"
+
+This also covers a lost file (there is nothing to move) and a lost `disclosures/`
+(it is made again; other archive files lost with it are not restored, so look for
+their verified recovery copies). The evidence directory is always new, so earlier
+evidence is never overwritten. A non-zero exit means a run holds the lock or a
+step failed; the acknowledgement is made last, so it was not given, unless one
+was already there. The next run then republishes and logs no warning about the
+file. Do not copy evidence back, and do not edit `archive_unsynced`.
+
+- *The attempt failed or was interrupted*, or `pool.json` could not be saved
+  after it: the accession is still listed, the acknowledgement is gone, and a new
+  file may be at the path. It is not accepted. Find the cause and run the same
+  commands again; that file becomes evidence too.
+- *Entries saved by earlier versions* mean the same and need an acknowledgement,
+  even if the suspect file was already moved aside. A recovery copy does not lift
+  them.
+- *Stale acknowledgements.* Create one only for an accession the log warns about.
+  One left for an accession that is not listed would allow an attempt if it were
+  listed later. `find disclosures -name '*.republish'` lists them; remove an
+  unneeded one with `flock -n .lock rmdir "disclosures/$ARCHIVE.republish"`.
 
 While it waits its record is frozen: once a filing is more than 35 days old no
 follow-up is computed for it, even when its issuer is priced for another filing,
@@ -339,3 +421,7 @@ tests use fixtures):
   a directory that a later one hides, is not caught.
 - Disclosures dropped before recovery copies existed have none, and none can be
   made: the pool no longer holds them.
+- The archive relies on a trusted state directory and cooperative operators.
+  Every program that writes there must hold `.lock`; nothing stops one that does
+  not, or one that writes through a leftover name. An acknowledgement carries no
+  identity: the code cannot tell who made it or whether the disk was repaired.
