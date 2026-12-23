@@ -139,8 +139,15 @@ def test_unreadable_dotenv_refuses_without_leaking(dotenv_exit, tmp_path, monkey
     assert str(caught.value) == name and caught.value.__cause__ is None
     refusal = llm_routing.dotenv_only_refusal("x", analysis=True)
     assert refusal and "\n" not in refusal and name in refusal
-    assert f"export {LLM_ROUTING_ENV}" in refusal and llm_routing.SKIP_DOTENV_ENV in refusal
+    # Analysis: the only remedy is repairing .env (export/skip would pass only
+    # this guard, not the later tradingagents import or run_one children).
+    assert "repair it" in refusal and "before running analysis" in refusal
+    assert "export" not in refusal and llm_routing.SKIP_DOTENV_ENV not in refusal
     assert str(tmp_path) not in refusal and FAKE_SECRET not in refusal
+    other = llm_routing.dotenv_only_refusal("x")
+    assert other and "\n" not in other and name in other
+    assert f"export {LLM_ROUTING_ENV}" in other and llm_routing.SKIP_DOTENV_ENV in other
+    assert str(tmp_path) not in other and FAKE_SECRET not in other
     # Explicit route (even empty) and skip-dotenv still win; a missing file is the default.
     for env in ({LLM_ROUTING_ENV: ""}, {LLM_ROUTING_ENV: "deepseek"},
                 {llm_routing.SKIP_DOTENV_ENV: "1"}):
@@ -171,7 +178,11 @@ def test_direct_mains_refuse_cleanly_on_unreadable_dotenv(
     assert main(argv, **kwargs) == 2
     out, err = capsys.readouterr()
     assert out == "" and len(err.strip().splitlines()) == 1 and "Traceback" not in err
-    assert f"export {LLM_ROUTING_ENV}" in err and llm_routing.SKIP_DOTENV_ENV in err
+    if main is ar.main:
+        assert "repair it" in err and "before running analysis" in err
+        assert "export" not in err and llm_routing.SKIP_DOTENV_ENV not in err
+    else:
+        assert f"export {LLM_ROUTING_ENV}" in err and llm_routing.SKIP_DOTENV_ENV in err
     assert str(tmp_path) not in err and FAKE_SECRET not in err
     assert not (tmp_path / "data").exists()
 

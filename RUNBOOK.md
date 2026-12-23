@@ -726,10 +726,15 @@ grep -q DEEPSEEK_API_KEY .env && echo ok   # required — the slot fails closed 
   evaluator and analysis runner refuse before any work (exit 2; only that one
   key is read, nothing is imported or printed). A missing `.env` is the
   ordinary default; one that exists but cannot be read or is not valid
-  UTF-8 makes them refuse too (exit 2, one line, no path or content): export
+  UTF-8 makes them refuse too (exit 2, one line, no path or content). For
+  the collectors, pool builder and evaluator, export
   `TRADINGAGENTS_LLM_ROUTING` to the route you intend, or set
   `TRADINGAGENTS_SKIP_DOTENV=1` only if the process is meant to ignore
-  `.env`. `pipeline.analysis_runner` is
+  `.env`; either only gets past this guard and repairs nothing. For
+  `pipeline.analysis_runner` the only remedy is to repair `.env` (readable,
+  valid UTF-8): exporting the route or the skip would pass this guard only,
+  while its later `tradingagents` import and `run_one` children still load
+  that file. `pipeline.analysis_runner` is
   not itself a CLI step: it starts `run_one` children and passes them the
   route it resolved at startup (empty when unset), so a child never switches
   to a route from `.env` — not even one loaded into the runner itself later
@@ -780,7 +785,12 @@ grep -q DEEPSEEK_API_KEY .env && echo ok   # required — the slot fails closed 
     export TRADINGAGENTS_STATE_DIR="$T/state" TRADINGAGENTS_LEDGER_DIR="$T/ledger" \
            TRADINGAGENTS_POOL_DIR="$T/pools" TRADINGAGENTS_MACRO_BRIEF_DIR="$T/macro" \
            TRADINGAGENTS_TICKER_BRIEF_DIR="$T/tickers" TRADINGAGENTS_CACHE_DIR="$T/cache" \
-           TRADINGAGENTS_CLAUDE_USAGE_LOG="$T/state/claude_usage.jsonl"
+           TRADINGAGENTS_CLAUDE_USAGE_LOG="$T/state/claude_usage.jsonl" \
+           TRADINGAGENTS_OHLCV_FALLBACK_LOG="$T/state/ohlcv_fallback.jsonl" \
+           TRADINGAGENTS_RESULTS_DIR="$T/logs" \
+           TRADINGAGENTS_MEMORY_LOG_PATH="$T/memory/trading_memory.md"
+    # run_one children override the last two per arm; set anyway so nothing
+    # falls back to a production path from .env.
     export TRADINGAGENTS_LLM_ROUTING=subscription-exit
     # Only when testing pools: copy the core list, nothing else.
     # mkdir "$T/pools" && cp ~/.tradingagents/pools/core.us.yaml "$T/pools/"

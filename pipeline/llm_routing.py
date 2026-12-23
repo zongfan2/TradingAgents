@@ -115,6 +115,15 @@ def dotenv_only_refusal(prog: str, *, analysis: bool = False) -> str | None:
         if not dotenv_only_subscription_exit():
             return None
     except DotenvUnreadableError as exc:
+        if analysis:
+            # Exporting the route or skipping .env would only pass this
+            # guard: the later tradingagents import and every run_one child
+            # still load the same file, so the only remedy is to repair it.
+            return (
+                f"{prog}: the repository .env cannot be read as UTF-8 ({exc}) — "
+                "refusing; repair it (make it readable, valid UTF-8) before running "
+                "analysis"
+            )
         return (
             f"{prog}: the repository .env cannot be read as UTF-8 ({exc}), so its "
             f"{LLM_ROUTING_ENV} is unknown — refusing; export {LLM_ROUTING_ENV} explicitly "

@@ -167,10 +167,15 @@ unchanged.
   wins over the file. A missing `.env` is the ordinary default; an existing
   one that cannot be read or is not valid UTF-8 leaves the route unknown, so
   the same commands refuse too (exit 2, one line naming only the error
-  class — no path, no content, no traceback), asking to export
+  class — no path, no content, no traceback); there is no automatic
+  fallback, and an explicit route or the skip still win at this guard. The
+  collectors, pool builder and evaluator ask to export
   `TRADINGAGENTS_LLM_ROUTING` or, only if intended, set
-  `TRADINGAGENTS_SKIP_DOTENV`; there is no automatic fallback, and an
-  explicit route or the skip still win. The analysis runner (not itself a CLI step) binds its
+  `TRADINGAGENTS_SKIP_DOTENV` — either only passes this guard and repairs
+  nothing. The analysis runner's refusal asks only to repair `.env`
+  (readable, valid UTF-8) before analysis: export or skip would pass this
+  guard alone, while its later `tradingagents` import and `run_one`
+  children still load the file. The analysis runner (not itself a CLI step) binds its
   children to the route `load_settings` resolved at startup — taken before
   its resolvers import `tradingagents` (whose import loads `.env` into the
   runner's own environment) — and passes it to every `run_one` child, empty
@@ -210,7 +215,7 @@ covered by [llm-cost.md](llm-cost.md)); no new dependency.
 8. A subscription-exit route only in the repo `.env` makes the direct
    entrypoints refuse with no child, CLI call or write; children receive
    the parent's route, empty when absent; an unreadable or invalid-UTF-8
-   `.env` refuses cleanly without leaking path or content
-   (`tests/test_dotenv_route_guard.py`),
+   `.env` refuses cleanly without leaking path or content, the analysis
+   runner asking only to repair it (`tests/test_dotenv_route_guard.py`),
    also when `.env` is loaded into the runner after its settings
    (`tests/test_subscription_exit.py`).
