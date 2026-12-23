@@ -864,7 +864,9 @@ def _holds(path: Path, data: bytes, on_sync_error: Callable[[], None],
 
 def _link_new(path: Path, data: bytes) -> os.stat_result | None:
     """Link a new synced file of ``data`` at ``path`` and return its identity;
-    None when the name is taken, which is left as it is."""
+    None when the name is taken, which is left as it is. Raises when the
+    temporary name cannot be removed: it may be a writable alias of ``path``,
+    which stays."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
@@ -876,11 +878,38 @@ def _link_new(path: Path, data: bytes) -> os.stat_result | None:
         try:
             os.link(tmp_name, path)  # unlike a rename, fails when the name is taken
         except FileExistsError:
-            return None
-        return own
-    finally:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_name)
+            own = None
+    except BaseException:
+        _drop_temporary(tmp_name, suppress=True)  # the first error is the one to report
+        raise
+    _drop_temporary(tmp_name)
+    return own
+
+
+def _drop_temporary(name: str, suppress: bool = False) -> None:
+    try:
+        os.unlink(name)
+    except OSError as exc:
+        logger.warning("earnings discovery: leftover %s not removed (%s) — it may be another name of a published "
+                       "file: do not edit it (specs/earnings-discovery.md)", name, type(exc).__name__)
+        if not suppress:
+            raise
+
+
+def _acknowledged(path: Path) -> bool:
+    """Use up the operator's one-time permission to republish ``path``: the empty
+    directory ``<name>.republish`` beside it. False, with a warning, when it is
+    absent or invalid or its removal is not synced."""
+    ack = path.with_name(path.name + ".republish")
+    try:
+        os.rmdir(ack)  # refuses a symlink, a file and a directory with content
+        _sync_dir(path.parent)
+    except OSError as exc:
+        logger.warning("earnings discovery: archive %s failed a sync earlier and is not trusted: the operator must "
+                       "move it aside and create %s (%s; specs/earnings-discovery.md)",
+                       path.name, ack.name, type(exc).__name__)
+        return False
+    return True
 
 
 def _publish_once(path: Path, data: bytes, suspect: bool, on_sync_error: Callable[[], None]) -> str | None:
@@ -938,8 +967,9 @@ def _archive(root: Path, symbol: str, row: dict, disclosure: dict) -> bool:
 
     A failed sync of that file puts the accession in ``row["archive_unsynced"]``:
     Linux may then mark the unwritten pages clean, so a later read and sync of
-    the same file prove nothing. Only a file published here afterwards, once the
-    operator has moved the suspect one aside, clears it."""
+    the same file prove nothing. Only a file published here afterwards clears it,
+    and each attempt, even with nothing at the path, uses up an acknowledgement
+    from the operator."""
     adsh = str(disclosure.get("adsh"))
     if not (_ACCESSION_RE.fullmatch(adsh) and _SYMBOL_RE.fullmatch(symbol)):
         logger.warning("earnings discovery: a disclosure without a safe archive name stays in the pool")
@@ -948,6 +978,8 @@ def _archive(root: Path, symbol: str, row: dict, disclosure: dict) -> bool:
     content = _dump({"schema": 1, "symbol": symbol, "cik": row.get("cik"), "name": row.get("name"),
                      "disclosure": disclosure})
     suspect = adsh in row.get("archive_unsynced", [])
+    if suspect and not _acknowledged(path):
+        return False
     step = "archive"
 
     def mark() -> None:
@@ -958,8 +990,8 @@ def _archive(root: Path, symbol: str, row: dict, disclosure: dict) -> bool:
         published = _publish_once(path, data, suspect, mark)
         if published is None:
             logger.warning("earnings discovery: archive %s %s", path.name,
-                           "failed a sync earlier and is not trusted: move it aside (specs/earnings-discovery.md)"
-                           if suspect else "differs and is not overwritten")
+                           "failed a sync earlier and is not trusted: move it aside and acknowledge again "
+                           "(specs/earnings-discovery.md)" if suspect else "differs and is not overwritten")
             return False
         _sync_dir(path.parent)
         _sync_dir(root)  # disclosures/ itself may be new
@@ -969,7 +1001,8 @@ def _archive(root: Path, symbol: str, row: dict, disclosure: dict) -> bool:
             logger.info("earnings discovery: archive %s was already there — also kept as %s/%s",
                         path.name, copy.parent.name, copy.name)
     except (OSError, ValueError) as exc:
-        logger.warning("earnings discovery: %s %s failed (%s)", step, path.name, type(exc).__name__)
+        logger.warning("earnings discovery: %s %s failed (%s)%s", step, path.name, type(exc).__name__,
+                       " — its acknowledgement is used up" if suspect else "")
         return False
     if suspect:
         row["archive_unsynced"].remove(adsh)

@@ -699,7 +699,7 @@ def test_a_d10_no_snapshot_held_survives_pruning_in_the_archive(tmp_path, monkey
     assert not (root / "disclosure_recovery").exists()  # ordinary publications need no second copy
 
 
-@pytest.mark.parametrize("existing",['{"schema": 1}', "{broken", b"\xff", None])
+@pytest.mark.parametrize("existing", ['{"schema": 1}', "{broken", b"\xff", None])
 def test_a_disclosure_stays_until_its_archive_holds_it(tmp_path, monkeypatch, existing):
     old = {"adsh": accession(1), "file_date": "2026-09-01"}
     pool = {"APP": {"cik": 2, "name": "AppLovin", "leads": {}, "mentions": [], "disclosures": [old]}}
@@ -754,6 +754,23 @@ def recovered(root):
     """Everything in the recovery directory, temporary files included."""
     folder = root / "disclosure_recovery"
     return sorted(folder / name for name in os.listdir(folder)) if folder.exists() else []
+
+
+def acknowledge(path):
+    """The operator's one-time permission to republish ``path``."""
+    ack = path.with_name(path.name + ".republish")
+    ack.mkdir()
+    return ack
+
+
+def stuck(real):
+    """An ``os.unlink`` that cannot remove hidden (temporary) names."""
+    def call(target, *args, **kwargs):
+        if Path(target).name.startswith("."):
+            raise OSError(errno.EIO, "unlink failed")
+        return real(target, *args, **kwargs)
+
+    return call
 
 
 def failing(code, real=None, only=None):
@@ -1012,21 +1029,32 @@ def test_an_archive_that_failed_a_sync_is_only_released_by_a_new_file(tmp_path, 
         caplog.clear()
         ed._prune(tmp_path, pool, "2026-10-01")
         assert kept(pool) and pool["APP"]["archive_unsynced"] == [accession(1)]
-        assert "archive" not in synced and "move it aside" in caplog.text
+        assert synced == [] and "move it aside" in caplog.text
         assert path.stat().st_ino == suspect and path.read_bytes() == data
         assert os.listdir(path.parent) == [path.name]
 
+    ack = acknowledge(path)  # given with the suspect file still there
+    ed._prune(tmp_path, pool, "2026-10-01")
+    assert kept(pool) and not ack.exists() and path.stat().st_ino == suspect
+    assert "acknowledge again" in caplog.text and "archive" not in synced
+
     aside = tmp_path / "suspect.json"
     path.rename(aside)
+    acknowledge(path)
     winners.append(data)  # an equal file of another writer is no proof here
     ed._prune(tmp_path, pool, "2026-10-01")
     assert winners == [] and kept(pool) and pool["APP"]["archive_unsynced"] == [accession(1)]
 
     path.unlink()
+    ed._prune(tmp_path, pool, "2026-10-01")
+    assert kept(pool) and os.listdir(path.parent) == []  # the lost race used it up
+
+    acknowledge(path)
     synced.clear()
     ed._prune(tmp_path, pool, "2026-10-01")
 
-    assert pool == {} and synced == ["temporary", "archive", "disclosures", "root"]
+    assert pool == {} and synced == ["disclosures", "temporary", "archive", "disclosures", "root"]
+    assert os.listdir(path.parent) == [path.name]
     assert path.read_bytes() == aside.read_bytes() == data and aside.stat().st_ino == suspect
     assert not (tmp_path / "disclosure_recovery").exists()
     for fd in set(fds):
@@ -1037,16 +1065,161 @@ def test_an_archive_that_failed_a_sync_is_only_released_by_a_new_file(tmp_path, 
 def test_a_repair_whose_directory_sync_fails_needs_the_operator_again(tmp_path, monkeypatch):
     pool, path, data = aged(tmp_path)
     pool["APP"]["archive_unsynced"] = [accession(1)]  # and the suspect was moved aside
+    ack = acknowledge(path)
 
     with monkeypatch.context() as patch:
         patch.setattr(ed, "_sync_dir", failing(errno.EIO, ed._sync_dir, tmp_path))
         ed._prune(tmp_path, pool, "2026-10-01")
     ed._prune(tmp_path, pool, "2026-10-01")
     assert kept(pool) and pool["APP"]["archive_unsynced"] == [accession(1)] and path.read_bytes() == data
+    assert not ack.exists()
 
     path.rename(tmp_path / "suspect.json")
     ed._prune(tmp_path, pool, "2026-10-01")
+    assert kept(pool) and not path.exists()
+
+    acknowledge(path)
+    ed._prune(tmp_path, pool, "2026-10-01")
     assert pool == {} and path.read_bytes() == data
+
+
+@pytest.mark.parametrize("lost", ["file", "directory"])
+def test_a_suspect_archive_that_vanished_is_not_republished_unasked(tmp_path, caplog, lost):
+    """Losing an unsynced directory entry is not an operator moving it aside."""
+    pool, path, data = aged(tmp_path)
+    pool["APP"]["archive_unsynced"] = [accession(1)]
+    if lost == "directory":
+        path.parent.rmdir()
+
+    for _attempt in range(2):
+        caplog.clear()
+        ed._prune(tmp_path, pool, "2026-10-01")
+        assert kept(pool) and pool["APP"]["archive_unsynced"] == [accession(1)]
+        assert not path.exists() and path.parent.exists() is (lost == "file")
+        assert f"create {path.name}.republish (FileNotFoundError" in caplog.text
+
+    path.parent.mkdir(exist_ok=True)
+    acknowledge(path)
+    ed._prune(tmp_path, pool, "2026-10-01")
+    assert pool == {} and path.read_bytes() == data and os.listdir(path.parent) == [path.name]
+
+
+@pytest.mark.parametrize("kind", ["file", "symlink", "dangling", "non-empty", "other", "rmdir error", "sync error"])
+def test_an_invalid_acknowledgement_allows_nothing(tmp_path, monkeypatch, caplog, kind):
+    pool, path, _data = aged(tmp_path)
+    pool["APP"]["archive_unsynced"] = [accession(1)]
+    ack, elsewhere, attempts = path.with_name(path.name + ".republish"), tmp_path / "elsewhere", []
+    if kind == "file":
+        ack.write_bytes(b"")
+    elif kind in ("symlink", "dangling"):
+        ack.symlink_to(elsewhere)
+        if kind == "symlink":
+            elsewhere.mkdir()
+    elif kind == "other":  # the same filing under another symbol
+        acknowledge(path.with_name(f"{accession(1)}.MSFT.json"))
+    else:
+        ack.mkdir()
+        if kind == "non-empty":
+            (ack / "note").write_text("x", encoding="utf-8")
+    before = os.listdir(path.parent)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ed, "_link_new", lambda *args: attempts.append(args))
+        if kind == "rmdir error":
+            patch.setattr(os, "rmdir", failing(errno.EIO))
+        elif kind == "sync error":
+            patch.setattr(ed, "_sync_dir", failing(errno.EIO))
+        ed._prune(tmp_path, pool, "2026-10-01")
+
+    assert kept(pool) and pool["APP"]["archive_unsynced"] == [accession(1)] and attempts == []
+    assert os.listdir(path.parent) == ([] if kind == "sync error" else before)
+    assert elsewhere.exists() is (kind == "symlink") and "the operator must" in caplog.text
+
+
+@pytest.mark.parametrize("step", ["write", "link", "killed", "cleanup"])
+def test_an_acknowledgement_allows_one_attempt_however_it_ends(tmp_path, monkeypatch, step):
+    pool, path, data = aged(tmp_path)
+    pool["APP"]["archive_unsynced"] = [accession(1)]
+    ack = acknowledge(path)
+
+    def killed(*args, **kwargs):
+        assert not ack.exists()  # used up before anything is published
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        if step == "write":
+            patch.setattr(os, "fdopen", lambda fd, mode: ShortWriter(io.FileIO(fd, mode)))
+        elif step == "cleanup":
+            patch.setattr(os, "unlink", stuck(os.unlink))
+        else:
+            patch.setattr(os, "link", killed if step == "killed" else failing(errno.EIO))
+        if step == "killed":
+            with pytest.raises(KeyboardInterrupt):
+                ed._prune(tmp_path, pool, "2026-10-01")
+        else:
+            ed._prune(tmp_path, pool, "2026-10-01")
+    left = {p: p.stat().st_ino for p in path.parent.iterdir()}
+    assert len(left) == (2 if step == "cleanup" else 0)
+
+    ed._prune(tmp_path, pool, "2026-10-01")  # a replay without a new acknowledgement
+    assert kept(pool) and pool["APP"]["archive_unsynced"] == [accession(1)]
+    assert {p: p.stat().st_ino for p in path.parent.iterdir()} == left
+
+    if step == "cleanup":
+        path.rename(tmp_path / "suspect.json")
+    acknowledge(path)
+    ed._prune(tmp_path, pool, "2026-10-01")
+    assert pool == {} and path.read_bytes() == data and path.stat().st_ino not in left.values()
+
+
+def test_an_ordinary_publication_ignores_an_acknowledgement(tmp_path):
+    pool, path, data = aged(tmp_path)
+    ack = acknowledge(path)
+
+    ed._prune(tmp_path, pool, "2026-10-01")
+
+    assert pool == {} and path.read_bytes() == data and ack.is_dir()
+
+
+@pytest.mark.parametrize("where", ["archive", "raced", "recovery"])
+def test_a_temporary_name_that_stays_keeps_the_pool(tmp_path, monkeypatch, caplog, where):
+    """It may be a writable second name of the file just published."""
+    pool, path, data = aged(tmp_path)
+    link = os.link
+
+    def late(source, target, **kwargs):
+        path.write_bytes(data)
+        return link(source, target, **kwargs)
+
+    if where == "recovery":
+        path.write_bytes(data)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", stuck(os.unlink))
+        if where == "raced":
+            patch.setattr(os, "link", late)
+        ed._prune(tmp_path, pool, "2026-10-01")
+
+    left = {p: p.stat().st_ino for p in [*path.parent.iterdir(), *recovered(tmp_path)]}
+    [alias] = [p for p in left if p.name.startswith(".")]
+    assert kept(pool) and "archive_unsynced" not in pool["APP"]
+    assert len(left) == (3 if where == "recovery" else 2) and all(p.read_bytes() == data for p in left)
+    assert alias.stat().st_nlink == (1 if where == "raced" else 2)
+    assert alias.name in caplog.text and f"archive {path.name} failed (OSError)" in caplog.text
+
+    ed._prune(tmp_path, pool, "2026-10-01")  # temporary names can be removed again
+
+    [copy] = set(recovered(tmp_path)) - set(left)
+    assert pool == {} and copy.read_bytes() == data and copy.stat().st_nlink == 1  # shares no leftover's data
+    assert {p: p.stat().st_ino for p in left} == left and all(p.read_bytes() == data for p in left)
+
+
+def test_a_lasting_cleanup_failure_never_releases_the_disclosure(tmp_path, monkeypatch):
+    pool, path, data = aged(tmp_path)
+    monkeypatch.setattr(os, "unlink", stuck(os.unlink))
+
+    for _attempt in range(3):  # the archive first, then its recovery copies
+        ed._prune(tmp_path, pool, "2026-10-01")
+        assert kept(pool) and path.read_bytes() == data
 
 
 def test_a_failed_archive_sync_is_remembered_across_runs(tmp_path, monkeypatch):
@@ -1079,6 +1252,10 @@ def test_a_failed_archive_sync_is_remembered_across_runs(tmp_path, monkeypatch):
         run(tmp_path)
 
     path.rename(root / "suspect.json")
+    run(tmp_path)
+    assert kept(candidates()) and candidates()["APP"]["archive_unsynced"] == [accession(1)] and not path.exists()
+
+    acknowledge(path)
     run(tmp_path)
     assert candidates() == {} and path.read_bytes() == data
     assert not (root / "disclosure_recovery").exists()
