@@ -12,8 +12,17 @@ import pytest
 
 from pipeline import funnel
 from pipeline.config import PipelineConfig
-from pipeline.funnel_events import FunnelEvents
-from tests.test_execution_adapter import BUY_PLAN, write_decision
+from pipeline.funnel_events import FunnelEvents, events_path
+from tests.test_execution_adapter import (
+    BUY_PLAN,
+    SELL_PLAN,
+    SLOT,
+    FakeBroker,
+    broker_order,
+    live_settings,
+    submit_slot,
+    write_decision,
+)
 
 DAY = date(2026, 10, 23)
 D = DAY.isoformat()
@@ -597,6 +606,7 @@ def test_rows_that_are_no_live_order_of_the_slot(tmp_path, row):
 @pytest.mark.parametrize("event", [
     {}, {"dry_run": "false"}, {"dry_run": False, "broker_status": "rejected"},
     {"dry_run": False, "attempt": 9}, {"dry_run": False, "attempt": 2},
+    {"dry_run": True, "attempt": 9}, {"dry_run": True, "broker_status": "rejected"},
 ])
 def test_events_that_are_no_live_order_of_the_slot(tmp_path, event):
     config = make_config(tmp_path)
@@ -605,6 +615,231 @@ def test_events_that_are_no_live_order_of_the_slot(tmp_path, event):
     emit_execute(config, "AAA", "passed", "submitted", **event)
     snap = json.loads(funnel.write_snapshot(config, "us", DAY).read_text(encoding="utf-8"))
     assert ticker_map(snap)["AAA"]["final"] not in ("order-live", "order-dry")
+
+
+NVDA_ENTRY = f"{SLOT.isoformat()}-us-NVDA-entry"
+
+
+def nvda_run(n):
+    return f"{SLOT.isoformat()}-us-NVDA-brief-{n}"
+
+
+def crash_then_recover(config, *, origin, recoverer, lost):
+    """The real adapter on a fake broker: attempt 1 crashes between its live
+    intent and the result, attempt 2 recovers the order; then drop ``lost``."""
+
+    def submit(broker, n, trigger):
+        manual = {"run_id": nvda_run(n), "execute": True} if trigger == "manual" else {}
+        return submit_slot(config, broker, settings=live_settings(), **manual)
+
+    def crash(spec):
+        raise KeyboardInterrupt
+
+    write_decision(config, n=1, trigger=origin)
+    crashing = FakeBroker()
+    crashing.submit_hook = crash
+    with pytest.raises(KeyboardInterrupt):
+        submit(crashing, 1, origin)
+    write_decision(config, n=2, trigger=recoverer)
+    broker = FakeBroker(broker_orders={NVDA_ENTRY: broker_order(NVDA_ENTRY, qty=77)})
+    assert submit(broker, 2, recoverer)["recovered"] == 1
+    assert broker.submitted == []
+    if lost == "event":
+        events_path(config.state_dir, "us", SLOT).unlink()
+    elif lost == "row":
+        path = config.ledger_dir / "orders.jsonl"
+        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        path.write_text("".join(x for x in lines if "recovered-intent" not in x), encoding="utf-8")
+
+
+def nvda_snapshot(config):
+    path = funnel.write_snapshot(config, "us", SLOT)
+    first = path.read_bytes()
+    assert funnel.write_snapshot(config, "us", SLOT).read_bytes() == first
+    snap = json.loads(first)
+    return snap, ticker_map(snap)["NVDA"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("lost", [None, "event", "row"])
+@pytest.mark.parametrize("later_hold", [False, True])
+def test_a_recovered_manual_order_is_never_a_scheduled_one(tmp_path, lost, later_hold):
+    config = make_config(tmp_path)
+    crash_then_recover(config, origin="manual", recoverer="core", lost=lost)
+    if later_hold:
+        write_decision(config, n=3, plan=None, decision="HOLD")
+    snap, nvda = nvda_snapshot(config)
+    assert snap["counts"]["final"]["order-live"] == 0
+    assert nvda["final"] == ("excluded" if later_hold else "unknown")
+    execute = nvda["stages"]["execute"]
+    assert execute["code"] == ("hold" if later_hold else "recovered-other-order")
+    (note,) = [e for e in execute["events"] if e["code"] == "recovered-other-order"]
+    assert (note["details"]["run_id"], note["details"]["origin_run_id"]) == (nvda_run(2), nvda_run(1))
+    assert "ledger/orders.jsonl#manual-recovery" in snap["context"]["inputs"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("lost", [None, "event", "row"])
+@pytest.mark.parametrize("later_hold", [False, True])
+@pytest.mark.parametrize("recoverer", ["manual", "core"])
+def test_a_recovered_scheduled_order_stays_with_its_attempt(tmp_path, recoverer, later_hold, lost):
+    config = make_config(tmp_path)
+    crash_then_recover(config, origin="core", recoverer=recoverer, lost=lost)
+    if lost == "event" and recoverer == "core":
+        # Only the recovery event is lost; the superseded one was written.
+        FunnelEvents(config.state_dir, "us", SLOT, "execution_adapter",
+                     clock=lambda: datetime(2026, 8, 7, 13, 40, tzinfo=timezone.utc)).emit(
+            "execute", "NVDA", "info", "superseded", "x", run_id=nvda_run(1), arm="brief")
+    if later_hold:
+        write_decision(config, n=3, plan=None, decision="HOLD")
+    snap, nvda = nvda_snapshot(config)
+    execute = nvda["stages"]["execute"]
+    assert (nvda["final"], execute["provenance"]) == ("order-live", "reconstructed")
+    details = execute["details"]
+    assert (details["run_id"], details["recorded_run_id"]) == (nvda_run(1), nvda_run(2))
+    assert (details["client_order_id"], details["qty"]) == (NVDA_ENTRY, 77)
+    notes = [e for e in execute["events"] if e["code"] == "recovered-other-order"]
+    assert len(notes) == (1 if recoverer == "core" else 0)
+    label = (f"funnel/us/{SLOT.isoformat()}.events.jsonl" if lost == "row"
+             else "ledger/orders.jsonl") + "#manual-recovery"
+    assert (label in snap["context"]["inputs"]) == (recoverer == "manual")
+
+
+@pytest.mark.unit
+def test_an_attempt_recovering_its_own_order_stays_recorded(tmp_path):
+    config = make_config(tmp_path)
+    write_decision(config, ticker="AAA", date_iso=D, plan=BUY_PLAN)
+    write_order(config, "AAA", "intent")
+    write_order(config, "AAA", "submitted", reason="recovered-intent")
+    emit_execute(config, "AAA", "passed", "submitted", dry_run=False,
+                 client_order_id=f"{D}-us-AAA-entry")
+    snap = funnel.build_snapshot(config, "us", DAY)
+    assert stage(snap, "AAA", "execute") == ("passed", "submitted", "recorded")
+    assert ticker_map(snap)["AAA"]["final"] == "order-live"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("intent", [
+    None,
+    {"attempt": 9},  # no such decision
+    {"client_order_id": f"{D}-us-AAA-close-1"},
+    {"dry_run": True},
+    {"written_at": "2026-10-22T13:45:00Z"},
+])
+def test_a_recovery_without_a_known_origin_is_nobodys_order(tmp_path, intent):
+    config = make_config(tmp_path)
+    for ticker in ("AAA", "BBB"):
+        write_decision(config, ticker=ticker, date_iso=D, plan=BUY_PLAN)
+    if intent is not None:
+        write_order(config, "AAA", "intent", **intent)
+    write_order(config, "AAA", "submitted", reason="recovered-intent")
+    emit_execute(config, "AAA", "passed", "submitted", dry_run=False,
+                 client_order_id=f"{D}-us-AAA-entry")
+    write_order(config, "BBB", "submitted")  # an unrelated live order
+    snap = json.loads(funnel.write_snapshot(config, "us", DAY).read_text(encoding="utf-8"))
+    assert stage(snap, "AAA", "execute") == ("info", None, "unknown")
+    assert ticker_map(snap)["AAA"]["final"] == "unknown"
+    assert ticker_map(snap)["BBB"]["final"] == "order-live"
+
+
+def write_close(config, n, kind="submitted", **fields):
+    write_order(config, "AAA", kind, client_order_id=f"{D}-us-AAA-close-{n}", **{
+        "order_kind": "close", "tif": "day", "stop_price": None, "target_price": None, **fields})
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("with_id", [True, False])
+def test_a_resubmitted_close_replaces_the_recorded_one(tmp_path, with_id):
+    """`run_refresh` places close-2 under close-1's run_id, without an event."""
+    config = make_config(tmp_path)
+    write_decision(config, ticker="AAA", date_iso=D, plan=SELL_PLAN)
+    write_close(config, 1, qty=50)
+    identity = {"client_order_id": f"{D}-us-AAA-close-1"} if with_id else {}
+    emit_execute(config, "AAA", "passed", "submitted", dry_run=False, qty=50, **identity)
+    assert stage(funnel.build_snapshot(config, "us", DAY), "AAA", "execute")[2] == "recorded"
+    write_close(config, 2, qty=20, written_at=f"{D}T20:30:00Z")
+    snap = funnel.build_snapshot(config, "us", DAY)
+    execute = ticker_map(snap)["AAA"]["stages"]["execute"]
+    assert ticker_map(snap)["AAA"]["final"] == "order-live"
+    assert execute["provenance"] == "reconstructed"
+    assert (execute["details"]["client_order_id"], execute["details"]["qty"]) == (
+        f"{D}-us-AAA-close-2", 20)
+    assert execute["events"][0]["details"]["qty"] == 50  # the original event is kept
+
+
+@pytest.mark.unit
+def test_a_resubmitted_close_keeps_the_owner_of_the_recovered_one(tmp_path):
+    config = make_config(tmp_path)
+    write_decision(config, ticker="AAA", trigger="manual", date_iso=D, plan=SELL_PLAN)
+    write_decision(config, ticker="AAA", n=2, date_iso=D, plan=SELL_PLAN)
+    write_close(config, 1, "intent")
+    write_close(config, 1, attempt=2, reason="recovered-intent")
+    for kind in ("intent", "submitted"):
+        write_close(config, 2, kind, attempt=2, written_at=f"{D}T20:30:00Z")
+    snap = funnel.build_snapshot(config, "us", DAY)
+    assert stage(snap, "AAA", "execute") == ("info", "recovered-other-order", "reconstructed")
+    assert ticker_map(snap)["AAA"]["final"] == "unknown"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mark, exact", [
+    ({}, 2), (None, None), ({"other_run": True}, None), ({"arm": "feeds"}, None),
+])
+def test_a_shadowing_manual_attempt_is_named_only_on_evidence(tmp_path, mark, exact):
+    """Attempt 2 was selected; attempt 3 came before the event was written."""
+    config = make_config(tmp_path)
+    write_decision(config, ticker="CCC", date_iso=D, plan=BUY_PLAN)
+    append_manual(config, "CCC", 2, f"{D}T12:00:00Z")
+    append_manual(config, "CCC", 3, f"{D}T13:44:59Z")
+
+    def emitter():
+        return FunnelEvents(config.state_dir, "us", DAY, "execution_adapter", clock=on_slot_day)
+
+    events = emitter()
+    events.emit("execute", "CCC", "info", "superseded", "x", run_id=f"{D}-us-CCC-brief-1", arm="brief")
+    if mark is not None:
+        (emitter() if mark.get("other_run") else events).emit(
+            "execute", "CCC", "excluded", "manual-trigger", "manual-trigger",
+            run_id=f"{D}-us-CCC-brief-2", arm=mark.get("arm", "brief"))
+    snap = json.loads(funnel.write_snapshot(config, "us", DAY).read_text(encoding="utf-8"))
+    assert stage(snap, "CCC", "execute") == ("excluded", "manual-shadowed", "reconstructed")
+    details = ticker_map(snap)["CCC"]["stages"]["execute"]["details"]
+    if exact:
+        assert details["manual_run_id"] == f"{D}-us-CCC-brief-{exact}"
+        assert "manual_candidates" not in details
+    else:
+        assert details["manual_run_id"] is None
+        assert details["manual_candidates"] == [f"{D}-us-CCC-brief-{n}" for n in (2, 3)]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_cn_submission_event_is_no_order(tmp_path, dry_run):
+    config = make_config(tmp_path)
+    write_decision(config, ticker="0700.HK", session="cn", date_iso=D, plan=BUY_PLAN)
+    FunnelEvents(config.state_dir, "cn", DAY, "execution_adapter", clock=on_slot_day).emit(
+        "execute", "0700.HK", "passed", "submitted", "x",
+        run_id=f"{D}-cn-0700.HK-brief-1", arm="brief", dry_run=dry_run)
+    snap = funnel.build_snapshot(config, "cn", DAY)
+    assert snap["context"]["events"] == 1
+    assert stage(snap, "0700.HK", "execute") == ("excluded", "non-us-session", "reconstructed")
+    assert ticker_map(snap)["0700.HK"]["final"] == "excluded"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("outcome, code, details", [
+    ("info", "superseded", {}),
+    ("passed", "submitted", {"dry_run": False}),
+    ("passed", "submitted", {"dry_run": True}),
+])
+def test_an_event_of_another_arm_proves_nothing(tmp_path, outcome, code, details):
+    config = make_config(tmp_path)
+    seed_slot(config)  # CCC brief-1: skip stale-quote
+    append_manual(config, "CCC", 2, f"{D}T12:00:00Z")
+    FunnelEvents(config.state_dir, "us", DAY, "execution_adapter", clock=on_slot_day).emit(
+        "execute", "CCC", outcome, code, "x", run_id=f"{D}-us-CCC-brief-1", arm="feeds", **details)
+    snap = funnel.build_snapshot(config, "us", DAY)
+    assert stage(snap, "CCC", "execute") == ("excluded", "stale-quote", "reconstructed")
 
 
 @pytest.mark.unit

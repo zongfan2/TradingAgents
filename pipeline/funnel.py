@@ -51,6 +51,7 @@ from pipeline.contracts.funnel import SNAPSHOT_SCHEMA_VERSION, FunnelSnapshot
 from pipeline.contracts.ledger import DecisionRecord
 from pipeline.contracts.pool import OPPORTUNITY_CAP, WATCH_CAP, PoolFile, read_pool
 from pipeline.execution_adapter import (
+    _CLOSE_CID_RE,
     _attempt_number,
     _latest_attempts,
     load_decision_records,
@@ -321,6 +322,7 @@ class _Slot:
         self.execute_marks: list[dict] = [
             e for e in self.events if manual_execute(e) and e.get("code") == "manual-trigger"
         ]
+        manual_events = [e for e in self.events if manual_execute(e)]
         self.events = [e for e in self.events if not manual_execute(e)]
         events_label = f"{FUNNEL_DIRNAME}/{self.session}/{self.day}{EVENTS_SUFFIX}"
         inputs.rows(f"{events_label}#slot", self.events)
@@ -366,16 +368,20 @@ class _Slot:
         #: and the live submissions per ticker (superseded attempts included).
         self.order_entries: dict[str, list[Entry]] = {}
         self.live_orders: dict[str, list[Entry]] = {}
-        for row in self.orders:
-            record = self.scheduled.get(row["run_id"])
-            if record is None or row.get("ticker") != record.ticker or row.get("session") != self.session:
-                continue
-            entry = _order_entry(row, record)
-            if entry is None:
-                continue
-            self.order_entries.setdefault(record.run_id, []).append(entry)
-            if is_live_submission(entry):
-                self.live_orders.setdefault(record.ticker, []).append(entry)
+        #: Per ticker: scheduled attempts that recovered an order they did not
+        #: place, and the ``id()`` of the events that recorded a recovery.
+        self.recovery_notes: dict[str, list[Entry]] = {}
+        self.recovery_events: set[int] = set()
+        used = self._bind_orders(
+            day_rows, [*execute_events, *manual_events], {r.run_id: r for r in slot_records}
+        )
+        inputs.rows(
+            "ledger/orders.jsonl#manual-recovery",
+            [row for row in day_rows if id(row) in used and row.get("run_id") in manual],
+        )
+        inputs.rows(
+            f"{events_label}#manual-recovery", [e for e in manual_events if id(e) in used]
+        )
         self.shadowed = self._shadowed(
             [r for r in slot_records if r.trigger == "manual"], execute_events
         )
@@ -383,22 +389,155 @@ class _Slot:
         self.macro_verdict = _verdict(inputs, macro_dir / f"{self.day}.{self.session}.md")
         self.thresholds = self._thresholds()
 
-    def _bound(self, event: dict) -> bool:
-        """The execute event names a scheduled decision of its own ticker."""
-        record = self.scheduled.get((event.get("details") or {}).get("run_id"))
-        return record is not None and record.ticker == event.get("ticker")
+    def _bound(self, event: dict, decisions: dict[str, DecisionRecord] | None = None) -> bool:
+        """The execute event names a us decision (default: a scheduled one)
+        of its own ticker and, when it carries one, arm."""
+        details = event.get("details") or {}
+        record = (self.scheduled if decisions is None else decisions).get(details.get("run_id"))
+        return (
+            self.session == "us"
+            and record is not None
+            and record.ticker == event.get("ticker")
+            and details.get("arm") in (None, record.arm)
+        )
+
+    def _stands(self, event: dict) -> bool:
+        """Whether a recorded execute event may decide the stage: not a
+        recovery of another attempt's order, and a submission only when bound
+        to a scheduled decision and not rejected."""
+        if id(event) in self.recovery_events:
+            return False
+        if event.get("outcome") != "passed":
+            return True
+        status = (event.get("details") or {}).get("broker_status")
+        return self._bound(event) and str(status or "").lower() != "rejected"
+
+    def _bind_orders(
+        self, rows: Sequence[dict], events: Sequence[dict], decisions: dict[str, DecisionRecord]
+    ) -> set[int]:
+        """Attribute the slot day's order rows (manual runs' included) to the
+        attempt that placed each order; returns the ``id()`` of the rows and
+        events a recovery across attempts was resolved from.
+
+        The adapter records a recovered order under the *recovering* run_id,
+        so its owner is the run of the latest earlier live intent for that
+        client_order_id. An event does not say it is a recovery: its ledger
+        row does or, when that is lost, another run's latest intent."""
+
+        def owner(intent: dict | None) -> str | None:
+            record = decisions.get(intent["run_id"]) if intent is not None else None
+            return record.run_id if record is not None and record.ticker == intent["ticker"] else None
+
+        intents: list[dict] = []
+        #: run_id → client_order_id → owner run_id (None: unknown), live rows.
+        owners: dict[str, dict[str | None, str | None]] = {}
+        #: (row, the decision it names, owner run_id, its evidence)
+        found: list[tuple[dict, DecisionRecord, str | None, list[dict]]] = []
+        for row in rows:
+            if row.get("session") != self.session:
+                continue
+            run_id, kind, cid = row["run_id"], row.get("kind"), _client_id(row)
+            live = row.get("dry_run") is False
+            if kind == "intent":
+                if live:
+                    intents.append(row)
+                continue
+            record = decisions.get(run_id)
+            if record is None or row.get("ticker") != record.ticker:
+                continue
+            origin, evidence = run_id, [row]
+            known = owners.setdefault(run_id, {})
+            close = _CLOSE_CID_RE.match(cid or "")
+            if live and kind == "submitted" and row.get("reason") == "recovered-intent":
+                intent = next(
+                    (i for i in reversed(intents)
+                     if cid is not None and _client_id(i) == cid and i.get("ticker") == record.ticker),
+                    None,
+                )
+                origin = owner(intent)
+                if intent is not None:
+                    evidence.append(intent)
+            elif live and close and kind in ("submitted", "skip"):
+                # The refresh re-submits a close under its row's run_id: the
+                # new close belongs to whoever placed the one it replaces.
+                origin = known.get(f"{close['base']}{int(close['n']) - 1}", run_id)
+            if live and kind == "submitted":
+                known[cid] = origin
+            found.append((row, record, origin, evidence))
+
+        lost: list[tuple[dict, DecisionRecord, str | None, list[dict]]] = []
+        for event in events:
+            details = event.get("details") or {}
+            rejected = event.get("code") == "rejected" and details.get("dry_run") is False
+            if not self._bound(event, decisions) or not (rejected or is_live_submission(event)):
+                continue
+            run_id, cid = details["run_id"], _client_id(details)
+            known = owners.get(run_id) or {}
+            if known and (cid is None or cid in known):
+                if any(o != run_id for o in (known.values() if cid is None else (known[cid],))):
+                    self.recovery_events.add(id(event))
+                continue
+            at = _instant(event["written_at"])
+            earlier = [
+                i for i in intents
+                if i.get("ticker") == event["ticker"] and (cid is None or _client_id(i) == cid)
+                and _instant(i["written_at"]) <= at
+            ]
+            if (
+                not earlier
+                or earlier[-1]["run_id"] == run_id
+                or (cid is None and any(i["run_id"] == run_id for i in earlier))
+            ):
+                continue
+            self.recovery_events.add(id(event))
+            row = {**details, "kind": "submitted"}
+            if rejected:
+                row["broker_status"] = "rejected"
+            lost.append((row, decisions[run_id], owner(earlier[-1]), [event, earlier[-1]]))
+
+        used: set[int] = set()
+        # Events first: where both exist, the ledger's rows are the latest word.
+        for row, record, origin, evidence in (*lost, *found):
+            if origin == record.run_id:
+                if record.run_id in self.scheduled:
+                    self._add_order(row, record)
+                continue
+            if record.run_id not in self.scheduled and origin not in self.scheduled:
+                continue
+            used.update(id(item) for item in evidence)
+            if origin in self.scheduled:
+                self._add_order(row, self.scheduled[origin], recorded_run_id=record.run_id)
+            if record.run_id in self.scheduled:
+                note = _recovery_note(row, record, decisions.get(origin) if origin else None)
+                self.order_entries.setdefault(record.run_id, []).append(note)
+                self.recovery_notes.setdefault(record.ticker, []).append(note)
+        return used
+
+    def _add_order(self, row: dict, record: DecisionRecord, **details: Any) -> None:
+        entry = _order_entry(row, record)
+        if entry is None:
+            return
+        entry["details"].update(details)
+        self.order_entries.setdefault(record.run_id, []).append(entry)
+        if is_live_submission(entry):
+            self.live_orders.setdefault(record.ticker, []).append(entry)
 
     def _shadowed(
         self, manual: Sequence[DecisionRecord], execute_events: list[dict]
-    ) -> dict[tuple[str, str], DecisionRecord]:
-        """(ticker, arm) → the manual attempt that shadowed its slot decision.
+    ) -> dict[tuple[str, str], list[str]]:
+        """(ticker, arm) → the manual run that shadowed its slot decision, or
+        every possible one when the files do not say which.
 
         Only the adapter's own ``superseded`` event for that exact run_id
         proves it. A submit run selects its decisions once and then writes for
-        a while, so rows written after a manual decision prove nothing."""
+        a while, so rows written after a manual decision prove nothing — and a
+        manual attempt older than the event may still be newer than the
+        selection: the same run's ``manual-trigger`` skip names the selected one."""
         bound = [e for e in execute_events if self._bound(e)]
-        live = set(self.live_orders) | {e["ticker"] for e in bound if is_live_submission(e)}
-        shadowed: dict[tuple[str, str], DecisionRecord] = {}
+        live = set(self.live_orders) | {
+            e["ticker"] for e in bound if is_live_submission(e) and self._stands(e)
+        }
+        shadowed: dict[tuple[str, str], list[str]] = {}
         for record in self.records:
             trace = [
                 e for e in bound
@@ -415,15 +554,26 @@ class _Slot:
                 for row in self.orders
             ):
                 continue  # this attempt was executed again afterwards
-            later = [
-                m for m in manual
-                if (m.ticker, m.arm) == (record.ticker, record.arm)
-                and _attempt_number(m.run_id) > _attempt_number(record.run_id)
-                and m.decided_at <= at
+            newer = sorted(
+                (m for m in manual
+                 if (m.ticker, m.arm) == (record.ticker, record.arm)
+                 and _attempt_number(m.run_id) > _attempt_number(record.run_id)),
+                key=lambda m: _attempt_number(m.run_id),
+            )
+            emitter = trace[-1].get("run")
+            named = {
+                mark["details"]["run_id"] for mark in self.execute_marks
+                if mark.get("stage") == "execute"  # an event: ledger rows name no emitter
+                and emitter is not None and mark.get("run") == emitter
+                and mark.get("ticker") == record.ticker
+                and mark["details"].get("arm") in (None, record.arm)
+            }
+            selected = [m for m in newer if m.run_id in named] or [
+                m for m in newer if m.decided_at <= at
             ]
-            if later:
-                shadowed[(record.ticker, record.arm)] = max(
-                    later, key=lambda m: _attempt_number(m.run_id)
+            if selected:
+                shadowed[(record.ticker, record.arm)] = list(
+                    dict.fromkeys(m.run_id for m in selected)
                 )
         return shadowed
 
@@ -773,11 +923,16 @@ class _Slot:
             for record in records:
                 shadow = self.shadowed.get((record.ticker, record.arm))
                 if shadow is not None:
+                    exact = shadow[0] if len(shadow) == 1 else None
+                    which = f"manual run {exact}" if exact else (
+                        f"a manual run (one of {', '.join(shadow)}; which one was not recorded)"
+                    )
                     entry = _entry(
                         "excluded", "manual-shadowed",
-                        f"manual run {shadow.run_id} became this ticker/arm's latest attempt; "
+                        f"{which} became this ticker/arm's latest attempt; "
                         "the adapter superseded this decision and skips manual runs",
-                        arm=record.arm, run_id=record.run_id, manual_run_id=shadow.run_id,
+                        arm=record.arm, run_id=record.run_id, manual_run_id=exact,
+                        **({} if exact else {"manual_candidates": shadow}),
                     )
                     arm_results.append(entry)
                     trail.append(entry)
@@ -802,6 +957,7 @@ class _Slot:
                                "a later attempt of this ticker/arm is the slot's decision",
                                arm=record.arm, run_id=record.run_id)
                     )
+            trail.extend([n for n in self.recovery_notes.get(ticker, ()) if n not in trail])
             # A live order stands whatever became of its attempt afterwards.
             live = self.live_orders.get(ticker, [])
             trail.extend([entry for entry in live if entry not in trail])
@@ -821,24 +977,38 @@ class _Slot:
             return entry
         event = result["event"]
         if is_live_submission(rebuilt):
-            recorded = is_live_submission(event) and (
-                event["details"]["run_id"] == rebuilt["details"]["run_id"]
+            recorded = is_live_submission(event) and self._same_order(
+                ticker, event["details"], rebuilt["details"]
             )
         else:
             recorded = not (
                 event.get("code") == "superseded"
-                and rebuilt["outcome"] != "info"
+                and (rebuilt["outcome"] != "info" or "origin_run_id" in rebuilt["details"])
                 and rebuilt["details"].get("arm") == "brief"
             )
         if recorded:
-            return entry
+            notes = [_compact(note) for note in self.recovery_notes.get(ticker, ())]
+            return {**entry, "events": entry["events"] + notes}
         return {**rebuilt, "events": entry["events"] + rebuilt["events"]}
 
+    def _same_order(self, ticker: str, event: dict, order: dict) -> bool:
+        """The event's order is the ledger's: same run_id and
+        client_order_id. Without both ids the run_id decides, if the ledger
+        shows a single live order for it (a close refresh adds a second)."""
+        if event.get("run_id") != order["run_id"]:
+            return False
+        ids = _client_id(event), _client_id(order)
+        if None not in ids:
+            return ids[0] == ids[1]
+        placed = {
+            _client_id(e["details"]) for e in self.live_orders.get(ticker, ())
+            if e["details"]["run_id"] == order["run_id"]
+        }
+        return len(placed) == 1
+
     def snapshot(self) -> dict[str, Any]:
-        # A live submission that names no scheduled decision is no evidence.
         recorded = current_outcomes([
-            e for e in self.events
-            if e.get("stage") != "execute" or not is_live_submission(e) or self._bound(e)
+            e for e in self.events if e.get("stage") != "execute" or self._stands(e)
         ])
         nomination_failed = None
         for (stage, ticker), result in recorded.items():
@@ -952,6 +1122,33 @@ def _instant(value: object) -> datetime | None:
     except (TypeError, ValueError):
         return None
     return moment if moment.tzinfo is not None else None
+
+
+def _client_id(fields: dict) -> str | None:
+    value = fields.get("client_order_id")
+    return value if isinstance(value, str) and value else None
+
+
+def _recovery_note(row: dict, record: DecisionRecord, origin: DecisionRecord | None) -> Entry:
+    """What a recovered order means for the attempt that only recorded it."""
+    details = {
+        "arm": record.arm,
+        "run_id": record.run_id,
+        "client_order_id": row.get("client_order_id"),
+        "broker_status": row.get("broker_status"),
+        "origin_run_id": origin.run_id if origin is not None else None,
+    }
+    if origin is None:
+        return _entry(
+            "info", None,
+            "recovered an order already at the broker; the attempt that placed it is not recorded",
+            UNKNOWN, **details,
+        )
+    return _entry(
+        "info", "recovered-other-order",
+        f"the order belongs to {origin.trigger} run {origin.run_id}; this attempt did not place it",
+        **details,
+    )
 
 
 def _compact(entry: Entry) -> dict[str, Any]:

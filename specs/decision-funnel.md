@@ -188,13 +188,48 @@ stage is `unknown` exactly when its `code` is null.
   included — makes the ticker `order-live` whatever was decided, skipped or
   recorded later, because events are best-effort and the ledger is not. The
   latest such row gives the details. The stage stays `recorded` when the
-  deciding event is that attempt's live `submitted`; otherwise it is
-  `reconstructed` and `events` holds the deciding run's recorded events
-  followed by the ledger trail. A live `submitted` event counts only when
-  bound to a scheduled decision the same way. A row or event without a
-  boolean `dry_run` is never an order, live or dry. Likewise a recorded
-  `superseded` note alone never hides what the ledger shows for the brief
-  arm's current scheduled attempt.
+  deciding event is that same order's live `submitted`: same `run_id` and
+  same `client_order_id` (the close refresh submits a second close under the
+  first one's `run_id`, without an event). When either side has no
+  `client_order_id`, the `run_id` is enough only if the ledger shows one
+  live order for it. Otherwise the stage is `reconstructed` and `events`
+  holds the deciding run's recorded events followed by the ledger trail. A
+  `passed` execute event, live or dry, counts only when bound to a scheduled
+  decision the same way (us slot, `run_id`, ticker, and `details.arm` when
+  present) and not `rejected`; a cn slot stays `non-us-session`. A row or
+  event without a boolean `dry_run` is never an order, live or dry. Likewise
+  a recorded `superseded` note alone never hides what the ledger shows for
+  the brief arm's current scheduled attempt.
+- **Recovered orders belong to the attempt that placed them.** The adapter's
+  crash recovery finds a dangling intent by `client_order_id`, which all
+  attempts of a ticker share, and writes the `recovered-intent` row and its
+  `submitted`/`rejected` event under the *recovering* `run_id`; the event
+  does not say it is a recovery. Before manual runs are left out, the owner
+  is resolved as the run of the latest earlier (ledger order) live `intent`
+  of the slot day with the same `client_order_id`, ticker and session:
+  - a scheduled owner gets the order (`order-live`, `reconstructed`,
+    `details.recorded_run_id` = the run that recorded it), also when a
+    manual or another scheduled attempt recovered it;
+  - an attempt that recovered another run's order gets an `info`
+    `recovered-other-order` note with `details.origin_run_id`, never the
+    order, so a manual order is never a scheduled one. With nothing else to
+    show, the ticker's `final` is `unknown`, as with `dedupe`;
+  - without such an intent, or when its run has no decision row, the owner is
+    unknown: an `info` note with `code: null`, and no order for anyone;
+  - a close the refresh re-submits (`-close-<n+1>`) keeps the owner of the
+    close it replaces.
+
+  The notes stay in the stage's `events` even when a recorded result
+  decides. Manual rows and events used here are hashed under
+  `orders.jsonl#manual-recovery` / `<date>.events.jsonl#manual-recovery`.
+  If the recovery row is lost, its event is still recognised when the latest
+  intent for that order, no later than the event, is another run's (a normal
+  submission writes its own intent first); the order then goes to that
+  intent's run. Limits: if the intents are lost too, a bound event cannot be
+  told from a normal submission and stands as recorded; if both the recovery
+  row and event are lost, the dangling intent alone does not prove that the
+  broker has the order, so none is claimed. Ledger rows are trusted to be in
+  write order; ids are not checked for forgery.
 - **`manual-shadowed`** (`excluded`, `details.manual_run_id`): manual runs
   share the attempt counter, so a manual attempt can make the adapter
   supersede the slot's decision and skip the manual one. This is claimed only
@@ -205,8 +240,15 @@ stage is `unknown` exactly when its `code` is null.
   the ticker. It overrides the recorded `superseded` or an earlier dry
   result. Timing alone proves nothing: a submit run selects its decisions
   once and then writes for a while, so another ticker's or arm's later rows
-  do not show which attempt it selected.
-  Limit: without that event (slots before R1, a lost event write) a manual
+  do not show which attempt it selected. `manual_run_id` names the manual
+  attempt only when it is known: the same emitter `run` also wrote a
+  `manual-trigger` skip for that newer manual `run_id` (same ticker and
+  arm), or only one manual attempt qualifies. Otherwise — another manual
+  attempt can be decided between the adapter's selection and the event — it
+  is `null` and `details.manual_candidates` lists the possible attempts.
+  Limit: a selected manual attempt that is no execution candidate (e.g.
+  HOLD) writes no `manual-trigger`, so it is named only when alone;
+  without that event (slots before R1, a lost event write) a manual
   shadow cannot be told apart; the scheduled attempt's own last result
   stands, else the stage is `unknown`. Snapshots that inferred it from
   timing change when rebuilt.
