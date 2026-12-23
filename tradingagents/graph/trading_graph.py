@@ -236,9 +236,12 @@ class TradingAgentsGraph:
             if max_tokens is not None and max_tokens != "":
                 kwargs["max_tokens"] = _coerce_max_tokens(max_tokens)
 
-        elif provider == "deepseek":
-            if role == "quick" and self.config.get("deepseek_quick_thinking") == "disabled":
-                kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+        elif (
+            provider == "deepseek"
+            and role == "quick"
+            and self.config.get("deepseek_quick_thinking") == "disabled"
+        ):
+            kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
 
         # Sampling temperature is cross-provider: forward it whenever set.
         # float() here so a value coming from a TRADINGAGENTS_TEMPERATURE env
