@@ -31,7 +31,7 @@ from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from pipeline import news_feed
-from pipeline.common import archive_existing, atomic_write, sha256_text, to_utc_iso
+from pipeline.common import atomic_write, sha256_text, to_utc_iso
 
 logger = logging.getLogger("pipeline.earnings_discovery")
 
@@ -84,6 +84,7 @@ DIGEST_MAX_LINES = 8
 
 _SYMBOL_RE = re.compile(r"[A-Z]{1,5}(?:-[A-Z])?")
 _ACCESSION_RE = re.compile(r"\d{10}-\d{2}-\d{6}")
+_INSTANT_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")  # as to_utc_iso writes it
 _DISPLAY_TICKERS_RE = re.compile(r"\(([A-Z0-9.\-]+(?:,\s*[A-Z0-9.\-]+)*)\)\s+\(CIK ")
 
 
@@ -831,15 +832,16 @@ def merge(pool: dict, companies: Companies | None, leads: list[dict], disclosure
     return len(unmapped)
 
 
+def _plain_opener(name: str, flags: int) -> int:
+    """For ``open``: a symlink is not followed and a FIFO does not block."""
+    return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+
 def _holds(path: Path, data: bytes) -> bool | None:
     """Whether ``path`` is a regular file of exactly ``data``; None only when
-    nothing is there (ENOENT). Any other error raises. A symlink is not followed
-    and a FIFO does not block."""
-    def opener(name: str, flags: int) -> int:
-        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
-
+    nothing is there (ENOENT). Any other error raises."""
     try:
-        with open(path, "rb", opener=opener) as handle:
+        with open(path, "rb", opener=_plain_opener) as handle:
             return stat.S_ISREG(os.fstat(handle.fileno()).st_mode) and handle.read(len(data) + 1) == data
     except FileNotFoundError:
         return None
@@ -1121,6 +1123,56 @@ def run(state_dir: str | Path, brief_dir: str | Path, pool_dir: str | Path, *, s
 _STATUS_RANK = {"ok": 3, "partial": 2, "unavailable": 2, "stale": 2, "empty": 1}  # anything else: 0
 
 
+_SOURCES = ("calendar", "sec", "briefs", "prices", "pool")
+
+
+def _read_snapshot(path: Path, slot_date: date) -> dict | None:
+    """The day's recorded snapshot; None only when there is none (ENOENT).
+    Raises when it cannot be read or is malformed: it can then be neither
+    compared nor named in the archive."""
+    try:
+        with open(path, encoding="utf-8", opener=_plain_opener) as handle:
+            record = json.load(handle)
+        coverage = record.get("coverage") if isinstance(record, dict) else None
+        if not (isinstance(coverage, dict)
+                and type(record.get("schema")) is int and record["schema"] == 1  # true and 1.0 also equal 1
+                and all(isinstance(coverage.get(key), dict) and isinstance(coverage[key].get("status"), str)
+                        for key in _SOURCES)
+                and isinstance(record.get("candidates"), list)
+                and record.get("slot_date") == slot_date.isoformat()
+                and isinstance(record.get("observed_at"), str) and _INSTANT_RE.fullmatch(record["observed_at"])):
+            raise ValueError(f"malformed snapshot {path.name}")
+        # A real instant, not just its shape. Newer fromisoformat() takes 24:00:00; strptime never does.
+        datetime.strptime(record["observed_at"], "%Y-%m-%dT%H:%M:%SZ")
+        return record
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        logger.warning("earnings discovery: snapshot %s unreadable (%s) — it and its report are left as they are",
+                       path.name, type(exc).__name__)
+        raise
+
+
+def _archive_snapshot(path: Path, observed_at: str) -> None:
+    """Hard-link the snapshot to ``archive/<date>.<observed_at>[.N].json``, never
+    over another revision, and sync. ``path`` stays until it is replaced; the
+    link of a run that failed in between is used again. Any error raises."""
+    folder = path.parent / "archive"
+    folder.mkdir(exist_ok=True)
+    target, counter = folder / f"{path.stem}.{observed_at}{path.suffix}", 1
+    while True:
+        try:
+            os.link(path, target)
+            break
+        except FileExistsError:
+            if os.path.samestat(os.lstat(path), os.lstat(target)):
+                break
+            counter += 1
+            target = folder / f"{path.stem}.{observed_at}.{counter}{path.suffix}"
+    _sync_dir(folder)
+    _sync_dir(path.parent)  # archive/ itself may be new
+
+
 def _worse(coverage: dict, previous: dict | None) -> list[str]:
     """The sources this run read worse than the day's recorded one."""
     before = (previous or {}).get("coverage") or {}
@@ -1128,15 +1180,19 @@ def _worse(coverage: dict, previous: dict | None) -> list[str]:
     def rank(record: dict, key: str) -> int:
         return _STATUS_RANK.get((record.get(key) or {}).get("status"), 0)
 
-    return [key for key in ("calendar", "sec", "briefs", "prices", "pool") if rank(coverage, key) < rank(before, key)]
+    return [key for key in _SOURCES if rank(coverage, key) < rank(before, key)]
 
 
 def _run_locked(root: Path, brief_dir: Path, pool_dir: Path, slot_date: date, now: datetime,
                 user_agent: str, get: news_feed.SecGet, prices: bool) -> dict:
     observed = to_utc_iso(now)
-    if not (root / "reports" / f"{slot_date.isoformat()}.json").exists():
+    try:
+        os.stat(root / "reports" / f"{slot_date.isoformat()}.json")
+    except FileNotFoundError:
         # What a digest sent before this run ends says.
         _write_report(root, slot_date, observed, ["🔎 财报发现（仅研究）：本次运行未完成"])
+    except OSError as exc:  # there may be a report: no placeholder over it
+        logger.warning("earnings discovery: report not checked (%s)", type(exc).__name__)
     try:
         state = _read_json(root / "pool.json")
         pool, done, sics = state["candidates"], state["sec_days"], state["sics"]
@@ -1186,10 +1242,7 @@ def _run_locked(root: Path, brief_dir: Path, pool_dir: Path, slot_date: date, no
 
     atomic_write(root / "pool.json", _dump({"schema": 1, "candidates": pool, "sec_days": done, "sics": sics}))
     path = root / "snapshots" / f"{slot_date.isoformat()}.json"
-    previous = None
-    if path.exists():
-        with contextlib.suppress(OSError, ValueError):
-            previous = _read_json(path)
+    previous = _read_snapshot(path, slot_date)
     worse = _worse(coverage, previous)
     if worse:
         # pool.json keeps what this run did see; the day's record stays whole.
@@ -1199,8 +1252,8 @@ def _run_locked(root: Path, brief_dir: Path, pool_dir: Path, slot_date: date, no
                       digest_text(previous["candidates"], previous["coverage"]))
         return snapshot
     if previous is None or {**previous, "observed_at": observed} != json.loads(_dump(snapshot)):
-        if path.exists():
-            archive_existing(path, str((previous or {}).get("observed_at") or observed))
+        if previous is not None:
+            _archive_snapshot(path, previous["observed_at"])
         atomic_write(path, _dump(snapshot))
     _write_report(root, slot_date, observed, digest_text(candidates, coverage))
     return snapshot

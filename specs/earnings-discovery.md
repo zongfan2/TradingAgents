@@ -187,6 +187,23 @@ snapshot keeps that snapshot and its report; `pool.json` still keeps what the
 rerun did see, and the next day's run shows it. An unreadable `pool.json` stops
 the run and is left as it is.
 
+A changed rerun first hard-links the day's snapshot to
+`snapshots/archive/<date>.<observed_at>.json` (`.2`, `.3`, ... when another
+revision has that name) and syncs `archive/` and `snapshots/`; only then does
+the new snapshot atomically replace it. If any step fails the run stops with the
+earlier snapshot and report in place, and a retry uses the same link again. Only
+"no such file" counts as no snapshot: one that is unreadable or malformed stops
+the run after `pool.json` is written and is left, with its report, as it is.
+Only the fields needed to name and compare snapshots are checked: the file is a
+JSON object; `schema` is the integer 1, the only version this writer stores;
+`slot_date` is the file's date; `observed_at` is a real UTC instant written
+`YYYY-MM-DDTHH:MM:SSZ`; `coverage` is an object whose `calendar`, `sec`,
+`briefs`, `prices` and `pool` entries are objects with a string `status`; and
+`candidates` is a list. The candidates themselves, the `status` values and the
+rest of `coverage` are not validated. Likewise the "run not finished"
+placeholder is written only when the day has no report, not when checking for
+one fails.
+
 The read budgets (calendar 20 s, tickers 10 s, SEC search 35 s, prices 30 s,
 acceptance 15 s) sum to under the hook's 120 s.
 

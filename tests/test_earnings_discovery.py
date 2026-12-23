@@ -1044,6 +1044,131 @@ def test_a_worse_rerun_keeps_the_days_record(tmp_path, monkeypatch):
     assert "AAA" in pool["candidates"]  # what it did see is not lost
 
 
+def recorded(tmp_path):
+    """The paths of a first good run's snapshot and report."""
+    run(tmp_path, get=sec_get([hit(FIRST)]))
+    root = ed.root_dir(tmp_path / "state")
+    return root / "snapshots" / "2026-11-05.json", root / "reports" / "2026-11-05.json"
+
+
+def changed(tmp_path, **kwargs):
+    return run(tmp_path, get=sec_get([hit(FIRST), hit("0000000010-26-000001", 10, "AAA")]), **kwargs)
+
+
+ARCHIVED = "2026-11-05.2026-11-05T13:00:00Z"
+
+
+def test_a_stat_error_does_not_let_a_worse_rerun_replace_the_snapshot(tmp_path, monkeypatch):
+    """Path.exists() reads a stat EIO as absent on Python 3.14; the snapshot was
+    then neither compared nor archived."""
+    path, report = recorded(tmp_path)
+    before = path.read_bytes(), report.read_bytes()
+    monkeypatch.setattr(os, "stat", failing(errno.EIO, os.stat, path))
+
+    worse = run(tmp_path, get=sec_get(fail_days={"2026-11-04"}), now=NOW + timedelta(hours=1))
+
+    assert worse["coverage"]["sec"]["status"] == "partial"
+    assert (path.read_bytes(), report.read_bytes()) == before
+    assert os.listdir(path.parent) == [path.name]
+
+
+def test_a_report_that_cannot_be_checked_gets_no_placeholder(tmp_path, monkeypatch):
+    _path, report = recorded(tmp_path)
+    before = report.read_bytes()
+    monkeypatch.setattr(os, "stat", failing(errno.EIO, os.stat, report))
+    monkeypatch.setattr(ed, "fetch_calendar", failing(errno.EIO))  # the run ends early
+
+    with pytest.raises(OSError):
+        run(tmp_path)
+
+    assert report.read_bytes() == before
+
+
+def test_changed_reruns_with_one_timestamp_keep_every_revision(tmp_path):
+    path, report = recorded(tmp_path)
+    first = path.read_bytes()
+    changed(tmp_path)
+    second = path.read_bytes()
+
+    run(tmp_path, get=sec_get([hit(FIRST), hit("0000000011-26-000001", 11, "BBB")]))
+
+    archive = path.parent / "archive"
+    assert len({first, second, path.read_bytes()}) == 3
+    assert {p.name: p.read_bytes() for p in archive.iterdir()} == {
+        f"{ARCHIVED}.json": first, f"{ARCHIVED}.2.json": second}
+    assert "BBB" in report.read_text(encoding="utf-8")
+
+
+def test_a_snapshot_read_error_stops_the_run_and_a_retry_archives_it(tmp_path, monkeypatch):
+    path, report = recorded(tmp_path)
+    before = path.read_bytes(), report.read_bytes()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", failing(errno.EIO, os.open, path))
+        with pytest.raises(OSError):
+            changed(tmp_path, now=NOW + timedelta(hours=1))
+    assert (path.read_bytes(), report.read_bytes()) == before
+    assert os.listdir(path.parent) == [path.name]
+    assert "AAA" in json.loads((path.parent.parent / "pool.json").read_text())["candidates"]
+
+    changed(tmp_path, now=NOW + timedelta(hours=2))
+    assert (path.parent / "archive" / f"{ARCHIVED}.json").read_bytes() == before[0] != path.read_bytes()
+
+
+@pytest.mark.parametrize("damage", [
+    lambda record: b"{broken", lambda record: b"\xff", lambda record: b"[]",
+    lambda record: json.dumps({**record, "coverage": {}}).encode(),
+    lambda record: json.dumps({**record, "observed_at": "../../../escaped"}).encode(),
+    lambda record: json.dumps({**record, "observed_at": None}).encode(),
+    lambda record: json.dumps({**record, "observed_at": "2026-99-99T99:99:99Z"}).encode(),
+    lambda record: json.dumps({**record, "observed_at": "2026-02-30T12:00:00Z"}).encode(),
+    lambda record: json.dumps({**record, "observed_at": "2026-07-01T24:00:00Z"}).encode(),
+    lambda record: json.dumps({**record, "schema": 2}).encode(),
+    lambda record: json.dumps({**record, "schema": True}).encode(),
+    lambda record: json.dumps({key: value for key, value in record.items() if key != "schema"}).encode(),
+])
+def test_a_malformed_snapshot_is_left_as_it_is(tmp_path, damage):
+    path, report = recorded(tmp_path)
+    path.write_bytes(damage(json.loads(path.read_text(encoding="utf-8"))))
+    before = path.read_bytes(), report.read_bytes()
+
+    with pytest.raises(ValueError):
+        changed(tmp_path, now=NOW + timedelta(hours=1))
+
+    assert (path.read_bytes(), report.read_bytes()) == before
+    assert os.listdir(path.parent) == [path.name]
+
+
+@pytest.mark.parametrize("step", ["link", "sync archive", "sync snapshots", "replace"])
+def test_a_failed_snapshot_publication_loses_nothing_and_is_retried(tmp_path, monkeypatch, step):
+    path, report = recorded(tmp_path)
+    before = path.read_bytes(), report.read_bytes()
+    archive, replace = path.parent / "archive", os.replace
+
+    def full(source, target):
+        if str(target) == str(path):
+            raise OSError(errno.ENOSPC, "disk full")
+        replace(source, target)
+
+    with monkeypatch.context() as patch:
+        if step == "link":
+            patch.setattr(os, "link", failing(errno.EPERM))
+        elif step == "replace":
+            patch.setattr(os, "replace", full)
+        else:
+            patch.setattr(ed, "_sync_dir", failing(errno.EIO, ed._sync_dir,
+                                                   archive if step == "sync archive" else path.parent))
+        with pytest.raises(OSError):
+            changed(tmp_path, now=NOW + timedelta(hours=1))
+    assert (path.read_bytes(), report.read_bytes()) == before
+    assert sorted(os.listdir(path.parent)) == [path.name, "archive"]
+
+    changed(tmp_path, now=NOW + timedelta(hours=2))
+
+    assert "AAA" in {c["symbol"] for c in json.loads(path.read_text(encoding="utf-8"))["candidates"]}
+    assert {p.name: p.read_bytes() for p in archive.iterdir()} == {f"{ARCHIVED}.json": before[0]}
+
+
 def test_duplicate_filings_rank_on_the_one_that_broke_out_and_fresh_leaders_lead():
     companies = ed.Companies({10: ("Alpha", ["AAA"]), 11: ("Beta", ["BBB"])})
     pool = {}
