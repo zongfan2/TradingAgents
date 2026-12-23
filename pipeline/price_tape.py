@@ -176,3 +176,94 @@ def tape_digest(tape: str) -> str | None:
     None for :data:`UNAVAILABLE`."""
     rows = _ROW.findall(tape)
     return hashlib.sha256("\n".join(rows).encode()).hexdigest() if rows else None
+
+
+# ---------------------------------------------------------------------------
+# P4 — deterministic tape-claim check (subscription-exit mode only)
+# ---------------------------------------------------------------------------
+
+#: The one machine-checkable form of a figure taken from the tape (P4):
+#: ``(2026-12-18 close 92.32, -1.23%) [price tape]`` — the change is optional.
+TAPE_CLAIM_FORMAT = "(YYYY-MM-DD close 123.45, +1.23%) [price tape]"
+_TAPE_MARKER = re.compile(r"\[\s*price\s+tape\s*\]", re.IGNORECASE)
+_TAPE_CLAIM = re.compile(
+    r"\(\s*(?P<day>\d{4}-\d{2}-\d{2})\s+close\s+(?P<close>\d[\d,]*\.\d+)"
+    r"(?:\s*,\s*(?P<change>[+\-−]\d+\.\d+)\s*%)?\s*\)\s*\[\s*price\s+tape\s*\]",
+    re.IGNORECASE,
+)
+#: A claimed close: plain digits, or comma groups of exactly three (``9,2.32`` is malformed).
+_CLOSE_FIGURE = re.compile(r"(?:\d+|\d{1,3}(?:,\d{3})+)\.\d+")
+#: A rendered tape row: date, close as shown, change as shown (``—`` = none).
+_TAPE_ROW = re.compile(
+    r"^\| (\d{4}-\d{2}-\d{2}) \| ([\d,]+\.\d+) \| (—|[+-]\d+\.\d+%)(?: ⚠)? \|$", re.MULTILINE
+)
+
+
+def parse_tape(tape: str) -> dict[date, tuple[float, float | None]]:
+    """``{session: (close, change % or None)}`` from a rendered tape block,
+    exactly as the writer saw it; ``{}`` for :data:`UNAVAILABLE`."""
+    rows: dict[date, tuple[float, float | None]] = {}
+    for day, close, change in _TAPE_ROW.findall(tape):
+        rows[date.fromisoformat(day)] = (
+            float(close.replace(",", "")),
+            None if change == "—" else float(change.rstrip("%")),
+        )
+    return rows
+
+
+def _matches(claimed: str, actual: float) -> bool:
+    """``claimed`` (≥ 2 decimals) equals ``actual`` rounded to its own
+    precision: ``92.32`` matches 92.3200, ``192.32`` never does."""
+    decimals = len(claimed.split(".")[1])
+    if decimals < 2:
+        return False
+    value = float(claimed.replace(",", "").replace("−", "-"))
+    return abs(value - actual) <= 0.5 * 10 ** -decimals + 1e-9
+
+
+def tape_claim_errors(body: str, tape: str) -> list[str]:
+    """P4: every ``[price tape]`` citation in a brief body must close a
+    :data:`TAPE_CLAIM_FORMAT` claim whose session is in ``tape`` and whose
+    close (and change, when given) match that row. Prose figures without the
+    citation are not parsed (no guessing at other tickers, periods or
+    ambiguous wording). With no tape (:data:`UNAVAILABLE`) nothing is
+    verified, and a ``[price tape]`` citation is itself the error — there
+    was nothing to cite. Messages are fixed text plus the claim's own date
+    and figures; they feed the collector's normal retry."""
+    rows = parse_tape(tape)
+    markers = list(_TAPE_MARKER.finditer(body))
+    if not markers:
+        return []
+    if not rows:
+        return ["brief cites [price tape] but no verified price tape was provided — cite a URL instead"]
+    errors: list[str] = []
+    claimed_ends = set()
+    for claim in _TAPE_CLAIM.finditer(body):
+        claimed_ends.add(claim.end())
+        try:
+            day = date.fromisoformat(claim["day"])
+        except ValueError:
+            errors.append(f"[price tape] claim for {claim['day']}: not a valid calendar date")
+            continue
+        if not _CLOSE_FIGURE.fullmatch(claim["close"]):
+            errors.append(f"[price tape] claim for {claim['day']}: close {claim['close']} is not a "
+                          "well-formed number (digits, optional 3-digit comma groups)")
+            continue
+        row = rows.get(day)
+        if row is None:
+            errors.append(f"[price tape] claim for {claim['day']}: that session is not in the verified tape")
+            continue
+        close, change = row
+        if not _matches(claim["close"], close):
+            shown = f"{close:,.4f}" if close < 1 else f"{close:,.2f}"  # as the tape shows it
+            errors.append(f"[price tape] claim for {claim['day']}: close {claim['close']} does not match "
+                          f"the verified tape ({shown})")
+        if claim["change"] is not None:
+            if change is None:
+                errors.append(f"[price tape] claim for {claim['day']}: the verified tape shows no daily change")
+            elif not _matches(claim["change"].lstrip("+"), change):
+                errors.append(f"[price tape] claim for {claim['day']}: change {claim['change']}% does not "
+                              f"match the verified tape ({change:+.2f}%)")
+    if any(marker.end() not in claimed_ends for marker in markers):
+        errors.append(f"every [price tape] citation must close a claim written exactly as {TAPE_CLAIM_FORMAT}")
+    return errors

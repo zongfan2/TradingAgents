@@ -15,7 +15,12 @@ Routing is decided per run, never mid-graph (one decision = one provider):
 - ``ladder`` — Claude as in ``claude-first``, then OpenAI while the key is
   set, the month's balance is confirmed (``pipeline.llm_budget confirm``)
   and the confirmed balance minus the spend since exceeds the margin, then
-  DeepSeek (specs/llm-provider-ladder.md L1).
+  DeepSeek (specs/llm-provider-ladder.md L1);
+- ``subscription-exit`` — experimental, opt-in (specs/llm-subscription-exit.md):
+  the analysis graph always runs the pure DeepSeek profile (fail closed
+  without ``DEEPSEEK_API_KEY``, no fallback to any other provider) and every
+  CLI step runs native codex on the local ChatGPT login
+  (:mod:`pipeline.claude_cli`) — no Claude executable, no Anthropic service.
 """
 
 from __future__ import annotations
@@ -28,8 +33,33 @@ from pathlib import Path
 
 from pipeline.llm_usage import exhausted_marker, month_spend, remaining_balance
 
-ROUTING_CHOICES = ("claude-first", "claude", "deepseek", "ladder")
+#: specs/llm-subscription-exit.md E1 — the experimental subscription-exit route.
+SUBSCRIPTION_EXIT = "subscription-exit"
+LLM_ROUTING_ENV = "TRADINGAGENTS_LLM_ROUTING"
+ROUTING_CHOICES = ("claude-first", "claude", "deepseek", "ladder", SUBSCRIPTION_EXIT)
 DEFAULT_ANTHROPIC_MONTHLY_BUDGET_USD = 190.0
+
+
+class SubscriptionExitError(RuntimeError):
+    """The subscription-exit route cannot run as configured (fail closed)."""
+
+
+def subscription_exit_active(env: Mapping[str, str] | None = None) -> bool:
+    """Whether ``TRADINGAGENTS_LLM_ROUTING`` selects the subscription-exit
+    route — read on every call, never cached (E1)."""
+    env = os.environ if env is None else env
+    return (env.get(LLM_ROUTING_ENV) or "").strip().lower() == SUBSCRIPTION_EXIT
+
+
+def require_deepseek_key(env: Mapping[str, str] | None = None) -> None:
+    """E2: the subscription-exit analysis graph runs on DeepSeek only; a
+    missing key fails closed — never a fallback to another provider."""
+    env = os.environ if env is None else env
+    if not (env.get("DEEPSEEK_API_KEY") or "").strip():
+        raise SubscriptionExitError(
+            "TRADINGAGENTS_LLM_ROUTING=subscription-exit requires DEEPSEEK_API_KEY "
+            "(the analysis graph has no other provider in this mode)"
+        )
 #: Kept unspent of the confirmed OpenAI balance (the local ledger lags the
 #: provider's own meter by in-flight calls).
 DEFAULT_OPENAI_BALANCE_MARGIN_USD = 5.0
@@ -156,6 +186,9 @@ def choose_profile(
         return RoutingDecision(CLAUDE, "routing=claude", month, spend, budget_usd)
     if routing == "deepseek":
         return RoutingDecision(DEEPSEEK, "routing=deepseek", month, spend, budget_usd)
+    if routing == SUBSCRIPTION_EXIT:
+        require_deepseek_key(env)
+        return RoutingDecision(DEEPSEEK, f"routing={SUBSCRIPTION_EXIT}", month, spend, budget_usd)
     if exhausted_marker(state_dir, month).exists():
         claude_off = "anthropic credits exhausted this month"
     elif spend >= budget_usd:
@@ -206,6 +239,8 @@ def cli_rung(
     R2/L1 rule, except that unset routing keeps the legacy Anthropic CLI."""
     if not routing:
         return "anthropic", "routing unset (legacy)"
+    if routing == SUBSCRIPTION_EXIT:  # E3: native codex on the ChatGPT login
+        return SUBSCRIPTION_EXIT, f"routing={SUBSCRIPTION_EXIT}"
     decision = choose_profile(state_dir, routing, budget_usd, now, env)
     return decision.profile.provider, decision.reason
 

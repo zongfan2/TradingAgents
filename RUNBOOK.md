@@ -667,6 +667,46 @@ tasks needs an elevated Windows shell):
 `ln -s ~/.nvm/versions/node/<version>/bin/codex ~/.local/bin/codex`
 (re-point it after an nvm Node upgrade).
 
+## 7c. Subscription-exit experiment (no Claude; analysis on the PAID DeepSeek API, the ChatGPT subscription covers the codex CLI only)
+
+`TRADINGAGENTS_LLM_ROUTING=subscription-exit` (specs/llm-subscription-exit.md)
+is an **experimental, opt-in** route: analysis on the DeepSeek profile only
+(billed to `DEEPSEEK_API_KEY` — also for a direct `python -m pipeline.run_one`),
+and every CLI step (collectors, pool nomination, evaluator, daily review,
+digest, influencer extraction) on native `codex exec` under your own
+ChatGPT login, pinned to `gpt-6.1-terra` / `medium`, `--ephemeral`,
+read-only, live web search, no shell. Nothing falls back to Claude or to an
+API key.
+
+Before enabling it:
+
+```bash
+codex login            # interactively, choose "Sign in with ChatGPT"
+codex login status     # must print exactly: Logged in using ChatGPT
+grep -q DEEPSEEK_API_KEY .env && echo ok   # required — the slot fails closed without it
+```
+
+- Unset `TRADINGAGENTS_COLLECT_BACKEND` / `TRADINGAGENTS_EVAL_BACKEND` (or keep
+  `claude`): `codex` there is refused in this mode (it would bypass the
+  hermetic call).
+- Usage lines read `billing: chatgpt-subscription`, `billed_usd: 0`; plan
+  usage limits are not metered — a limit is an ordinary failure.
+- New briefs/pools carry `generator: codex-chatgpt-deep-search`, evals
+  `evaluator: codex-chatgpt:gpt-6.1-terra`.
+- Extra gates in this mode only: ticker briefs must write tape figures as
+  `(YYYY-MM-DD close 123.45, +1.23%) [price tape]` and match the tape; pool
+  nominations must re-score every current non-core member (otherwise the
+  pool carries forward).
+- Collector and evaluator share one model (the independence warning names
+  `gpt-6.1-terra`; expected).
+- The ChatGPT login is re-checked before every codex call; switching codex to
+  an API-key login mid-slot fails the next call (no fallback).
+- Recommended for a trial: isolated `TRADINGAGENTS_STATE_DIR`,
+  `TRADINGAGENTS_MACRO_BRIEF_DIR` and `TRADINGAGENTS_TICKER_BRIEF_DIR`, so
+  the run neither reuses nor overwrites historical briefs, pools and caches.
+- Rollback: restore the previous `TRADINGAGENTS_LLM_ROUTING` value (unset for
+  the default, or e.g. `ladder`); nothing else changes.
+
 ## 8. Troubleshooting
 
 **Missed slot.** The watchdog notifies once per session/day when a weekday

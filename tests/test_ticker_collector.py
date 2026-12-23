@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -34,10 +34,32 @@ from tests.claude_envelopes import claude_envelope
 
 DATE = "2026-08-08"
 AS_OF = date(2026, 8, 8)
+#: The collector clock (= make_ticker_brief's default generated_at).
+FIXED_NOW = datetime(2026, 8, 8, 12, 40, tzinfo=timezone.utc)
 
 # ---------------------------------------------------------------------------
 # Fixtures & fakes
 # ---------------------------------------------------------------------------
+
+
+class StepClock:
+    """The collector's ``generated_at`` clock: queued instants first, then
+    :data:`FIXED_NOW` (keeps byte-for-byte comparisons meaningful)."""
+
+    def __init__(self):
+        self.queue = []
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+        return self.queue.pop(0) if self.queue else FIXED_NOW
+
+
+@pytest.fixture(autouse=True)
+def collector_clock(monkeypatch):
+    clock = StepClock()
+    monkeypatch.setattr(ticker_collector, "utc_now", clock)
+    return clock
 
 
 def make_ticker_brief(
@@ -663,14 +685,18 @@ def test_existing_brief_skips_without_invoking_backend(dirs):
 
 
 @pytest.mark.unit
-def test_force_overwrites_and_archives_previous_revision(dirs):
+def test_force_overwrites_and_archives_previous_revision(dirs, collector_clock):
     brief_dir, pool_dir = dirs
     write_pool(pool_dir, core=("NVDA",), opportunity=())
+    # The archive is named by the displaced revision's collector stamp; the
+    # model's own time (09:00) never reaches disk.
     first = make_ticker_brief(generated_at="2026-08-08T11:00:00Z")
     second = make_ticker_brief(generated_at="2026-08-08T12:40:00Z")
-    collect_all("us", as_of=AS_OF, runner=FakeBackend({"NVDA": [first]}))
+    model_time = make_ticker_brief(generated_at="2026-08-08T09:00:00Z")
+    collector_clock.queue.append(datetime(2026, 8, 8, 11, 0, tzinfo=timezone.utc))
+    collect_all("us", as_of=AS_OF, runner=FakeBackend({"NVDA": [model_time]}))
 
-    summary = collect_all("us", as_of=AS_OF, force=True, runner=FakeBackend({"NVDA": [second]}))
+    summary = collect_all("us", as_of=AS_OF, force=True, runner=FakeBackend({"NVDA": [model_time]}))
     assert summary.written == 1
     target = brief_dir / "NVDA" / f"{DATE}.md"
     assert target.read_text(encoding="utf-8") == second
@@ -1179,9 +1205,10 @@ def test_cli_unreadable_pool_exits_one(dirs, capsys):
 
 
 @pytest.mark.unit
-def test_cli_tickers_and_force_flags(dirs, capsys):
+def test_cli_tickers_and_force_flags(dirs, capsys, collector_clock):
     brief_dir, pool_dir = dirs
     write_pool(pool_dir)
+    collector_clock.queue.append(datetime(2026, 8, 8, 11, 0, tzinfo=timezone.utc))
     first = make_ticker_brief(ticker="AVGO", generated_at="2026-08-08T11:00:00Z")
     assert main(
         ["--session", "us", "--date", DATE, "--tickers", "AVGO"],

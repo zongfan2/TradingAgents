@@ -38,7 +38,7 @@ omit is treated as decaying):
 {{CURRENT_OPPORTUNITY}}
 
 Current watch list (re-score each):
-{{CURRENT_WATCH}}
+{{CURRENT_WATCH}}{{COVERAGE_RULE}}
 
 Layer caps applied after your nomination: {{CAPS}}. Beyond re-scoring the
 tickers above, nominate at most 10 new candidates — quality over quantity; a

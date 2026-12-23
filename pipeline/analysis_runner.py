@@ -85,10 +85,12 @@ from pipeline.llm_routing import (
     DEFAULT_ANTHROPIC_MONTHLY_BUDGET_USD,
     OPENAI,
     ROUTING_CHOICES,
+    SUBSCRIPTION_EXIT,
     Profile,
     RoutingDecision,
     choose_profile,
     openai_usable,
+    require_deepseek_key,
 )
 from pipeline.llm_usage import (
     append_usage,
@@ -2132,6 +2134,10 @@ def run_slot(
     ``emit`` receives one JSON-serializable dict per completed run (R4 stdout
     lines). Per-run failures never abort the slot (R3).
     """
+    if settings.llm_routing == SUBSCRIPTION_EXIT:
+        # specs/llm-subscription-exit.md E2: DeepSeek or nothing — fail the
+        # slot before anything runs, never fall back to another provider.
+        require_deepseek_key()
     date_iso = slot_date.isoformat()
     macro = inspect_macro_brief(resolvers, date_iso, session)
 

@@ -58,8 +58,11 @@ from pipeline.claude_cli import (
     call_env,
     collect_command,
     collect_failed,
+    collect_generator,
     collect_output,
     failure_stdout,
+    subscription_exit_active,
+    subscription_exit_backend_error,
     timeout_stdout,
 )
 from pipeline.common import (
@@ -81,6 +84,7 @@ from pipeline.contracts.briefs import (
     parse_ticker_brief,
     reconcile_sources_count,
     split_frontmatter,
+    stamp_generated_at,
     validate_ticker_brief_path,
 )
 from pipeline.contracts.pool import PoolReadResult, read_pool
@@ -148,6 +152,13 @@ def fanout_backend_timeout(n_jobs: int, concurrency: int, component_budget: floa
 
 #: Injectable subprocess boundary (tests fake this).
 Runner = Callable[[str, str], str]  # (backend, prompt) -> brief text
+#: The collector's own clock for ``generated_at`` (ticker contract
+#: "Timestamp provenance"); tests inject a fixed one.
+Clock = Callable[[], datetime]
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 class CollectorError(RuntimeError):
@@ -336,12 +347,25 @@ def render_ticker_prompt(
     max_searches: int | None = None,
     price_tape: str = price_tape_module.UNAVAILABLE,
     news_feed: str = "",
+    tape_claim_format: bool = False,
 ) -> str:
     """Render the per-ticker deep-search prompt; any placeholder left
-    unresolved raises (never send a partial render to the backend)."""
+    unresolved raises (never send a partial render to the backend).
+    ``tape_claim_format`` (subscription-exit, specs/price-tape.md P4) asks
+    for tape figures in the one machine-checked form."""
     path = Path(template_path) if template_path is not None else TICKER_PROMPT_TEMPLATE
     text = path.read_text(encoding="utf-8")
     no_tape = price_tape == price_tape_module.UNAVAILABLE
+    citation_rule = "" if no_tape else (
+        " (a close or daily move taken from the Verified price tape cites "
+        f"`{price_tape_module.TAPE_CITATION}`)")
+    if tape_claim_format and not no_tape:
+        citation_rule = (
+            " (a close or daily move taken from the Verified price tape is written exactly as "
+            f"`{price_tape_module.TAPE_CLAIM_FORMAT}` — the session's date, its close and "
+            "optionally its change as the tape shows them; each is checked against the tape. "
+            f"`{price_tape_module.TAPE_CITATION}` appears only right after such a claim — never "
+            "on other commentary, trends or derived figures)")
     return render_template(
         text,
         {
@@ -356,9 +380,7 @@ def render_ticker_prompt(
             "NEWS_FEED": news_feed,
             # Only a writer that has a tape may cite it or take numbers from it
             # (specs/price-tape.md P2).
-            "TAPE_CITATION_RULE": "" if no_tape else (
-                " (a close or daily move taken from the Verified price tape cites "
-                f"`{price_tape_module.TAPE_CITATION}`)"),
+            "TAPE_CITATION_RULE": citation_rule,
             "TAPE_NUMBERS_RULE": "" if no_tape else (
                 " or, for past closes and daily moves, the Verified price tape (do not search those)"),
         },
@@ -635,12 +657,15 @@ def _impact_errors(text: str) -> list[str]:
     return errors
 
 
-def _validate(text: str, target: Path, generator: str) -> TickerBriefMeta:
+def _validate(
+    text: str, target: Path, generator: str, tape: str | None = None
+) -> TickerBriefMeta:
     """Full collector-mode validation (R4): the ticker contract's hard
     requirements, the word-bound quality gate, the generator match, the
     collector's own Impact checks, and the filename/directory cross-check —
     all errors merged into one :class:`ContractError` so the retry prompt
-    sees the complete list."""
+    sees the complete list. ``tape`` (subscription-exit only) adds the
+    deterministic tape-claim check (specs/price-tape.md P4)."""
     errors: list[str] = []
     meta: TickerBriefMeta | None = None
     try:
@@ -648,6 +673,8 @@ def _validate(text: str, target: Path, generator: str) -> TickerBriefMeta:
     except ContractError as exc:
         errors.extend(exc.errors)
     errors.extend(_impact_errors(text))
+    if tape is not None:
+        errors.extend(price_tape_module.tape_claim_errors(split_frontmatter(text)[1], tape))
     if meta is not None:
         try:
             validate_ticker_brief_path(target, meta)
@@ -658,12 +685,30 @@ def _validate(text: str, target: Path, generator: str) -> TickerBriefMeta:
     return meta
 
 
+def _accept(
+    text: str, target: Path, generator: str, clock: Clock, tape: str | None
+) -> tuple[str, TickerBriefMeta]:
+    """Validate the model's brief, then — once it is accepted — stamp
+    ``generated_at`` from the collector's clock (never the model's) and
+    re-validate the stamped text. A stamp failure is a validation error."""
+    _validate(text, target, generator, tape)
+    stamped = stamp_generated_at(text, clock())
+    return stamped, _validate(stamped, target, generator, tape)
+
+
 def _generate_validated(
-    runner: Runner, backend: str, prompt: str, target: Path, generator: str
+    runner: Runner,
+    backend: str,
+    prompt: str,
+    target: Path,
+    generator: str,
+    clock: Clock | None = None,
+    tape: str | None = None,
 ) -> tuple[str, TickerBriefMeta, int]:
+    clock = clock or utc_now  # resolved per call (tests patch utc_now)
     text = _prepare(runner(backend, prompt))
     try:
-        return text, _validate(text, target, generator), 1
+        return (*_accept(text, target, generator, clock, tape), 1)
     except ContractError as first:
         logger.warning(
             "attempt 1 for %s failed validation (%d errors); retrying once",
@@ -672,7 +717,7 @@ def _generate_validated(
         )
         text = _prepare(runner(backend, build_retry_prompt(prompt, first.errors)))
         try:
-            return text, _validate(text, target, generator), 2
+            return (*_accept(text, target, generator, clock, tape), 2)
         except ContractError as second:
             raise CollectorError(
                 "validation failed after retry: " + "; ".join(second.errors)
@@ -727,12 +772,21 @@ def collect_one(
     job_window: float | None = None,
     aggregate_deadline: float | None = None,
     max_searches: int | None = None,
+    clock: Clock | None = None,
 ) -> TickerOutcome:
     """Collect one ticker's brief; never raises (R3: per-ticker isolation —
-    any failure becomes a ``failed`` outcome in the summary)."""
-    generator = GENERATORS[backend]
+    any failure becomes a ``failed`` outcome in the summary). ``generated_at``
+    is stamped from ``clock`` (default: the system UTC clock) once the
+    model's brief is accepted."""
     target = brief_dir / job.ticker / f"{as_of.isoformat()}.md"
     try:
+        refusal = subscription_exit_backend_error(backend)
+        if refusal is not None:
+            raise CollectorError(refusal)
+        generator = collect_generator(backend, GENERATORS)
+        #: specs/price-tape.md P4 — subscription-exit only: normal runs keep
+        #: today's validation exactly.
+        check_tape = subscription_exit_active()
         if target.exists() and not force:
             # R5: idempotent — this ticker's brief already exists for the date.
             logger.info("%s already exists — skipping (use --force to re-collect)", target)
@@ -753,8 +807,11 @@ def collect_one(
         prompt = render_ticker_prompt(as_of, job.ticker, session, generator,
                                       render_seed_block(job),
                                       max_searches=max_searches,
-                                      price_tape=price_tape, news_feed=news_feed)
-        text, meta, attempts = _generate_validated(runner, backend, prompt, target, generator)
+                                      price_tape=price_tape, news_feed=news_feed,
+                                      tape_claim_format=check_tape)
+        text, meta, attempts = _generate_validated(
+            runner, backend, prompt, target, generator, clock,
+            price_tape if check_tape else None)
 
         if target.exists():  # only reachable with --force
             archived = archive_existing(target, _displaced_generated_at(target))
@@ -849,6 +906,9 @@ def collect_all(
         backend = config.collect_backend
     if backend not in GENERATORS:
         raise CollectorError(f"unknown backend '{backend}' — expected one of {sorted(GENERATORS)}")
+    refusal = subscription_exit_backend_error(backend)
+    if refusal is not None:
+        raise CollectorError(refusal)
     if as_of is None:
         as_of = session_date(session)  # R1: today in the *session* timezone
     elif isinstance(as_of, str):

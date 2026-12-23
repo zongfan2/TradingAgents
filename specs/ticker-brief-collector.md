@@ -40,6 +40,11 @@ state is created or deleted anywhere.
   top-level frontmatter `sources_count:` line with the body-counted citation
   total (same rule as macro collector R3), so a model miscount never
   discards a brief; the ≥ 5 floor still applies to the body count.
+  Once an attempt passes, `generated_at` is stamped from the collector's own
+  UTC clock and the stamped text is validated again (contract "Timestamp
+  provenance"; a stamp failure is a validation failure of that attempt).
+  Under `TRADINGAGENTS_LLM_ROUTING=subscription-exit` only, each attempt is
+  also checked against the writer's verified tape (specs/price-tape.md P4).
   - **Final Impact line (2026-12-18)**: AMD's 2026-12-17 brief was rejected
     twice for a missing or malformed final line (the raw output was not
     kept). The prompt no longer shows a `<a|b|c>` choice to copy: it lists the
