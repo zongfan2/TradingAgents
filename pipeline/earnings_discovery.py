@@ -18,7 +18,9 @@ import json
 import logging
 import os
 import re
+import stat
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -826,9 +828,53 @@ def merge(pool: dict, companies: Companies | None, leads: list[dict], disclosure
     return len(unmapped)
 
 
+def _holds(path: Path, data: bytes) -> bool | None:
+    """Whether ``path`` is a regular file of exactly ``data``; None only when
+    nothing is there (ENOENT). Any other error raises. A symlink is not followed
+    and a FIFO does not block."""
+    def opener(name: str, flags: int) -> int:
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+    try:
+        with open(path, "rb", opener=opener) as handle:
+            return stat.S_ISREG(os.fstat(handle.fileno()).st_mode) and handle.read(len(data) + 1) == data
+    except FileNotFoundError:
+        return None
+
+
+def _publish_once(path: Path, data: bytes) -> bool:
+    """Create ``path`` with ``data``, never replacing what is there; True only
+    when it was read back as exactly ``data``."""
+    held = _holds(path, data)
+    if held is not None:
+        return held
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        with contextlib.suppress(FileExistsError):  # another writer won: compared below
+            os.link(tmp_name, path)  # unlike a rename, fails when the name is taken
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+    return _holds(path, data) is True
+
+
+def _sync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _archive(root: Path, symbol: str, row: dict, disclosure: dict) -> bool:
-    """Write an aging disclosure once to ``disclosures/<accession>.<symbol>.json``;
-    True only when that file holds exactly this record."""
+    """Write an aging disclosure once to ``disclosures/<accession>.<symbol>.json``.
+    True only when that file holds exactly this record and its directory entries
+    are synced, including for a file that was already there."""
     adsh = str(disclosure.get("adsh"))
     if not (_ACCESSION_RE.fullmatch(adsh) and _SYMBOL_RE.fullmatch(symbol)):
         logger.warning("earnings discovery: a disclosure without a safe archive name stays in the pool")
@@ -837,11 +883,11 @@ def _archive(root: Path, symbol: str, row: dict, disclosure: dict) -> bool:
     content = _dump({"schema": 1, "symbol": symbol, "cik": row.get("cik"), "name": row.get("name"),
                      "disclosure": disclosure})
     try:
-        if not path.exists():
-            atomic_write(path, content)
-        elif path.read_text(encoding="utf-8") != content:
+        if not _publish_once(path, content.encode("utf-8")):
             logger.warning("earnings discovery: archive %s differs and is not overwritten", path.name)
             return False
+        _sync_dir(path.parent)
+        _sync_dir(root)  # disclosures/ itself may be new
     except (OSError, ValueError) as exc:
         logger.warning("earnings discovery: archive %s failed (%s)", path.name, type(exc).__name__)
         return False

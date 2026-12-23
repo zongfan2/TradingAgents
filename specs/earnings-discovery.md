@@ -166,9 +166,14 @@ days, so a D10 result (and the reversal it may set) can be computed after its
 filing has left the snapshots. Every disclosure dropped for age is therefore
 archived first, other filings by the same issuer included: issuer CIK and name,
 accession, filing date and link, first observation, acceptance time if found,
-and the follow-up as last computed. An archive file is never overwritten; if the
-write fails, or an existing file differs or is unreadable, the disclosure stays
-in `pool.json` and is retried, without widening the price read. Not retained:
+and the follow-up as last computed. An archive file is never overwritten: it is
+published by hard-linking a synced temporary file, which fails if the name is
+taken. Only "no such file" counts as absent. The disclosure leaves the pool only
+once the path reads back as a regular file (not a symlink) with exactly the
+record's bytes, whoever wrote it, and `disclosures/` and its parent directory
+have then been synced. Otherwise (it differs or is unreadable, the write or a
+directory sync fails, or the filesystem has no hard links) it stays in
+`pool.json` with a warning and is retried, without widening the price read. Not retained:
 a follow-up never computed (it is archived unfinished), and leads, mentions and
 liquidity beyond what a dated snapshot listed.
 

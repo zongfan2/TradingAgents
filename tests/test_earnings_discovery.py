@@ -1,6 +1,9 @@
 """specs/earnings-discovery.md — offline: every source is a fixture."""
 
+import errno
+import io
 import json
+import os
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -698,12 +701,12 @@ def test_a_disclosure_stays_until_its_archive_holds_it(tmp_path, monkeypatch, ex
     old = {"adsh": accession(1), "file_date": "2026-09-01"}
     pool = {"APP": {"cik": 2, "name": "AppLovin", "leads": {}, "mentions": [], "disclosures": [old]}}
     path = tmp_path / "disclosures" / f"{accession(1)}.APP.json"
-    write = ed.atomic_write
+    sync = os.fsync
     if existing is None:  # the write itself fails
         def full(*args):
             raise OSError("disk full")
 
-        monkeypatch.setattr(ed, "atomic_write", full)
+        monkeypatch.setattr(os, "fsync", full)
     else:
         path.parent.mkdir()
         path.write_bytes(existing if isinstance(existing, bytes) else existing.encode())
@@ -715,7 +718,7 @@ def test_a_disclosure_stays_until_its_archive_holds_it(tmp_path, monkeypatch, ex
     assert (path.read_bytes() if path.exists() else None) == before
     assert ed.read_prices(pool, TODAY, NOW)[2]["requested"] == 0  # awaiting archive, not followed
 
-    monkeypatch.setattr(ed, "atomic_write", write)
+    monkeypatch.setattr(os, "fsync", sync)
     path.unlink(missing_ok=True)
     crashed = json.loads(json.dumps(pool))  # pool.json as it was, had the run died after archiving
     ed._prune(tmp_path, pool, "2026-10-01")
@@ -723,6 +726,216 @@ def test_a_disclosure_stays_until_its_archive_holds_it(tmp_path, monkeypatch, ex
     ed._prune(tmp_path, crashed, "2026-10-01")
 
     assert pool == crashed == {} and path.read_bytes() == written
+
+
+def aged(root):
+    """A pool holding one disclosure due for the archive, its archive path (the
+    directory exists) and the exact bytes that belong there."""
+    old = {"adsh": accession(1), "file_date": "2026-09-01"}
+    pool = {"APP": {"cik": 2, "name": "AppLovin é", "first_observed_at": "t0", "leads": {}, "mentions": [],
+                    "disclosures": [old]}}
+    path = root / "disclosures" / f"{accession(1)}.APP.json"
+    path.parent.mkdir(parents=True)
+    content = ed._dump({"schema": 1, "symbol": "APP", "cik": 2, "name": "AppLovin é", "disclosure": old})
+    return pool, path, content.encode("utf-8")
+
+
+def kept(pool):
+    """The archive did not take the disclosure: the pool still has it."""
+    return [d["adsh"] for row in pool.values() for d in row["disclosures"]] == [accession(1)]
+
+
+def failing(code, real=None, only=None):
+    """An OS call that raises ``code`` (for the path ``only``, if given)."""
+    def call(target, *args, **kwargs):
+        if only is None or str(target) == str(only):
+            raise OSError(code, os.strerror(code))
+        return real(target, *args, **kwargs)
+
+    return call
+
+
+def test_a_transient_stat_error_never_replaces_a_different_archive(tmp_path, monkeypatch):
+    """C8: Path.exists() reads a stat EIO as absent on Python 3.14; the archive
+    was replaced and the pool's last copy dropped."""
+    root = ed.root_dir(tmp_path / "state")
+    pool, path, _data = aged(root)
+    path.write_bytes(b"another record\n")
+    (root / "pool.json").write_text(json.dumps({"candidates": pool, "sec_days": {}, "sics": {}}), encoding="utf-8")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", failing(errno.EIO, os.stat, path))
+        run(tmp_path)
+
+    assert path.read_bytes() == b"another record\n"
+    assert kept(json.loads((root / "pool.json").read_text(encoding="utf-8"))["candidates"])
+    assert os.listdir(path.parent) == [path.name]
+
+
+@pytest.mark.parametrize("call", ["open", "fstat"])
+@pytest.mark.parametrize("same", [True, False])
+def test_an_unreadable_archive_fails_closed(tmp_path, monkeypatch, call, same):
+    pool, path, data = aged(tmp_path)
+    before = data if same else b"another record\n"
+    path.write_bytes(before)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, call, failing(errno.EIO, os.open, path) if call == "open" else failing(errno.EIO))
+        ed._prune(tmp_path, pool, "2026-10-01")
+    assert kept(pool) and path.read_bytes() == before and os.listdir(path.parent) == [path.name]
+
+    ed._prune(tmp_path, pool, "2026-10-01")  # readable again
+    assert (pool == {}) is same and path.read_bytes() == before
+
+
+class ShortWriter(io.BufferedWriter):
+    """A disk that fills up partway through the record."""
+
+    def write(self, data):
+        super().write(data[:5])
+        raise OSError(errno.ENOSPC, "disk full")
+
+
+@pytest.mark.parametrize("target, replacement", [
+    ("tempfile.mkstemp", lambda **kwargs: failing(errno.ENOSPC)(None)),
+    ("os.fdopen", lambda fd, mode: ShortWriter(io.FileIO(fd, mode))),
+    ("os.fsync", failing(errno.EIO)),
+    ("os.link", failing(errno.EPERM)),  # a filesystem without hard links
+    ("os.link", failing(errno.EIO)),
+])
+def test_a_failed_publication_leaves_nothing_and_is_retried(tmp_path, monkeypatch, target, replacement):
+    pool, path, data = aged(tmp_path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(target, replacement)
+        ed._prune(tmp_path, pool, "2026-10-01")
+    assert kept(pool) and os.listdir(path.parent) == []
+
+    ed._prune(tmp_path, pool, "2026-10-01")
+    assert pool == {} and path.read_bytes() == data and os.listdir(path.parent) == [path.name]
+
+
+@pytest.mark.parametrize("winner", ["equal", "different", "unreadable"])
+def test_a_writer_that_wins_the_race_is_compared_not_replaced(tmp_path, monkeypatch, winner):
+    pool, path, data = aged(tmp_path)
+    content = data if winner == "equal" else b"another record\n"
+    link = os.link
+
+    def late(source, target, **kwargs):
+        if winner == "unreadable":
+            path.mkdir()
+        else:
+            path.write_bytes(content)
+        return link(source, target, **kwargs)
+
+    monkeypatch.setattr(os, "link", late)
+    ed._prune(tmp_path, pool, "2026-10-01")
+
+    assert pool == {} if winner == "equal" else kept(pool)
+    assert path.is_dir() if winner == "unreadable" else path.read_bytes() == content
+    assert os.listdir(path.parent) == [path.name]
+
+
+@pytest.mark.parametrize("kind", ["fifo", "directory", "symlink", "dangling"])
+def test_only_a_regular_file_counts_as_the_archive(tmp_path, kind):
+    pool, path, data = aged(tmp_path)
+    elsewhere = tmp_path / "elsewhere.json"
+    if kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "directory":
+        path.mkdir()
+    else:
+        path.symlink_to(elsewhere)
+        if kind == "symlink":
+            elsewhere.write_bytes(data)  # even the right bytes, behind a link
+    before = os.lstat(path)
+
+    ed._prune(tmp_path, pool, "2026-10-01")
+
+    after = os.lstat(path)
+    assert kept(pool) and (after.st_ino, after.st_mode) == (before.st_ino, before.st_mode)
+    assert elsewhere.exists() is (kind == "symlink")
+    assert os.listdir(path.parent) == [path.name]
+
+
+@pytest.mark.parametrize("change", [
+    lambda data: data.replace(b"\n", b"\r\n"), lambda data: data[:-1], lambda data: data + b"\n",
+    lambda data: b"\xef\xbb\xbf" + data, lambda data: b"",
+])
+def test_an_archive_must_match_byte_for_byte(tmp_path, change):
+    pool, path, data = aged(tmp_path)
+    path.write_bytes(change(data))
+
+    ed._prune(tmp_path, pool, "2026-10-01")
+
+    assert kept(pool) and path.read_bytes() == change(data)
+
+
+def test_a_run_killed_after_publishing_replays_onto_the_same_file(tmp_path, monkeypatch):
+    pool, path, data = aged(tmp_path)
+    link = os.link
+
+    def killed(source, target, **kwargs):
+        link(source, target, **kwargs)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", killed)
+        with pytest.raises(KeyboardInterrupt):
+            ed._prune(tmp_path, pool, "2026-10-01")
+    assert kept(pool) and os.listdir(path.parent) == [path.name]
+    published = path.stat().st_ino
+
+    ed._prune(tmp_path, pool, "2026-10-01")
+
+    assert pool == {} and path.read_bytes() == data and path.stat().st_ino == published
+
+
+@pytest.mark.parametrize("state", ["fresh", "equal", "raced"])
+@pytest.mark.parametrize("broken", ["disclosures", "root"])
+def test_a_failed_directory_sync_keeps_the_pool_until_a_replay_succeeds(tmp_path, monkeypatch, caplog, state, broken):
+    pool, path, data = aged(tmp_path)
+    folders = {"disclosures": path.parent, "root": tmp_path}
+    fsync, link, failures, synced, fds = os.fsync, os.link, {broken}, [], []
+
+    def sync(fd):
+        fds.append(fd)
+        name = next((n for n, d in folders.items() if os.path.samestat(os.fstat(fd), os.stat(d))), None)
+        if name:
+            assert path.read_bytes() == data  # published before its directory is synced
+            synced.append(name)
+        if name in failures:
+            raise OSError(errno.EIO, "sync failed")
+        fsync(fd)
+
+    def late(source, target, **kwargs):
+        path.write_bytes(data)
+        return link(source, target, **kwargs)
+
+    if state == "fresh":
+        path.parent.rmdir()
+    elif state == "equal":
+        path.write_bytes(data)
+    else:
+        monkeypatch.setattr(os, "link", late)
+    monkeypatch.setattr(os, "fsync", sync)
+
+    for _attempt in range(2):  # the replay finds an equal file and must still sync
+        synced.clear()
+        caplog.clear()
+        ed._prune(tmp_path, pool, "2026-10-01")
+        assert kept(pool) and path.read_bytes() == data and os.listdir(path.parent) == [path.name]
+        assert synced == (["disclosures"] if broken == "disclosures" else ["disclosures", "root"])
+        assert f"archive {path.name} failed (OSError)" in caplog.text
+
+    failures.clear()
+    synced.clear()
+    ed._prune(tmp_path, pool, "2026-10-01")
+
+    assert pool == {} and path.read_bytes() == data and synced == ["disclosures", "root"]
+    for fd in set(fds):
+        with pytest.raises(OSError):  # closed on failure and success alike
+            os.fstat(fd)
 
 
 def test_a_publisher_citation_is_not_a_company_mention():
