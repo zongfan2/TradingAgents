@@ -23,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta, timezone
@@ -837,16 +838,21 @@ def _plain_opener(name: str, flags: int) -> int:
     return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
 
 
-def _holds(path: Path, data: bytes, on_sync_error: Callable[[], None]) -> bool | None:
-    """Whether ``path`` is a regular file of exactly ``data``, synced here since
-    its writer may not have done so; None only when opening it finds nothing
-    (ENOENT). Any other error raises, a failed sync after ``on_sync_error()``."""
+def _holds(path: Path, data: bytes, on_sync_error: Callable[[], None],
+           own: os.stat_result | None = None) -> bool | None:
+    """Whether ``path`` is a regular file of exactly ``data`` (and the file
+    ``own``, if given), synced here since its writer may not have done so; None
+    only when opening it finds nothing (ENOENT). Any other error raises, a
+    failed sync after ``on_sync_error()``."""
     try:
         handle = open(path, "rb", opener=_plain_opener)  # noqa: SIM115 — closed by the with below
     except FileNotFoundError:
         return None
     with handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode) or handle.read(len(data) + 1) != data:
+        opened = os.fstat(handle.fileno())
+        if own is not None and not os.path.samestat(opened, own):
+            return False
+        if not stat.S_ISREG(opened.st_mode) or handle.read(len(data) + 1) != data:
             return False
         try:
             os.fsync(handle.fileno())  # the descriptor just read, not a reopened path
@@ -856,14 +862,9 @@ def _holds(path: Path, data: bytes, on_sync_error: Callable[[], None]) -> bool |
         return True
 
 
-def _publish_once(path: Path, data: bytes, suspect: bool, on_sync_error: Callable[[], None]) -> bool:
-    """Create ``path`` with ``data``, never replacing what is there; True only
-    when it was read back as exactly ``data`` and synced. For a ``suspect`` path
-    only a file linked here counts, whatever an existing one holds."""
-    if not suspect:
-        held = _holds(path, data, on_sync_error)
-        if held is not None:
-            return held
+def _link_new(path: Path, data: bytes) -> os.stat_result | None:
+    """Link a new synced file of ``data`` at ``path`` and return its identity;
+    None when the name is taken, which is left as it is."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
@@ -871,16 +872,32 @@ def _publish_once(path: Path, data: bytes, suspect: bool, on_sync_error: Callabl
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
+            own = os.fstat(handle.fileno())
         try:
             os.link(tmp_name, path)  # unlike a rename, fails when the name is taken
         except FileExistsError:
-            if suspect:
-                return False
-            # another writer won: compared below
+            return None
+        return own
     finally:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name)
-    return _holds(path, data, on_sync_error) is True
+
+
+def _publish_once(path: Path, data: bytes, suspect: bool, on_sync_error: Callable[[], None]) -> str | None:
+    """Create ``path`` with ``data``, never replacing what is there: "fresh" when
+    linked here, "reused" when an equal file was there first, None when it does
+    not hold exactly ``data``. Either way it was read back and synced. For a
+    ``suspect`` path only a file linked here counts."""
+    if not suspect:
+        held = _holds(path, data, on_sync_error)
+        if held is not None:
+            return "reused" if held else None
+    own = _link_new(path, data)
+    if own is None and suspect:
+        return None
+    if _holds(path, data, on_sync_error, own) is not True:
+        return None
+    return "reused" if own is None else "fresh"  # reused: another writer won the link
 
 
 def _sync_dir(path: Path) -> None:
@@ -891,10 +908,33 @@ def _sync_dir(path: Path) -> None:
         os.close(fd)
 
 
+def _recovery_copy(root: Path, stem: str, data: bytes) -> Path:
+    """Write ``data`` to a new, synced and verified
+    ``disclosure_recovery/<stem>.<32 hex>.json``. Any failure raises, after
+    removing (best effort) the file linked here and no other."""
+    path = root / "disclosure_recovery" / f"{stem}.{uuid.uuid4().hex}.json"
+    own = _link_new(path, data)
+    if own is None:
+        raise FileExistsError(path.name)
+    try:
+        if _holds(path, data, lambda: None, own) is not True:
+            raise OSError("recovery copy does not read back")
+        _sync_dir(path.parent)
+        _sync_dir(root)  # disclosure_recovery/ itself may be new
+    except OSError:
+        with contextlib.suppress(OSError):
+            if os.path.samestat(os.lstat(path), own):
+                os.unlink(path)
+        raise
+    return path
+
+
 def _archive(root: Path, symbol: str, row: dict, disclosure: dict) -> bool:
     """Write an aging disclosure once to ``disclosures/<accession>.<symbol>.json``.
     True only when that file holds exactly this record and both it and its
-    directory entries are synced, including for a file that was already there.
+    directory entries are synced. A file that was already there may hide an
+    earlier failed writeback, which no marker need record, so it also takes a new
+    recovery copy.
 
     A failed sync of that file puts the accession in ``row["archive_unsynced"]``:
     Linux may then mark the unwritten pages clean, so a later read and sync of
@@ -908,20 +948,28 @@ def _archive(root: Path, symbol: str, row: dict, disclosure: dict) -> bool:
     content = _dump({"schema": 1, "symbol": symbol, "cik": row.get("cik"), "name": row.get("name"),
                      "disclosure": disclosure})
     suspect = adsh in row.get("archive_unsynced", [])
+    step = "archive"
 
     def mark() -> None:
         row["archive_unsynced"] = sorted({*row.get("archive_unsynced", []), adsh})
 
     try:
-        if not _publish_once(path, content.encode("utf-8"), suspect, mark):
+        data = content.encode("utf-8")
+        published = _publish_once(path, data, suspect, mark)
+        if published is None:
             logger.warning("earnings discovery: archive %s %s", path.name,
                            "failed a sync earlier and is not trusted: move it aside (specs/earnings-discovery.md)"
                            if suspect else "differs and is not overwritten")
             return False
         _sync_dir(path.parent)
         _sync_dir(root)  # disclosures/ itself may be new
+        if published == "reused":
+            step = "recovery copy of archive"
+            copy = _recovery_copy(root, path.stem, data)
+            logger.info("earnings discovery: archive %s was already there — also kept as %s/%s",
+                        path.name, copy.parent.name, copy.name)
     except (OSError, ValueError) as exc:
-        logger.warning("earnings discovery: archive %s failed (%s)", path.name, type(exc).__name__)
+        logger.warning("earnings discovery: %s %s failed (%s)", step, path.name, type(exc).__name__)
         return False
     if suspect:
         row["archive_unsynced"].remove(adsh)

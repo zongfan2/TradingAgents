@@ -4,7 +4,9 @@ import errno
 import io
 import json
 import os
+import re
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
@@ -694,9 +696,10 @@ def test_a_d10_no_snapshot_held_survives_pruning_in_the_archive(tmp_path, monkey
         record = json.loads((root / "disclosures" / f"{adsh}.APP.json").read_text())
         assert (record["symbol"], record["cik"], record["disclosure"]["adsh"]) == ("APP", APPLOVIN, adsh)
         assert isinstance(record["disclosure"]["followup"]["checkpoints"]["D10"], float)
+    assert not (root / "disclosure_recovery").exists()  # ordinary publications need no second copy
 
 
-@pytest.mark.parametrize("existing", ['{"schema": 1}', "{broken", b"\xff", None])
+@pytest.mark.parametrize("existing",['{"schema": 1}', "{broken", b"\xff", None])
 def test_a_disclosure_stays_until_its_archive_holds_it(tmp_path, monkeypatch, existing):
     old = {"adsh": accession(1), "file_date": "2026-09-01"}
     pool = {"APP": {"cik": 2, "name": "AppLovin", "leads": {}, "mentions": [], "disclosures": [old]}}
@@ -723,9 +726,11 @@ def test_a_disclosure_stays_until_its_archive_holds_it(tmp_path, monkeypatch, ex
     crashed = json.loads(json.dumps(pool))  # pool.json as it was, had the run died after archiving
     ed._prune(tmp_path, pool, "2026-10-01")
     written = path.read_bytes()
+    assert not (tmp_path / "disclosure_recovery").exists()
     ed._prune(tmp_path, crashed, "2026-10-01")
 
     assert pool == crashed == {} and path.read_bytes() == written
+    assert [p.read_bytes() for p in recovered(tmp_path)] == [written]
 
 
 def aged(root):
@@ -743,6 +748,12 @@ def aged(root):
 def kept(pool):
     """The archive did not take the disclosure: the pool still has it."""
     return [d["adsh"] for row in pool.values() for d in row["disclosures"]] == [accession(1)]
+
+
+def recovered(root):
+    """Everything in the recovery directory, temporary files included."""
+    folder = root / "disclosure_recovery"
+    return sorted(folder / name for name in os.listdir(folder)) if folder.exists() else []
 
 
 def failing(code, real=None, only=None):
@@ -790,6 +801,7 @@ def test_an_unreadable_archive_fails_closed(tmp_path, monkeypatch, caplog, call,
 
     ed._prune(tmp_path, pool, "2026-10-01")  # readable again
     assert (pool == {}) is same and path.read_bytes() == before
+    assert [p.read_bytes() for p in recovered(tmp_path)] == ([data] if same else [])
 
 
 class ShortWriter(io.BufferedWriter):
@@ -817,6 +829,7 @@ def test_a_failed_publication_leaves_nothing_and_is_retried(tmp_path, monkeypatc
 
     ed._prune(tmp_path, pool, "2026-10-01")
     assert pool == {} and path.read_bytes() == data and os.listdir(path.parent) == [path.name]
+    assert not (tmp_path / "disclosure_recovery").exists()
 
 
 @pytest.mark.parametrize("winner", ["equal", "different", "unreadable"])
@@ -826,7 +839,9 @@ def test_a_writer_that_wins_the_race_is_compared_not_replaced(tmp_path, monkeypa
     link = os.link
 
     def late(source, target, **kwargs):
-        if winner == "unreadable":
+        if target != path:
+            pass  # the recovery copy: nobody races for it
+        elif winner == "unreadable":
             path.mkdir()
         else:
             path.write_bytes(content)
@@ -838,6 +853,9 @@ def test_a_writer_that_wins_the_race_is_compared_not_replaced(tmp_path, monkeypa
     assert pool == {} if winner == "equal" else kept(pool)
     assert path.is_dir() if winner == "unreadable" else path.read_bytes() == content
     assert os.listdir(path.parent) == [path.name]
+    copies = recovered(tmp_path)
+    assert [p.read_bytes() for p in copies] == ([data] if winner == "equal" else [])
+    assert all(p.stat().st_ino != path.stat().st_ino for p in copies)
 
 
 @pytest.mark.parametrize("kind", ["fifo", "directory", "symlink", "dangling"])
@@ -859,7 +877,7 @@ def test_only_a_regular_file_counts_as_the_archive(tmp_path, kind):
     after = os.lstat(path)
     assert kept(pool) and (after.st_ino, after.st_mode) == (before.st_ino, before.st_mode)
     assert elsewhere.exists() is (kind == "symlink")
-    assert os.listdir(path.parent) == [path.name]
+    assert os.listdir(path.parent) == [path.name] and recovered(tmp_path) == []
 
 
 @pytest.mark.parametrize("change", [
@@ -872,7 +890,7 @@ def test_an_archive_must_match_byte_for_byte(tmp_path, change):
 
     ed._prune(tmp_path, pool, "2026-10-01")
 
-    assert kept(pool) and path.read_bytes() == change(data)
+    assert kept(pool) and path.read_bytes() == change(data) and recovered(tmp_path) == []
 
 
 def test_a_run_killed_after_publishing_replays_onto_the_same_file(tmp_path, monkeypatch):
@@ -893,18 +911,19 @@ def test_a_run_killed_after_publishing_replays_onto_the_same_file(tmp_path, monk
     ed._prune(tmp_path, pool, "2026-10-01")
 
     assert pool == {} and path.read_bytes() == data and path.stat().st_ino == published
+    assert [p.read_bytes() for p in recovered(tmp_path)] == [data]
 
 
 @pytest.mark.parametrize("state", ["fresh", "equal", "raced"])
 @pytest.mark.parametrize("broken", ["disclosures", "root"])
 def test_a_failed_directory_sync_keeps_the_pool_until_a_replay_succeeds(tmp_path, monkeypatch, caplog, state, broken):
     pool, path, data = aged(tmp_path)
-    folders = {"disclosures": path.parent, "root": tmp_path}
+    folders = {"disclosures": path.parent, "root": tmp_path, "recovery": tmp_path / "disclosure_recovery"}
     fsync, link, failures, synced, fds = os.fsync, os.link, {broken}, [], []
 
     def sync(fd):
         fds.append(fd)
-        name = next((n for n, d in folders.items() if os.path.samestat(os.fstat(fd), os.stat(d))), None)
+        name = next((n for n, d in folders.items() if d.exists() and os.path.samestat(os.fstat(fd), os.stat(d))), None)
         if name:
             assert path.read_bytes() == data  # published before its directory is synced
             synced.append(name)
@@ -913,7 +932,8 @@ def test_a_failed_directory_sync_keeps_the_pool_until_a_replay_succeeds(tmp_path
         fsync(fd)
 
     def late(source, target, **kwargs):
-        path.write_bytes(data)
+        if target == path:
+            path.write_bytes(data)
         return link(source, target, **kwargs)
 
     if state == "fresh":
@@ -931,12 +951,15 @@ def test_a_failed_directory_sync_keeps_the_pool_until_a_replay_succeeds(tmp_path
         assert kept(pool) and path.read_bytes() == data and os.listdir(path.parent) == [path.name]
         assert synced == (["disclosures"] if broken == "disclosures" else ["disclosures", "root"])
         assert f"archive {path.name} failed (OSError)" in caplog.text
+        assert not folders["recovery"].exists()  # only after the archive itself is settled
 
     failures.clear()
     synced.clear()
     ed._prune(tmp_path, pool, "2026-10-01")
 
-    assert pool == {} and path.read_bytes() == data and synced == ["disclosures", "root"]
+    assert pool == {} and path.read_bytes() == data
+    assert synced == ["disclosures", "root", "recovery", "root"]  # it was there before this run
+    assert [p.read_bytes() for p in recovered(tmp_path)] == [data]
     for fd in set(fds):
         with pytest.raises(OSError):  # closed on failure and success alike
             os.fstat(fd)
@@ -967,6 +990,7 @@ def test_an_archive_that_failed_a_sync_is_only_released_by_a_new_file(tmp_path, 
         fsync(fd)
 
     def late(source, target, **kwargs):
+        assert target == path  # a marked archive never leads to a recovery copy
         if winners:
             path.write_bytes(winners.pop())
         return link(source, target, **kwargs)
@@ -1004,6 +1028,7 @@ def test_an_archive_that_failed_a_sync_is_only_released_by_a_new_file(tmp_path, 
 
     assert pool == {} and synced == ["temporary", "archive", "disclosures", "root"]
     assert path.read_bytes() == aside.read_bytes() == data and aside.stat().st_ino == suspect
+    assert not (tmp_path / "disclosure_recovery").exists()
     for fd in set(fds):
         with pytest.raises(OSError):  # closed on failure and success alike
             os.fstat(fd)
@@ -1056,6 +1081,7 @@ def test_a_failed_archive_sync_is_remembered_across_runs(tmp_path, monkeypatch):
     path.rename(root / "suspect.json")
     run(tmp_path)
     assert candidates() == {} and path.read_bytes() == data
+    assert not (root / "disclosure_recovery").exists()
 
 
 def test_a_healthy_matching_archive_is_synced_and_released_at_once(tmp_path):
@@ -1066,6 +1092,158 @@ def test_a_healthy_matching_archive_is_synced_and_released_at_once(tmp_path):
     ed._prune(tmp_path, pool, "2026-10-01")
 
     assert pool == {} and path.stat().st_ino == inode and path.read_bytes() == data
+    assert os.listdir(path.parent) == [path.name] and len(recovered(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("origin", ["marker lost", "supplied"])
+def test_an_archive_of_unknown_durability_is_released_only_with_a_new_copy(tmp_path, monkeypatch, caplog, origin):
+    """C8: a file whose writeback failed can read back and sync from the page
+    cache, and nothing need have recorded it: the run that saw the error died
+    before saving pool.json, or another program wrote the file."""
+    root = ed.root_dir(tmp_path / "state")
+    pool, path, data = aged(root)
+    stored = root / "pool.json"
+    stored.write_text(json.dumps({"candidates": pool, "sec_days": {}, "sics": {}}), encoding="utf-8")
+    before, fsync, write, failures = stored.read_bytes(), os.fsync, ed.atomic_write, [errno.EIO]
+
+    def sync(fd):
+        if failures and path.exists() and os.path.samestat(os.fstat(fd), os.stat(path)):
+            raise OSError(failures.pop(), "sync failed")
+        fsync(fd)
+
+    def killed(target, content):
+        if target == stored:
+            assert accession(1) in json.loads(content)["candidates"]["APP"]["archive_unsynced"]
+            raise KeyboardInterrupt
+        return write(target, content)
+
+    if origin == "supplied":
+        path.write_bytes(data)
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", sync)
+            patch.setattr(ed, "atomic_write", killed)
+            with pytest.raises(KeyboardInterrupt):
+                run(tmp_path)
+        assert failures == [] and path.read_bytes() == data
+    assert stored.read_bytes() == before and recovered(root) == []  # nothing says the file is suspect
+    inode = path.stat().st_ino
+
+    with caplog.at_level("INFO", logger="pipeline.earnings_discovery"):
+        run(tmp_path)
+
+    assert json.loads(stored.read_text(encoding="utf-8"))["candidates"] == {}
+    [copy] = recovered(root)
+    assert re.fullmatch(re.escape(f"{accession(1)}.APP.") + r"[0-9a-f]{32}\.json", copy.name)
+    assert f"disclosure_recovery/{copy.name}" in caplog.text
+    assert path.stat().st_ino == inode != copy.stat().st_ino and path.read_bytes() == data
+    path.write_bytes(b"\0" * len(data))  # what the disk held all along
+    assert copy.read_bytes() == data and copy.is_file() and not copy.is_symlink()
+
+    run(tmp_path)  # nothing is owed any more
+    assert recovered(root) == [copy]
+
+
+@pytest.mark.parametrize("step", [
+    "write", "link", "taken", "replaced", "damaged", "read",
+    "sync temporary", "sync copy", "sync folder", "sync root",
+])
+def test_a_failed_recovery_copy_keeps_the_pool_and_leaves_no_debris(tmp_path, monkeypatch, caplog, step):
+    pool, path, data = aged(tmp_path)
+    path.write_bytes(data)
+    inode, folder = path.stat().st_ino, tmp_path / "disclosure_recovery"
+    folder.mkdir()
+    earlier = folder / f"{accession(1)}.APP.{'0' * 32}.json"
+    earlier.write_bytes(data)  # an equal copy of an earlier run is no proof either
+    opener, link, fsync, foreign, reached = os.open, os.link, os.fsync, [], []
+
+    def reading(target, *args, **kwargs):
+        name = Path(target)
+        if step == "read" and name.parent == folder and not name.name.startswith("."):
+            reached.append(step)
+            raise OSError(errno.EIO, "read failed")
+        return opener(target, *args, **kwargs)
+
+    def linking(source, target, **kwargs):
+        assert target.parent == folder and not target.exists()  # the archive is there: never linked again
+        if step == "link":
+            reached.append(step)
+            raise OSError(errno.ENOSPC, "disk full")
+        if step == "taken":
+            foreign.append(target)
+            target.write_bytes(data)
+        link(source, target, **kwargs)
+        if step == "replaced":
+            foreign.append(target)
+            target.unlink()
+            target.write_bytes(data)
+        elif step == "damaged":
+            reached.append(step)
+            target.write_bytes(b"damaged")
+
+    def sync(fd):
+        opened = os.fstat(fd)
+        if os.path.samestat(opened, os.stat(folder)):
+            kind = "sync folder"
+        elif os.path.samestat(opened, os.stat(tmp_path)):
+            kind = "sync root" if len(recovered(tmp_path)) > 1 else "archive"
+        else:
+            name = next((p.name for p in recovered(tmp_path) if os.path.samestat(opened, os.stat(p))), None)
+            kind = "archive" if name is None else "sync temporary" if name.startswith(".") else "sync copy"
+        if kind == step:
+            reached.append(step)
+            raise OSError(errno.EIO, "sync failed")
+        fsync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", reading)
+        patch.setattr(os, "link", linking)
+        patch.setattr(os, "fsync", sync)
+        if step == "write":
+            patch.setattr(os, "fdopen", lambda fd, mode: reached.append(step) or ShortWriter(io.FileIO(fd, mode)))
+        for attempt in (1, 2):  # a lasting fault piles nothing up
+            caplog.clear()
+            ed._prune(tmp_path, pool, "2026-10-01")
+            assert kept(pool) and "archive_unsynced" not in pool["APP"]  # the archive itself synced
+            assert len(foreign or reached) == attempt
+            assert recovered(tmp_path) == sorted([earlier, *foreign])  # only our own file is removed
+            assert f"recovery copy of archive {path.name} failed (" in caplog.text
+    assert path.stat().st_ino == inode and path.read_bytes() == data
+
+    ed._prune(tmp_path, pool, "2026-10-01")
+
+    [copy] = set(recovered(tmp_path)) - {earlier, *foreign}
+    assert pool == {} and copy.read_bytes() == data and copy.stat().st_ino != inode
+    assert all(p.read_bytes() == data for p in [path, earlier, *foreign])
+
+
+def test_a_replay_after_the_recovery_copy_adds_another_and_keeps_the_first(tmp_path):
+    pool, path, data = aged(tmp_path)
+    path.write_bytes(data)
+    replayed = json.loads(json.dumps(pool))  # pool.json, had the run died before saving it
+
+    ed._prune(tmp_path, pool, "2026-10-01")
+    [first] = recovered(tmp_path)
+    inode = first.stat().st_ino
+    ed._prune(tmp_path, replayed, "2026-10-01")
+
+    assert pool == replayed == {} and len(recovered(tmp_path)) == 2
+    assert first.stat().st_ino == inode and {p.read_bytes() for p in recovered(tmp_path)} == {data}
+
+
+def test_only_a_reused_archive_needs_the_recovery_directory(tmp_path):
+    pool, path, data = aged(tmp_path)
+    replayed = json.loads(json.dumps(pool))
+    blocker = tmp_path / "disclosure_recovery"
+    blocker.write_text("not a directory", encoding="utf-8")
+
+    ed._prune(tmp_path, pool, "2026-10-01")
+    ed._prune(tmp_path, replayed, "2026-10-01")
+    assert pool == {} and path.read_bytes() == data and kept(replayed)
+
+    blocker.unlink()
+    ed._prune(tmp_path, replayed, "2026-10-01")
+    assert replayed == {} and [p.read_bytes() for p in recovered(tmp_path)] == [data]
 
 
 @pytest.mark.parametrize("raced", [False, True])
@@ -1105,6 +1283,7 @@ def test_an_archive_that_does_not_match_is_never_synced(tmp_path, monkeypatch, k
 
     assert kept(pool) and os.listdir(path.parent) == [path.name]
     assert len(temporary) == raced and synced == temporary  # our own temporary file, nothing else
+    assert not (tmp_path / "disclosure_recovery").exists()
 
 
 @pytest.mark.parametrize("followed", [True, False])  # D10 still pending, or no follow-up at all
@@ -1162,13 +1341,14 @@ def test_a_published_record_stays_frozen_until_a_full_run_retries_it(
     if live:
         assert held()[other]["followup"]["status"] == status
     published, inode = path.read_bytes(), path.stat().st_ino
-    assert json.loads(published)["disclosure"] == before
+    assert json.loads(published)["disclosure"] == before and recovered(root) == []
 
     run(tmp_path, get=get, prices=True, now=NOW + timedelta(hours=1))
 
     assert set(held()) == ({other} if live else set())
     assert path.read_bytes() == published and path.stat().st_ino == inode
     assert os.listdir(path.parent) == [path.name] and "differs" not in caplog.text
+    assert [p.read_bytes() for p in recovered(root)] == [published]
 
 
 def test_a_publisher_citation_is_not_a_company_mention():

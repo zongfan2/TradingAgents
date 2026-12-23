@@ -157,6 +157,7 @@ No candidate is capped out of the pool; only the digest shortlist is short.
 |---|---|
 | `pool.json` | the persistent candidate pool; leads, disclosures and mentions older than 35 days are dropped, and an emptied candidate leaves it |
 | `disclosures/<accession>.<symbol>.json` | each disclosure dropped for age, written once |
+| `disclosure_recovery/<accession>.<symbol>.<32 hex>.json` | a second copy, only where the archive file was already there when the disclosure was dropped |
 | `snapshots/<date>.json` | the day's full list and coverage; a changed rerun archives the previous revision |
 | `reports/<date>.json` | the digest lines (read again on a digest retry) |
 | `sec_companies.json` | SEC ticker/CIK/name cache |
@@ -173,10 +174,47 @@ once the path reads back as a regular file (not a symlink) with exactly the
 record's bytes, whoever wrote it, that file has been synced through the same
 descriptor that read it (a restored file or another writer's may never have
 been), and `disclosures/` and its parent directory have then been synced. A file
-that differs or is not regular is not synced. Otherwise (it differs or is
-unreadable, the write or any sync fails, or the filesystem has no hard links) it
-stays in `pool.json` with a warning and is retried, without widening the price
-read.
+that differs or is not regular is not synced. If this run did not create the
+file itself, a new *recovery copy* is needed too (below). Otherwise (it differs
+or is unreadable, the write or any sync fails, or the filesystem has no hard
+links) it stays in `pool.json` with a warning and is retried, without widening
+the price read.
+
+*Recovery copy.* A file that was already there, or that another writer linked
+first, may read back and sync from the page cache although an earlier writeback
+of it failed (next paragraph), and nothing on disk need say so: the writer was
+another program, or our own run died before saving `archive_unsynced`. Such a
+file alone therefore never releases a disclosure. After it and both directories
+have passed the checks above, the expected bytes are written from the pool again
+to a new file, `disclosure_recovery/<accession>.<symbol>.<32 hex>.json`: a
+synced temporary file, hard-linked under a new random name, read back as that
+same regular file with exactly those bytes, synced, then `disclosure_recovery/`
+and its parent synced. Only then does the disclosure leave the pool. A taken name
+is a failure, and an existing recovery copy, even an equal one, is never accepted
+instead. If any step fails the disclosure stays, `archive_unsynced` is not
+touched (it is about the archive file), and the next run tries again with a new
+file. No recovery copy is written for an archive file this run created, one that
+differs, or one listed in `archive_unsynced`.
+
+A failed attempt removes, best effort and under the writer lock, only the file it
+had just linked, so a lasting fault does not pile copies up. No other recovery
+copy is ever removed or replaced. A run that dies, or cannot save `pool.json`,
+after the copy was made leaves that copy, and the next run adds another: at most
+one per waiting disclosure and run. They are small and harmless.
+
+For operators: the log names each new copy (INFO). To find and compare them:
+
+    cd <state_dir>/earnings_discovery
+    ls disclosure_recovery/<accession>.<symbol>.*.json
+    cmp disclosures/<accession>.<symbol>.json disclosure_recovery/<accession>.<symbol>.<32 hex>.json
+
+`cmp` reads the page cache; for what is on disk, compare after a reboot or a
+remount. If they differ, trust the recovery copy: it was written whole from the
+pool, and the archive file is the unproven one. Leave both where they are, since
+nothing reads either back. Keep every recovery copy as long as the archive: it
+may be the only good one. Names starting with `.` are temporary files of a
+killed run and hold nothing the pool lacks; they may be removed under the writer
+lock (`flock -n .lock rm ...`).
 
 *Failed file sync.* After a failed writeback Linux filesystems may mark the
 pages clean while they still hold the unwritten bytes
@@ -197,7 +235,8 @@ under the writer lock, keeping it as evidence, and let the next run republish:
 
 Do not copy it back or edit the list. If the republishing run fails or dies
 after creating the new file (a directory sync error, for example), that file is
-not accepted either: move it aside the same way, under another name.
+not accepted either: move it aside the same way, under another name. Entries
+saved by earlier versions mean the same and are not lifted by a recovery copy.
 
 While it waits its record is frozen: once a filing is more than 35 days old no
 follow-up is computed for it, even when its issuer is priced for another filing,
@@ -288,10 +327,15 @@ tests use fixtures):
   alias list.
 - Sector peers exist only for companies whose SIC has been seen in an 8-K.
 - The calendar is Yahoo's and is unverified.
-- `archive_unsynced` covers only a sync error this code saw and then saved. A
-  writeback error reported to another process or never reported, or one whose
-  `pool.json` update was itself lost (a crash or a failing disk), leaves a file
-  that a later run may accept from the page cache. Verify an archive restored
-  from elsewhere against its source, on disk and not from cache, before putting
-  it in `disclosures/`. The price of the rule is that one failed sync, even a
-  harmless one, needs an operator.
+- `archive_unsynced` covers only a sync error this code saw and then saved. For
+  any other (reported to another process, or its `pool.json` update lost) the
+  archive file may still be wrong on disk after its disclosure left the pool; the
+  recovery copy is then the good one, and nothing detects or repairs the archive
+  file. The price of the marker is that one failed sync, even a harmless one,
+  needs an operator.
+- A recovery copy guards against a failed writeback, not against losing the disk:
+  it is on the same filesystem, and trusts what `fsync` of a new file and of its
+  directories reports. A disk that lies about that, or an earlier failed sync of
+  a directory that a later one hides, is not caught.
+- Disclosures dropped before recovery copies existed have none, and none can be
+  made: the pool no longer holds them.
