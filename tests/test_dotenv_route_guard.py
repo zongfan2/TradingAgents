@@ -112,6 +112,70 @@ def test_direct_cli_mains_refuse(dotenv_exit, tmp_path, capsys, main, argv):
     assert not (tmp_path / "data").exists()
 
 
+def make_unreadable(kind, dotenv, monkeypatch):
+    """Invalid UTF-8 bytes on disk, or a simulated PermissionError whose
+    message carries the path (as the real one does)."""
+    if kind == "invalid-utf8":
+        dotenv.write_bytes(f"ANTHROPIC_API_KEY={FAKE_SECRET}\n".encode() + b"\xff\xfe\x80\n"
+                           + f"{LLM_ROUTING_ENV}={SUBSCRIPTION_EXIT}\n".encode())
+        return "UnicodeDecodeError"
+    real = llm_routing.Path.read_text
+
+    def denied(self, *args, **kwargs):
+        if self == dotenv:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(llm_routing.Path, "read_text", denied)
+    return "PermissionError"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("kind", ["invalid-utf8", "permission"])
+def test_unreadable_dotenv_refuses_without_leaking(dotenv_exit, tmp_path, monkeypatch, kind):
+    name = make_unreadable(kind, dotenv_exit, monkeypatch)
+    with pytest.raises(llm_routing.DotenvUnreadableError) as caught:
+        llm_routing.dotenv_only_subscription_exit()
+    assert str(caught.value) == name and caught.value.__cause__ is None
+    refusal = llm_routing.dotenv_only_refusal("x", analysis=True)
+    assert refusal and "\n" not in refusal and name in refusal
+    assert f"export {LLM_ROUTING_ENV}" in refusal and llm_routing.SKIP_DOTENV_ENV in refusal
+    assert str(tmp_path) not in refusal and FAKE_SECRET not in refusal
+    # Explicit route (even empty) and skip-dotenv still win; a missing file is the default.
+    for env in ({LLM_ROUTING_ENV: ""}, {LLM_ROUTING_ENV: "deepseek"},
+                {llm_routing.SKIP_DOTENV_ENV: "1"}):
+        assert not llm_routing.dotenv_only_subscription_exit(env)
+    assert not llm_routing.dotenv_only_subscription_exit({}, tmp_path / "missing.env")
+    monkeypatch.setenv(LLM_ROUTING_ENV, SUBSCRIPTION_EXIT)
+    assert llm_routing.dotenv_only_refusal("x", analysis=True) is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("kind", ["invalid-utf8", "permission"])
+@pytest.mark.parametrize("main, argv", [
+    (ar.main, ["--session", "us"]),
+    (macro_collector.main, ["--session", "us"]),
+    (ticker_collector.main, ["--session", "us"]),
+    (pool_builder.main, ["--session", "us"]),
+    (evaluator.main, ["brief.md"]),
+])
+def test_direct_mains_refuse_cleanly_on_unreadable_dotenv(
+        dotenv_exit, tmp_path, monkeypatch, capsys, kind, main, argv):
+    make_unreadable(kind, dotenv_exit, monkeypatch)
+
+    def never(*args, **kwargs):  # pragma: no cover - must never run
+        raise AssertionError("work started")
+
+    kwargs = ({"child_runner": never, "resolvers": object()} if main is ar.main
+              else {"runner": never})
+    assert main(argv, **kwargs) == 2
+    out, err = capsys.readouterr()
+    assert out == "" and len(err.strip().splitlines()) == 1 and "Traceback" not in err
+    assert f"export {LLM_ROUTING_ENV}" in err and llm_routing.SKIP_DOTENV_ENV in err
+    assert str(tmp_path) not in err and FAKE_SECRET not in err
+    assert not (tmp_path / "data").exists()
+
+
 def spawn_env(config, monkeypatch, spec_env=()):
     captured = {}
 

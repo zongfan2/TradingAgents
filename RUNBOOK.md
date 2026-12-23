@@ -724,7 +724,12 @@ grep -q DEEPSEEK_API_KEY .env && echo ok   # required — the slot fails closed 
   from the process but `.env` sets `subscription-exit` (and
   `TRADINGAGENTS_SKIP_DOTENV` is unset), the collectors, pool builder,
   evaluator and analysis runner refuse before any work (exit 2; only that one
-  key is read, nothing is imported or printed). `pipeline.analysis_runner` is
+  key is read, nothing is imported or printed). A missing `.env` is the
+  ordinary default; one that exists but cannot be read or is not valid
+  UTF-8 makes them refuse too (exit 2, one line, no path or content): export
+  `TRADINGAGENTS_LLM_ROUTING` to the route you intend, or set
+  `TRADINGAGENTS_SKIP_DOTENV=1` only if the process is meant to ignore
+  `.env`. `pipeline.analysis_runner` is
   not itself a CLI step: it starts `run_one` children and passes them the
   route it resolved at startup (empty when unset), so a child never switches
   to a route from `.env` — not even one loaded into the runner itself later
@@ -741,13 +746,51 @@ grep -q DEEPSEEK_API_KEY .env && echo ok   # required — the slot fails closed 
   ```
 
   A direct `pipeline.analysis_runner` additionally needs `DEEPSEEK_API_KEY`
-  in its environment (it fails closed otherwise): provide it through your
-  usual secret mechanism — never paste the key into docs or history, and do
-  not `source .env` into the shell. Unset the variable (or close the shell)
-  afterwards so later manual commands take the default route again.
-- Recommended for a trial: isolated `TRADINGAGENTS_STATE_DIR`,
-  `TRADINGAGENTS_MACRO_BRIEF_DIR` and `TRADINGAGENTS_TICKER_BRIEF_DIR`, so
-  the run neither reuses nor overwrites historical briefs, pools and caches.
+  **exported** in its environment: it checks right after reading its
+  settings, before importing `tradingagents`, so a key in `.env` does not
+  count (exit 1, nothing run or written). Provide it through your usual
+  secret mechanism — never paste the key into docs or history, and do not
+  `source .env` into the shell. The guards inspect only the route and this
+  key; they are no secret boundary — the runner's later `tradingagents`
+  import and its `run_one` children still load other `.env` values
+  (setdefault: exported values win), so nothing guarantees production
+  credentials stay out of the process. Unset the variables (or close the
+  shell) afterwards so later manual commands take the default route again.
+- **Isolated research trials (research only).** Run trials only as the
+  direct component commands above, never with the orchestrator, the
+  scheduled tasks, the execution adapter or any broker command. A separate
+  state directory alone is **not** a safeguard: it hides the production
+  `EXECUTION_HALT` marker, the order/position history and any operator
+  overrides kept in `~/.tradingagents`, and it does not disable trading.
+  Before any trial, in a subshell (so every variable is gone when it exits):
+  export `TRADINGAGENTS_EXECUTION_ENABLED=false` and
+  `TRADINGAGENTS_NOTIFICATIONS_ENABLED=false`, clear the optional upload
+  (`MACRO_BRIEF_S3_URI=`), create a **new** private trial directory under
+  `~/.tradingagents/research/` (never in the repo), and point every data
+  path at fresh absolute paths under it:
+
+  ```bash
+  (
+    set -eu
+    T="$HOME/.tradingagents/research/subexit-$(date -u +%Y%m%dT%H%M%SZ)"
+    case "$T" in /*) ;; *) echo "trial dir must be absolute" >&2; exit 1 ;; esac
+    mkdir -p "$HOME/.tradingagents/research" && mkdir -m 700 "$T"   # fails if it exists
+    export TRADINGAGENTS_EXECUTION_ENABLED=false TRADINGAGENTS_NOTIFICATIONS_ENABLED=false
+    export MACRO_BRIEF_S3_URI=
+    export TRADINGAGENTS_STATE_DIR="$T/state" TRADINGAGENTS_LEDGER_DIR="$T/ledger" \
+           TRADINGAGENTS_POOL_DIR="$T/pools" TRADINGAGENTS_MACRO_BRIEF_DIR="$T/macro" \
+           TRADINGAGENTS_TICKER_BRIEF_DIR="$T/tickers" TRADINGAGENTS_CACHE_DIR="$T/cache" \
+           TRADINGAGENTS_CLAUDE_USAGE_LOG="$T/state/claude_usage.jsonl"
+    export TRADINGAGENTS_LLM_ROUTING=subscription-exit
+    # Only when testing pools: copy the core list, nothing else.
+    # mkdir "$T/pools" && cp ~/.tradingagents/pools/core.us.yaml "$T/pools/"
+    python -m pipeline.macro_collector --session us   # …then the other direct commands
+  )
+  ```
+
+  Copy nothing else in: no broker state, orders/positions files or old
+  ledgers. Do not `source .env` or export broker/notification credentials
+  in that shell (see the caveat above on what `.env` still supplies).
 - Rollback: restore the previous `TRADINGAGENTS_LLM_ROUTING` value (unset for
   the default, or e.g. `ladder`); nothing else changes.
 

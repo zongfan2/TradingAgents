@@ -2458,6 +2458,11 @@ def main(
             return 2
         config = load_config()
         settings = load_settings(preset_override=args.preset)
+        if settings.llm_routing == SUBSCRIPTION_EXIT:
+            # E2 preflight: check the key the operator exported BEFORE
+            # default_resolvers imports tradingagents (whose dotenv hook may
+            # then supply a .env key) and before any child exists.
+            require_deepseek_key()
         slot_date = args.date or session_date(args.session)
         manual = args.ticker.strip().upper() if args.ticker else None
         if manual and not TICKER_RE.match(manual):

@@ -67,6 +67,12 @@ REPO_DOTENV = Path(__file__).resolve().parent.parent / ".env"
 SKIP_DOTENV_ENV = "TRADINGAGENTS_SKIP_DOTENV"
 
 
+class DotenvUnreadableError(SubscriptionExitError):
+    """The repository ``.env`` exists but cannot be read as UTF-8, so its
+    route is unknown (E1). The message is only the underlying exception
+    class name — never the path or any file content."""
+
+
 def dotenv_only_subscription_exit(
     env: Mapping[str, str] | None = None, dotenv_path: str | Path | None = None
 ) -> bool:
@@ -75,14 +81,23 @@ def dotenv_only_subscription_exit(
     over the file), ``TRADINGAGENTS_SKIP_DOTENV`` is unset, and the repository
     ``.env`` selects subscription-exit. Only that one key is inspected (the
     ``run_one.load_env_file`` parse: first non-empty value wins); nothing is
-    imported into the environment and no value is ever printed."""
+    imported into the environment and no value is ever printed. A missing
+    file is the ordinary default (``False``); any other read error or invalid
+    UTF-8 raises :class:`DotenvUnreadableError` — the route is unknown, so
+    there is no automatic fallback."""
     env = os.environ if env is None else env
     if LLM_ROUTING_ENV in env or env.get(SKIP_DOTENV_ENV):
         return False
     path = Path(REPO_DOTENV if dotenv_path is None else dotenv_path)
-    if not path.exists():
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return False
-    for raw in path.read_text(encoding="utf-8").splitlines():
+    except (OSError, UnicodeError) as exc:
+        # Only the exception class travels on: its message may carry the
+        # path or raw file bytes.
+        raise DotenvUnreadableError(type(exc).__name__) from None
+    for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -94,9 +109,18 @@ def dotenv_only_subscription_exit(
 
 def dotenv_only_refusal(prog: str, *, analysis: bool = False) -> str | None:
     """The refusal a direct entrypoint prints (and exits on, before any work)
-    when :func:`dotenv_only_subscription_exit` holds; ``None`` otherwise."""
-    if not dotenv_only_subscription_exit():
-        return None
+    when :func:`dotenv_only_subscription_exit` holds or the repository
+    ``.env`` is unreadable (route unknown); ``None`` otherwise."""
+    try:
+        if not dotenv_only_subscription_exit():
+            return None
+    except DotenvUnreadableError as exc:
+        return (
+            f"{prog}: the repository .env cannot be read as UTF-8 ({exc}), so its "
+            f"{LLM_ROUTING_ENV} is unknown — refusing; export {LLM_ROUTING_ENV} explicitly "
+            f"to the route you intend, or set {SKIP_DOTENV_ENV}=1 only if this process "
+            "is meant to ignore .env"
+        )
     key = " and make DEEPSEEK_API_KEY available" if analysis else ""
     return (
         f"{prog}: the repository .env selects {LLM_ROUTING_ENV}={SUBSCRIPTION_EXIT} but this "

@@ -482,3 +482,48 @@ def test_main_binds_the_child_route_before_resolvers_load_dotenv(tmp_path, monke
     analysis_runner.make_child_runner(config)(
         analysis_runner.ChildSpec(ticker="AAPL", date="2026-12-22", session="us", arm="brief"), 5.0)
     assert seen["env"][route_key] == SUBSCRIPTION_EXIT
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("exported_key", [None, "   "])
+def test_main_preflights_the_deepseek_key_before_resolvers_load_dotenv(
+        tmp_path, monkeypatch, capsys, exported_key):
+    """E2: a direct run needs the key the operator EXPORTED — a key the
+    tradingagents dotenv hook would supply during default_resolvers must not
+    satisfy the check; nothing is built, spawned or written."""
+    from pipeline import analysis_runner
+
+    secret = "sk-ds-from-dotenv-must-never-print"
+    monkeypatch.setenv(analysis_runner.LLM_ROUTING_ENV, SUBSCRIPTION_EXIT)
+    if exported_key is None:
+        monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("DEEPSEEK_API_KEY", exported_key)
+    data = tmp_path / "data"
+    config = SimpleNamespace(python_executable="python-stub",
+                             **dict.fromkeys(analysis_runner._CHILD_ENV_KEYS.values(), data))
+    monkeypatch.setattr(analysis_runner, "dotenv_only_refusal", lambda *a, **k: None)
+    monkeypatch.setattr(analysis_runner, "load_config", lambda: config)
+    calls: list[str] = []
+
+    def resolvers_loading_dotenv(cfg):  # pragma: no cover - must never run
+        calls.append("resolvers")
+        analysis_runner.os.environ["DEEPSEEK_API_KEY"] = secret
+        return "resolvers-sentinel"
+
+    def never(*a, **k):  # pragma: no cover - must never run
+        calls.append("never")
+        raise AssertionError("must not run")
+
+    monkeypatch.setattr(analysis_runner, "default_resolvers", resolvers_loading_dotenv)
+    monkeypatch.setattr(analysis_runner, "make_child_runner", never)
+    monkeypatch.setattr(analysis_runner, "run_slot", never)
+    monkeypatch.setattr(analysis_runner.subprocess, "Popen", never)
+
+    assert analysis_runner.main(["--session", "us", "--date", "2026-12-22"]) == 1
+    out, err = capsys.readouterr()
+    assert calls == [] and out == ""
+    assert "requires DEEPSEEK_API_KEY" in err and secret not in err
+    assert len(err.strip().splitlines()) == 1 and "Traceback" not in err
+    assert analysis_runner.os.environ.get("DEEPSEEK_API_KEY") == exported_key
+    assert not data.exists()  # no ledger rows, no config digest

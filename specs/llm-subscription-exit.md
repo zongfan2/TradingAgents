@@ -31,7 +31,12 @@ route cached as `anthropic` earlier in the process is never used.
 
 `choose_profile` returns the existing `deepseek` profile; `run_slot` and
 `choose_profile` raise when `DEEPSEEK_API_KEY` is missing or blank, before
-any run starts. A direct `python -m pipeline.run_one` enforces the same
+any run starts. A direct `pipeline.analysis_runner` also checks the key
+right after `load_settings` resolves this route — before its resolvers
+import `tradingagents` (whose dotenv hook could then supply a `.env` key)
+and before any child exists — so only a key the operator exported counts
+(missing or blank: one-line error, exit 1, no ledger write); the `run_slot`
+check stays. A direct `python -m pipeline.run_one` enforces the same
 after loading `.env` and before importing `tradingagents`: it requires the
 key (else exit 1 before the graph, the key never logged) and applies the
 full `deepseek` profile env, overriding any inherited provider, model or
@@ -146,16 +151,26 @@ unchanged.
   fill it from the repo `.env`; direct component commands (`macro_collector`,
   `ticker_collector`, `pool_builder`, `evaluator`, `analysis_runner`, …) do
   not, so for manual runs it must be exported in the shell (RUNBOOK 7f). A
-  direct `analysis_runner` likewise needs `DEEPSEEK_API_KEY` in its
-  environment. By design no `.env` load is added to those commands
-  (production secrets stay out of direct processes). Fail closed instead
+  direct `analysis_runner` likewise needs `DEEPSEEK_API_KEY` exported in
+  its environment (E2 preflight). By design no `.env` load is added to
+  those commands. This is not a secret boundary: the guard below inspects
+  only the route key, and after the preflight the runner's `tradingagents`
+  import (and every `run_one` child) may still load other `.env` values with
+  setdefault semantics — nothing guarantees production secrets are absent
+  from a direct process. Fail closed instead
   (E1, 2026-12-24): when the process has no `TRADINGAGENTS_LLM_ROUTING` at
   all, `TRADINGAGENTS_SKIP_DOTENV` is unset and the repo `.env` (parsed as
   `run_one` does, first non-empty value) selects subscription-exit, the
   macro/ticker collectors, pool builder, evaluator and analysis runner
   refuse before any work (exit 2), naming the export to make; only that key
   is read, nothing is imported or printed. An explicit value, even empty,
-  wins over the file. The analysis runner (not itself a CLI step) binds its
+  wins over the file. A missing `.env` is the ordinary default; an existing
+  one that cannot be read or is not valid UTF-8 leaves the route unknown, so
+  the same commands refuse too (exit 2, one line naming only the error
+  class — no path, no content, no traceback), asking to export
+  `TRADINGAGENTS_LLM_ROUTING` or, only if intended, set
+  `TRADINGAGENTS_SKIP_DOTENV`; there is no automatic fallback, and an
+  explicit route or the skip still win. The analysis runner (not itself a CLI step) binds its
   children to the route `load_settings` resolved at startup — taken before
   its resolvers import `tradingagents` (whose import loads `.env` into the
   runner's own environment) — and passes it to every `run_one` child, empty
@@ -188,10 +203,14 @@ covered by [llm-cost.md](llm-cost.md)); no new dependency.
    evaluator stamps `codex-chatgpt:gpt-6.1-terra`.
 6. Analysis routing is DeepSeek only and fails closed without its key, also
    for a direct `pipeline.run_one` with a conflicting provider/relay
-   (`tests/test_run_one.py`).
+   (`tests/test_run_one.py`) and for a direct `analysis_runner` whose
+   resolvers would load a key from `.env` (no resolvers, child or ledger
+   write; the key never printed).
 7. With the mode off, the legacy paths are unchanged.
 8. A subscription-exit route only in the repo `.env` makes the direct
    entrypoints refuse with no child, CLI call or write; children receive
-   the parent's route, empty when absent (`tests/test_dotenv_route_guard.py`),
+   the parent's route, empty when absent; an unreadable or invalid-UTF-8
+   `.env` refuses cleanly without leaking path or content
+   (`tests/test_dotenv_route_guard.py`),
    also when `.env` is loaded into the runner after its settings
    (`tests/test_subscription_exit.py`).
