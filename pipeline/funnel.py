@@ -53,7 +53,10 @@ from pipeline.contracts.pool import OPPORTUNITY_CAP, WATCH_CAP, PoolFile, read_p
 from pipeline.execution_adapter import (
     _CLOSE_CID_RE,
     _attempt_number,
+    _cid_order_kind,
     _latest_attempts,
+    close_client_id,
+    entry_client_id,
     load_decision_records,
     non_candidate_reason,
     read_order_rows,
@@ -422,82 +425,83 @@ class _Slot:
         The adapter records a recovered order under the *recovering* run_id,
         so its owner is the run of the latest earlier live intent for that
         client_order_id. An event does not say it is a recovery: its ledger
-        row does or, when that is lost, another run's latest intent."""
+        row does or, when that is lost, another run's latest intent. Such
+        events join the rows in one sequence, so each order's owner is known
+        before a refresh re-submits it and the last live order is the newest."""
+        rows = [row for row in rows if row.get("session") == self.session]
+        matched, lost = self._match_events(rows, events, decisions)
+        timeline = [
+            item for n in range(len(rows) + 1)
+            for item in (*((e, True) for e in lost.get(n, ())), *((r, False) for r in rows[n:n + 1]))
+        ]
+        intents: list[dict] = []
+        #: run_id → client_order_id → owner run_id (None: unknown), live orders.
+        owners: dict[str, dict[str | None, str | None]] = {}
+        used: set[int] = set()
+
+        def latest_intent(ticker: str, cid: str | None, at: datetime | None = None) -> dict | None:
+            return next(
+                (i for i in reversed(intents)
+                 if cid is not None and _client_id(i) == cid and i.get("ticker") == ticker
+                 and (at is None or _instant(i["written_at"]) <= at)),
+                None,
+            )
 
         def owner(intent: dict | None) -> str | None:
             record = decisions.get(intent["run_id"]) if intent is not None else None
             return record.run_id if record is not None and record.ticker == intent["ticker"] else None
 
-        intents: list[dict] = []
-        #: run_id → client_order_id → owner run_id (None: unknown), live rows.
-        owners: dict[str, dict[str | None, str | None]] = {}
-        #: (row, the decision it names, owner run_id, its evidence)
-        found: list[tuple[dict, DecisionRecord, str | None, list[dict]]] = []
-        for row in rows:
-            if row.get("session") != self.session:
-                continue
-            run_id, kind, cid = row["run_id"], row.get("kind"), _client_id(row)
-            live = row.get("dry_run") is False
-            if kind == "intent":
-                if live:
-                    intents.append(row)
-                continue
-            record = decisions.get(run_id)
-            if record is None or row.get("ticker") != record.ticker:
-                continue
-            origin, evidence = run_id, [row]
-            known = owners.setdefault(run_id, {})
-            close = _CLOSE_CID_RE.match(cid or "")
-            if live and kind == "submitted" and row.get("reason") == "recovered-intent":
-                intent = next(
-                    (i for i in reversed(intents)
-                     if cid is not None and _client_id(i) == cid and i.get("ticker") == record.ticker),
-                    None,
-                )
-                origin = owner(intent)
-                if intent is not None:
-                    evidence.append(intent)
-            elif live and close and kind in ("submitted", "skip"):
-                # The refresh re-submits a close under its row's run_id: the
-                # new close belongs to whoever placed the one it replaces.
-                origin = known.get(f"{close['base']}{int(close['n']) - 1}", run_id)
-            if live and kind == "submitted":
+        for item, is_event in timeline:
+            intent = None
+            if is_event:
+                details = item["details"]
+                run_id = details["run_id"]
+                record = decisions[run_id]
+                known = owners.setdefault(run_id, {})
+                cid, certain = self._submitted_id(details, record)
+                if certain:
+                    intent = latest_intent(record.ticker, cid, _instant(item["written_at"]))
+                    # Without any intent it reads as this run's own submission.
+                    origin = owner(intent) if intent is not None else run_id
+                else:
+                    origin = None
                 known[cid] = origin
-            found.append((row, record, origin, evidence))
-
-        lost: list[tuple[dict, DecisionRecord, str | None, list[dict]]] = []
-        for event in events:
-            details = event.get("details") or {}
-            rejected = event.get("code") == "rejected" and details.get("dry_run") is False
-            if not self._bound(event, decisions) or not (rejected or is_live_submission(event)):
-                continue
-            run_id, cid = details["run_id"], _client_id(details)
-            known = owners.get(run_id) or {}
-            if known and (cid is None or cid in known):
-                if any(o != run_id for o in (known.values() if cid is None else (known[cid],))):
-                    self.recovery_events.add(id(event))
-                continue
-            at = _instant(event["written_at"])
-            earlier = [
-                i for i in intents
-                if i.get("ticker") == event["ticker"] and (cid is None or _client_id(i) == cid)
-                and _instant(i["written_at"]) <= at
-            ]
-            if (
-                not earlier
-                or earlier[-1]["run_id"] == run_id
-                or (cid is None and any(i["run_id"] == run_id for i in earlier))
-            ):
-                continue
-            self.recovery_events.add(id(event))
-            row = {**details, "kind": "submitted"}
-            if rejected:
-                row["broker_status"] = "rejected"
-            lost.append((row, decisions[run_id], owner(earlier[-1]), [event, earlier[-1]]))
-
-        used: set[int] = set()
-        # Events first: where both exist, the ledger's rows are the latest word.
-        for row, record, origin, evidence in (*lost, *found):
+                if origin != run_id:
+                    self.recovery_events.add(id(item))
+                row = {
+                    **(intent or {}), **{k: v for k, v in details.items() if v is not None},
+                    "kind": "submitted",
+                }
+                if item.get("code") == "rejected":
+                    row["broker_status"] = "rejected"
+            else:
+                row = item
+                run_id, kind, cid = row["run_id"], row.get("kind"), _client_id(row)
+                live = row.get("dry_run") is False
+                if kind == "intent":
+                    if live:
+                        intents.append(row)
+                    continue
+                record = decisions.get(run_id)
+                if record is None or row.get("ticker") != record.ticker:
+                    continue
+                origin = run_id
+                known = owners.setdefault(run_id, {})
+                replaced = _replaced_close(cid)
+                if live and kind == "submitted" and row.get("reason") == "recovered-intent":
+                    intent = latest_intent(record.ticker, cid)
+                    origin = owner(intent)
+                elif live and replaced and kind in ("submitted", "skip"):
+                    # The refresh re-submits a close under its row's run_id: the
+                    # new close belongs to whoever placed the one it replaces.
+                    if replaced in known:
+                        origin = known[replaced]
+                    else:
+                        intent = latest_intent(record.ticker, replaced)
+                        origin = owner(intent) if intent is not None else known.get(None, run_id)
+                if live and kind == "submitted":
+                    known[cid] = origin
+            evidence = [item] if intent is None else [item, intent]
             if origin == record.run_id:
                 if record.run_id in self.scheduled:
                     self._add_order(row, record)
@@ -511,7 +515,65 @@ class _Slot:
                 note = _recovery_note(row, record, decisions.get(origin) if origin else None)
                 self.order_entries.setdefault(record.run_id, []).append(note)
                 self.recovery_notes.setdefault(record.ticker, []).append(note)
+        for event, row in matched:
+            if owners[row["run_id"]][_client_id(row)] != row["run_id"]:
+                self.recovery_events.add(id(event))
         return used
+
+    def _match_events(
+        self, rows: Sequence[dict], events: Sequence[dict], decisions: dict[str, DecisionRecord]
+    ) -> tuple[list[tuple[dict, dict]], dict[int, list[dict]]]:
+        """Pair each live or rejected submission event with its ledger row;
+        events whose row is lost are keyed by the row index they precede:
+        after the last row written no later than the event, but before their
+        own run's re-submitted close, which can only follow them."""
+        matched: list[tuple[dict, dict]] = []
+        lost: dict[int, list[dict]] = {}
+        for event in events:
+            details = event.get("details") or {}
+            rejected = event.get("code") == "rejected" and details.get("dry_run") is False
+            if not self._bound(event, decisions) or not (rejected or is_live_submission(event)):
+                continue
+            own = [
+                (n, row) for n, row in enumerate(rows)
+                if row["run_id"] == details["run_id"] and row.get("ticker") == event["ticker"]
+            ]
+            found = next(
+                (row for _, row in own
+                 if row.get("kind") == "submitted" and row.get("dry_run") is False
+                 and _names_order(details, row)),
+                None,
+            )
+            if found is not None:
+                matched.append((event, found))
+                continue
+            at = _instant(event["written_at"])
+            after = max(
+                (n + 1 for n, row in enumerate(rows) if _instant(row["written_at"]) <= at), default=0
+            )
+            resubmitted = (n for n, row in own if _replaced_close(_client_id(row)))
+            lost.setdefault(min(after, next(resubmitted, after)), []).append(event)
+        return matched, lost
+
+    def _submitted_id(self, details: dict, record: DecisionRecord) -> tuple[str | None, bool]:
+        """The client_order_id of a submission event and whether its identity
+        is certain. A submit run places one order, under an id its kind
+        determines, so a missing id is derived — unless the event's kind, its
+        id and its decision's action disagree."""
+        cid = _client_id(details)
+        action = record.plan.action if record.plan is not None else None
+        kinds = {
+            details.get("order_kind"), _cid_order_kind(cid or ""),
+            {"BUY": "bracket", "SELL": "close"}.get(action),
+        } - {None}
+        if len(kinds) != 1:
+            return cid, False
+        if cid is None:
+            cid = (
+                close_client_id(self.day, self.session, record.ticker, 1) if kinds == {"close"}
+                else entry_client_id(self.day, self.session, record.ticker)
+            )
+        return cid, True
 
     def _add_order(self, row: dict, record: DecisionRecord, **details: Any) -> None:
         entry = _order_entry(row, record)
@@ -980,6 +1042,15 @@ class _Slot:
             recorded = is_live_submission(event) and self._same_order(
                 ticker, event["details"], rebuilt["details"]
             )
+            missing = {
+                k: v for k, v in rebuilt["details"].items()
+                if v is not None and entry["details"].get(k) is None
+            }
+            if recorded and missing:  # a partial event: the ledger fills the gaps
+                entry = {
+                    **entry, "details": {**entry["details"], **missing},
+                    "events": [*entry["events"], _compact(rebuilt)],
+                }
         else:
             recorded = not (
                 event.get("code") == "superseded"
@@ -993,13 +1064,12 @@ class _Slot:
 
     def _same_order(self, ticker: str, event: dict, order: dict) -> bool:
         """The event's order is the ledger's: same run_id and
-        client_order_id. Without both ids the run_id decides, if the ledger
-        shows a single live order for it (a close refresh adds a second)."""
-        if event.get("run_id") != order["run_id"]:
+        client_order_id. Without both ids the run_id decides, if a single
+        live order is known for it (a close refresh adds a second)."""
+        if event.get("run_id") != order["run_id"] or not _names_order(event, order):
             return False
-        ids = _client_id(event), _client_id(order)
-        if None not in ids:
-            return ids[0] == ids[1]
+        if _client_id(event) is not None and _client_id(order) is not None:
+            return True
         placed = {
             _client_id(e["details"]) for e in self.live_orders.get(ticker, ())
             if e["details"]["run_id"] == order["run_id"]
@@ -1127,6 +1197,24 @@ def _instant(value: object) -> datetime | None:
 def _client_id(fields: dict) -> str | None:
     value = fields.get("client_order_id")
     return value if isinstance(value, str) and value else None
+
+
+def _replaced_close(cid: str | None) -> str | None:
+    """The id of the close that a refresh's ``-close-<n+1>`` replaces; ``None``
+    for any order a submit run places itself."""
+    close = _CLOSE_CID_RE.match(cid or "")
+    return f"{close['base']}{int(close['n']) - 1}" if close and int(close["n"]) > 1 else None
+
+
+def _names_order(event: dict, order: dict) -> bool:
+    """Whether a submission event's details fit a live order of the same
+    run_id: by client_order_id, or without both ids by order_kind — and never
+    a refresh's re-submitted close, which has no event."""
+    ids = _client_id(event), _client_id(order)
+    if None not in ids:
+        return ids[0] == ids[1]
+    kinds = event.get("order_kind"), order.get("order_kind")
+    return _replaced_close(ids[1]) is None and (None in kinds or kinds[0] == kinds[1])
 
 
 def _recovery_note(row: dict, record: DecisionRecord, origin: DecisionRecord | None) -> Entry:
