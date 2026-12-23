@@ -720,9 +720,15 @@ grep -q DEEPSEEK_API_KEY .env && echo ok   # required — the slot fails closed 
   applies to them. Direct component commands — manual backfills and
   re-evaluations with `pipeline.macro_collector`, `pipeline.ticker_collector`,
   `pipeline.pool_builder`, `pipeline.evaluator`, `pipeline.analysis_runner`,
-  etc. — do **not** read `.env`; with the variable only there they silently
-  take the default Claude CLI route. Export it in the same shell first and
-  check it:
+  etc. — do **not** read `.env`. When `TRADINGAGENTS_LLM_ROUTING` is absent
+  from the process but `.env` sets `subscription-exit` (and
+  `TRADINGAGENTS_SKIP_DOTENV` is unset), the collectors, pool builder,
+  evaluator and analysis runner refuse before any work (exit 2; only that one
+  key is read, nothing is imported or printed). `pipeline.analysis_runner` is
+  not itself a CLI step: it starts `run_one` children and passes them its own
+  route (empty when unset), so a child never switches to the route in `.env`.
+  Other commands without the variable keep the default route. Export it in
+  the same shell first and check it:
 
   ```bash
   export TRADINGAGENTS_LLM_ROUTING=subscription-exit

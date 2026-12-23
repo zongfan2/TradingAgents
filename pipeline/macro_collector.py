@@ -65,6 +65,7 @@ from pipeline.contracts.briefs import (
     stamp_generated_at,
     validate_macro_brief_path,
 )
+from pipeline.llm_routing import dotenv_only_refusal
 from pipeline.prompts import render_macro_prompt
 
 logger = logging.getLogger("pipeline.macro_collector")
@@ -456,6 +457,10 @@ def _one_line(exc: BaseException) -> str:
 def main(argv: list[str] | None = None, runner: Runner | None = None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    refusal = dotenv_only_refusal("macro-collector")  # llm-subscription-exit E1
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 2
     try:
         result = collect(
             args.session,

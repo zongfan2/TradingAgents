@@ -145,10 +145,19 @@ unchanged.
   jobs that call its `.env` load, e.g. daily review) and `pipeline.run_one`
   fill it from the repo `.env`; direct component commands (`macro_collector`,
   `ticker_collector`, `pool_builder`, `evaluator`, `analysis_runner`, …) do
-  not, so for manual runs it must be exported in the shell (RUNBOOK 7c) or
-  they take the default Claude CLI route. A direct `analysis_runner` likewise
-  needs `DEEPSEEK_API_KEY` in its environment. By design no `.env` load is
-  added to those commands (production secrets stay out of direct processes).
+  not, so for manual runs it must be exported in the shell (RUNBOOK 7c). A
+  direct `analysis_runner` likewise needs `DEEPSEEK_API_KEY` in its
+  environment. By design no `.env` load is added to those commands
+  (production secrets stay out of direct processes). Fail closed instead
+  (E1, 2026-12-24): when the process has no `TRADINGAGENTS_LLM_ROUTING` at
+  all, `TRADINGAGENTS_SKIP_DOTENV` is unset and the repo `.env` (parsed as
+  `run_one` does, first non-empty value) selects subscription-exit, the
+  macro/ticker collectors, pool builder, evaluator and analysis runner
+  refuse before any work (exit 2), naming the export to make; only that key
+  is read, nothing is imported or printed. An explicit value, even empty,
+  wins over the file. The analysis runner (not itself a CLI step) passes its
+  own route to every `run_one` child — empty when unset, before the routed
+  profile overlay — so the child's setdefault `.env` load cannot switch it.
 
 ## Prior art (specs/README.md rule 6)
 
@@ -175,3 +184,6 @@ covered by [llm-cost.md](llm-cost.md)); no new dependency.
    for a direct `pipeline.run_one` with a conflicting provider/relay
    (`tests/test_run_one.py`).
 7. With the mode off, the legacy paths are unchanged.
+8. A subscription-exit route only in the repo `.env` makes the direct
+   entrypoints refuse with no child, CLI call or write; children receive
+   the parent's route, empty when absent (`tests/test_dotenv_route_guard.py`).

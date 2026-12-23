@@ -102,8 +102,10 @@ price structure must confirm it.
   itself a validation error, even alongside the exact spelling (it would
   otherwise let the real member decay and add a duplicate candidate). Core
   tickers (yaml and held positions) are never required. The prompt states
-  the rule (`{{COVERAGE_RULE}}`, empty otherwise, so the normal prompt
-  renders byte for byte). A same-day nomination cache is reused only on the
+  the rule (`{{COVERAGE_RULE}}`, empty otherwise) and drops the default
+  "a member you omit is treated as decaying" clause (`{{MEMBER_OMISSION}}`,
+  empty in this mode), so it never allows an omission; the normal prompt
+  renders byte for byte. A same-day nomination cache is reused only on the
   route it was searched on (its payload carries `"route": "subscription-exit"`
   when it was) and, under this mode, only when it passes the same coverage
   check (exact spellings, no variants). With

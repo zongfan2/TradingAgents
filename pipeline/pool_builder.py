@@ -105,6 +105,7 @@ from pipeline.contracts.pool import (
     read_pool,
 )
 from pipeline.funnel_events import FunnelEvents, best_effort
+from pipeline.llm_routing import dotenv_only_refusal
 from pipeline.prompts import PROMPTS_DIR
 
 logger = logging.getLogger("pipeline.pool_builder")
@@ -440,8 +441,14 @@ def render_nomination_prompt(
             "CAPS": f"opportunity <= {OPPORTUNITY_CAP}, watch <= {WATCH_CAP}",
             "SEARCH_BUDGET": render_pool_search_budget(max_searches),
             "COVERAGE_RULE": COVERAGE_RULE if require_coverage and (member_rows or watch_rows) else "",
+            # R6: under coverage an omitted member is rejected, never "decaying".
+            "MEMBER_OMISSION": "" if require_coverage else DEFAULT_MEMBER_OMISSION,
         },
     )
+
+
+#: The default prompt's omission clause (renders the original text byte for byte).
+DEFAULT_MEMBER_OMISSION = "; a member you\nomit is treated as decaying"
 
 
 #: R6 (subscription-exit): the prompt sentence and the deterministic check.
@@ -1713,6 +1720,10 @@ def main(
 ) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    refusal = dotenv_only_refusal("pool-builder")  # llm-subscription-exit E1
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 2
     try:
         result = build_pool(
             args.session,

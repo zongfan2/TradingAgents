@@ -33,8 +33,7 @@ Core holdings (user-maintained; your score is informative context only — core
 membership never depends on it):
 {{CORE}}
 
-Current opportunity members (re-score each on today's evidence; a member you
-omit is treated as decaying):
+Current opportunity members (re-score each on today's evidence{{MEMBER_OMISSION}}):
 {{CURRENT_OPPORTUNITY}}
 
 Current watch list (re-score each):

@@ -82,6 +82,7 @@ from pipeline.contracts.evals import (
     compute_verdict,
 )
 from pipeline.funnel_events import FunnelEvents
+from pipeline.llm_routing import dotenv_only_refusal
 
 EVALUATOR_MODEL = "gpt-5.6-terra"
 #: Evaluator identity written into the eval json for the claude backend (the
@@ -1029,6 +1030,10 @@ def main(
 ) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    refusal = dotenv_only_refusal("evaluator")  # llm-subscription-exit E1
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 2
     if args.batch_tickers:
         if args.brief is not None:
             parser.error("--batch-tickers takes no brief path")

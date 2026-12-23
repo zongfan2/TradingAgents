@@ -89,6 +89,7 @@ from pipeline.llm_routing import (
     Profile,
     RoutingDecision,
     choose_profile,
+    dotenv_only_refusal,
     openai_usable,
     require_deepseek_key,
 )
@@ -1473,6 +1474,10 @@ def make_child_runner(config: PipelineConfig) -> ChildRunner:
     graph tool spawns, leaving it burning quota.
     """
     base_env = {key: str(getattr(config, attr)) for key, attr in _CHILD_ENV_KEYS.items()}
+    # specs/llm-subscription-exit.md E1: the child runs on THIS process's
+    # route — passed explicitly, empty when unset, so run_one's setdefault
+    # .env load can never flip it (a profile's own env still wins below).
+    base_env[LLM_ROUTING_ENV] = os.environ.get(LLM_ROUTING_ENV, "")
 
     def run(spec: ChildSpec, timeout: float) -> ChildResult:
         argv = [
@@ -2436,6 +2441,12 @@ def main(
         level=logging.INFO, format="%(levelname)s %(name)s: %(message)s", stream=sys.stderr
     )
     try:
+        # E1: a direct run must not build no router (default preset + digest)
+        # while its run_one children read subscription-exit from .env.
+        refusal = dotenv_only_refusal("analysis-runner", analysis=True)
+        if refusal:
+            print(refusal, file=sys.stderr)
+            return 2
         config = load_config()
         settings = load_settings(preset_override=args.preset)
         slot_date = args.date or session_date(args.session)

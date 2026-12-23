@@ -60,6 +60,52 @@ def require_deepseek_key(env: Mapping[str, str] | None = None) -> None:
             "TRADINGAGENTS_LLM_ROUTING=subscription-exit requires DEEPSEEK_API_KEY "
             "(the analysis graph has no other provider in this mode)"
         )
+
+
+#: The repository ``.env`` the orchestrator and ``run_one`` load (setdefault).
+REPO_DOTENV = Path(__file__).resolve().parent.parent / ".env"
+SKIP_DOTENV_ENV = "TRADINGAGENTS_SKIP_DOTENV"
+
+
+def dotenv_only_subscription_exit(
+    env: Mapping[str, str] | None = None, dotenv_path: str | Path | None = None
+) -> bool:
+    """E1 for direct entrypoints that do not load ``.env``: the process has no
+    ``TRADINGAGENTS_LLM_ROUTING`` at all (an explicit value, even empty, wins
+    over the file), ``TRADINGAGENTS_SKIP_DOTENV`` is unset, and the repository
+    ``.env`` selects subscription-exit. Only that one key is inspected (the
+    ``run_one.load_env_file`` parse: first non-empty value wins); nothing is
+    imported into the environment and no value is ever printed."""
+    env = os.environ if env is None else env
+    if LLM_ROUTING_ENV in env or env.get(SKIP_DOTENV_ENV):
+        return False
+    path = Path(REPO_DOTENV if dotenv_path is None else dotenv_path)
+    if not path.exists():
+        return False
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key.strip() == LLM_ROUTING_ENV and value.strip():
+            return value.strip().lower() == SUBSCRIPTION_EXIT
+    return False
+
+
+def dotenv_only_refusal(prog: str, *, analysis: bool = False) -> str | None:
+    """The refusal a direct entrypoint prints (and exits on, before any work)
+    when :func:`dotenv_only_subscription_exit` holds; ``None`` otherwise."""
+    if not dotenv_only_subscription_exit():
+        return None
+    key = " and make DEEPSEEK_API_KEY available" if analysis else ""
+    return (
+        f"{prog}: the repository .env selects {LLM_ROUTING_ENV}={SUBSCRIPTION_EXIT} but this "
+        f"process does not (this command does not load .env) — refusing; export "
+        f"{LLM_ROUTING_ENV}={SUBSCRIPTION_EXIT}{key} first, or set {LLM_ROUTING_ENV} "
+        "explicitly to the route you intend"
+    )
+
+
 #: Kept unspent of the confirmed OpenAI balance (the local ledger lags the
 #: provider's own meter by in-flight calls).
 DEFAULT_OPENAI_BALANCE_MARGIN_USD = 5.0

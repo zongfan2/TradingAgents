@@ -89,6 +89,7 @@ from pipeline.contracts.briefs import (
 )
 from pipeline.contracts.pool import PoolReadResult, read_pool
 from pipeline.funnel_events import FunnelEvents, best_effort
+from pipeline.llm_routing import dotenv_only_refusal
 from pipeline.prompts import PROMPTS_DIR
 
 logger = logging.getLogger("pipeline.ticker_collector")
@@ -1093,6 +1094,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None, runner: Runner | None = None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    refusal = dotenv_only_refusal("ticker-collector")  # llm-subscription-exit E1
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 2
     try:
         summary = collect_all(
             args.session,

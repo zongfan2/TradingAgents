@@ -332,6 +332,39 @@ def test_exit_mode_cached_variant_is_never_reused(exit_pool_dir, monkeypatch):
     assert [row["ticker"] for row in json.loads(cache.read_text())["nominations"]] == ["AVGO", "MRVL"]
 
 
+ORIGINAL_MEMBER_LINES = (
+    "Current opportunity members (re-score each on today's evidence; a member you\n"
+    "omit is treated as decaying):\n"
+)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("exit_mode", [False, True])
+def test_nomination_prompt_states_one_omission_rule_per_mode(
+        exit_pool_dir, monkeypatch, exit_mode):
+    if exit_mode:
+        monkeypatch.setenv(*EXIT)
+    runner = PoolRunner([nomination_json(nominee("AVGO"), nominee("MRVL"))])
+    pool_builder.build_pool("us", as_of=RUN_DATE, runner=runner, fetch_ohlcv=FakeFetcher())
+    prompt = runner.calls[0][1]
+    assert "AVGO" in prompt and "MRVL" in prompt and "{{" not in prompt
+    if exit_mode:  # R6: omission is rejected, never "decaying"
+        assert pool_builder.COVERAGE_RULE in prompt
+        assert "decaying" not in prompt and "a member you" not in prompt
+        assert "(re-score each on today's evidence):\n" in prompt
+    else:  # the default prompt is the original text, byte for byte
+        assert ORIGINAL_MEMBER_LINES in prompt and pool_builder.COVERAGE_RULE not in prompt
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("require_coverage", [False, True])
+def test_render_nomination_prompt_omission_wording(require_coverage):
+    prompt = pool_builder.render_nomination_prompt(
+        RUN_DATE, "us", [], [], [], require_coverage=require_coverage)
+    assert (ORIGINAL_MEMBER_LINES in prompt) is not require_coverage
+    assert ("decaying" in prompt) is not require_coverage
+
+
 @pytest.mark.unit
 def test_mode_off_keeps_omission_as_decay_and_ignores_exit_caches(exit_pool_dir, monkeypatch):
     runner = PoolRunner([nomination_json()])
