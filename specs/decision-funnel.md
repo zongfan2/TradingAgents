@@ -187,12 +187,16 @@ stage is `unknown` exactly when its `code` is null.
   slot — its `run_id`, ticker and session match, a superseded attempt
   included — makes the ticker `order-live` whatever was decided, skipped or
   recorded later, because events are best-effort and the ledger is not. The
-  latest such row gives the details. The stage stays `recorded` when the
+  latest such row — or live event whose row is lost, placed as described
+  below — gives the details. The stage stays `recorded` when the
   deciding event is that same order's live `submitted`: same `run_id` and
   same `client_order_id` (the close refresh submits a second close under the
   first one's `run_id`, without an event). When either side has no
-  `client_order_id`, the `run_id` is enough only if the ledger shows one
-  live order for it. Otherwise the stage is `reconstructed` and `events`
+  `client_order_id`, the `run_id` is enough only if one live order is known
+  for it, the `order_kind`s do not differ and the order is not a refresh's
+  re-submitted close. Details such a matching event lacks are filled from
+  the ledger, whose entry then follows the unchanged event in `events`.
+  Otherwise the stage is `reconstructed` and `events`
   holds the deciding run's recorded events followed by the ledger trail. A
   `passed` execute event, live or dry, counts only when bound to a scheduled
   decision the same way (us slot, `run_id`, ticker, and `details.arm` when
@@ -217,7 +221,8 @@ stage is `unknown` exactly when its `code` is null.
   - without such an intent, or when its run has no decision row, the owner is
     unknown: an `info` note with `code: null`, and no order for anyone;
   - a close the refresh re-submits (`-close-<n+1>`) keeps the owner of the
-    close it replaces.
+    close it replaces, whether that owner is known from a row, from an event
+    or, with both lost, from the replaced close's latest intent.
 
   The notes stay in the stage's `events` even when a recorded result
   decides. Manual rows and events used here are hashed under
@@ -225,8 +230,21 @@ stage is `unknown` exactly when its `code` is null.
   If the recovery row is lost, its event is still recognised when the latest
   intent for that order, no later than the event, is another run's (a normal
   submission writes its own intent first); the order then goes to that
-  intent's run. Limits: if the intents are lost too, a bound event cannot be
-  told from a normal submission and stands as recorded; if both the recovery
+  intent's run, and details the event lacks are filled from that intent.
+  An event without a `client_order_id` stands for the one id its submit run
+  can write: `-entry` for a `bracket` / BUY, `-close-1` for a `close` / SELL.
+  If the event's `order_kind`, its id and its decision's action disagree (or
+  none is known), the owner is unknown.
+
+  Rows and events are resolved in one sequence, so ownership and "latest"
+  agree across both. Ledger rows keep their append order whatever their
+  timestamps. A live or rejected event without a row is placed after the last
+  row written no later than it (a tie goes after the rows, several events
+  keep file order), but always before the re-submitted close of its own
+  `run_id`, which can only follow it.
+
+  Limits: if the intents are lost too, a bound event cannot be told from a
+  normal submission and stands as recorded; if both the recovery
   row and event are lost, the dangling intent alone does not prove that the
   broker has the order, so none is claimed. Ledger rows are trusted to be in
   write order; ids are not checked for forgery.

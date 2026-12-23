@@ -543,6 +543,27 @@ def test_a_live_order_stands_over_any_later_attempt(tmp_path, later, recorded, s
     assert "submitted" in codes
     if superseded:
         assert execute["notes"] == 1 if recorded else "superseded" in codes
+    # The partial event is kept as written; the ledger fills the details.
+    assert execute["details"]["client_order_id"] == f"{D}-us-AAA-entry"
+    assert execute["details"]["qty"] == 10
+    if recorded:
+        event, ledger = execute["events"]
+        assert "qty" not in event["details"] and "client_order_id" not in event["details"]
+        assert ledger["details"]["qty"] == 10
+
+
+@pytest.mark.unit
+def test_a_complete_recorded_event_is_left_as_written(tmp_path):
+    config = make_config(tmp_path)
+    write_decision(config, ticker="AAA", date_iso=D, plan=BUY_PLAN)
+    write_order(config, "AAA", "submitted")
+    emit_execute(config, "AAA", "passed", "submitted", dry_run=False, broker_status="accepted",
+                 client_order_id=f"{D}-us-AAA-entry", order_kind="bracket", qty=10,
+                 limit_price=100.0, stop_price=None)
+    execute = ticker_map(funnel.build_snapshot(config, "us", DAY))["AAA"]["stages"]["execute"]
+    assert execute["provenance"] == "recorded"
+    (event,) = execute["events"]
+    assert execute["details"] == event["details"]
 
 
 @pytest.mark.unit
@@ -768,17 +789,132 @@ def test_a_resubmitted_close_replaces_the_recorded_one(tmp_path, with_id):
 
 
 @pytest.mark.unit
-def test_a_resubmitted_close_keeps_the_owner_of_the_recovered_one(tmp_path):
+@pytest.mark.parametrize("origin", ["manual", "core"])
+@pytest.mark.parametrize("evidence", ["row", "event", "event-without-id", "none"])
+@pytest.mark.parametrize("refreshed", ["20:30:00", "13:45:00"])  # later, or a tie
+def test_a_resubmitted_close_keeps_the_owner_of_the_recovered_one(
+    tmp_path, origin, evidence, refreshed
+):
     config = make_config(tmp_path)
-    write_decision(config, ticker="AAA", trigger="manual", date_iso=D, plan=SELL_PLAN)
-    write_decision(config, ticker="AAA", n=2, date_iso=D, plan=SELL_PLAN)
-    write_close(config, 1, "intent")
-    write_close(config, 1, attempt=2, reason="recovered-intent")
+    recoverer = "core" if origin == "manual" else "manual"
+    write_decision(config, ticker="AAA", trigger=origin, date_iso=D, plan=SELL_PLAN)
+    write_decision(config, ticker="AAA", n=2, trigger=recoverer, date_iso=D, plan=SELL_PLAN)
+    write_close(config, 1, "intent", qty=50)
+    if evidence == "row":
+        write_close(config, 1, attempt=2, reason="recovered-intent", qty=50)
+    elif evidence != "none":
+        identity = {"client_order_id": f"{D}-us-AAA-close-1"} if evidence == "event" else {}
+        emit_execute(config, "AAA", "passed", "submitted", attempt=2, dry_run=False,
+                     order_kind="close", **identity)
     for kind in ("intent", "submitted"):
-        write_close(config, 2, kind, attempt=2, written_at=f"{D}T20:30:00Z")
+        write_close(config, 2, kind, attempt=2, qty=20, written_at=f"{D}T{refreshed}Z")
+    snap = json.loads(funnel.write_snapshot(config, "us", DAY).read_text(encoding="utf-8"))
+    aaa = ticker_map(snap)["AAA"]
+    if origin == "manual":
+        assert snap["counts"]["final"]["order-live"] == 0
+        assert stage(snap, "AAA", "execute") == ("info", "recovered-other-order", "reconstructed")
+        assert aaa["final"] == "unknown"
+        return
+    details = aaa["stages"]["execute"]["details"]
+    assert aaa["final"] == "order-live"
+    assert (details["client_order_id"], details["qty"]) == (f"{D}-us-AAA-close-2", 20)
+    assert (details["run_id"], details["recorded_run_id"]) == (
+        f"{D}-us-AAA-brief-1", f"{D}-us-AAA-brief-2")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("entry_event", [True, False])
+@pytest.mark.parametrize("with_id", [True, False])
+@pytest.mark.parametrize("at", ["14:30:00", "13:45:00"])  # later, or a tie with the rows
+def test_a_later_event_backed_recovery_beats_an_older_ledger_order(
+    tmp_path, entry_event, with_id, at
+):
+    config = make_config(tmp_path)
+    for n, plan in enumerate((BUY_PLAN, SELL_PLAN, SELL_PLAN), start=1):
+        write_decision(config, ticker="AAA", n=n, date_iso=D, plan=plan)
+    write_order(config, "AAA", "submitted")
+    if entry_event:
+        emit_execute(config, "AAA", "passed", "submitted", dry_run=False, qty=10,
+                     client_order_id=f"{D}-us-AAA-entry")
+    write_close(config, 1, "intent", attempt=2, qty=7)
+    # Partial: the quantity comes from the intent the event is matched to.
+    identity = {"client_order_id": f"{D}-us-AAA-close-1"} if with_id else {}
+    emit_execute(config, "AAA", "passed", "submitted", attempt=3, at=at, dry_run=False,
+                 order_kind="close", **identity)
     snap = funnel.build_snapshot(config, "us", DAY)
-    assert stage(snap, "AAA", "execute") == ("info", "recovered-other-order", "reconstructed")
-    assert ticker_map(snap)["AAA"]["final"] == "unknown"
+    assert stage(snap, "AAA", "execute") == ("passed", "submitted", "reconstructed")
+    details = ticker_map(snap)["AAA"]["stages"]["execute"]["details"]
+    assert (details["client_order_id"], details["qty"]) == (f"{D}-us-AAA-close-1", 7)
+    assert (details["run_id"], details["recorded_run_id"]) == (
+        f"{D}-us-AAA-brief-2", f"{D}-us-AAA-brief-3")
+
+
+@pytest.mark.unit
+def test_a_newer_ledger_order_beats_an_older_event_backed_recovery(tmp_path):
+    config = make_config(tmp_path)
+    for n, plan in enumerate((SELL_PLAN, SELL_PLAN, BUY_PLAN), start=1):
+        write_decision(config, ticker="AAA", n=n, date_iso=D, plan=plan)
+    write_close(config, 1, "intent", qty=7)
+    emit_execute(config, "AAA", "passed", "submitted", attempt=2, at="14:00:00", dry_run=False,
+                 client_order_id=f"{D}-us-AAA-close-1")
+    write_order(config, "AAA", "submitted", attempt=3, written_at=f"{D}T14:30:00Z")
+    details = ticker_map(funnel.build_snapshot(config, "us", DAY))["AAA"]["stages"]["execute"]["details"]
+    assert (details["run_id"], details["client_order_id"]) == (
+        f"{D}-us-AAA-brief-3", f"{D}-us-AAA-entry")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("refreshed", [False, True])
+def test_an_own_submission_with_a_lost_row_is_ordered_like_the_ledger(tmp_path, refreshed):
+    """It is newer than the entry; a refresh's close-2 is never its order."""
+    config = make_config(tmp_path)
+    write_decision(config, ticker="AAA", date_iso=D, plan=BUY_PLAN)
+    write_decision(config, ticker="AAA", n=2, date_iso=D, plan=SELL_PLAN)
+    write_order(config, "AAA", "submitted")
+    write_close(config, 1, "intent", attempt=2, qty=7, written_at=f"{D}T14:00:00Z")
+    emit_execute(config, "AAA", "passed", "submitted", attempt=2, at="14:00:00", dry_run=False)
+    if refreshed:
+        write_close(config, 2, attempt=2, qty=3, written_at=f"{D}T20:30:00Z")
+    snap = funnel.build_snapshot(config, "us", DAY)
+    assert stage(snap, "AAA", "execute") == (
+        "passed", "submitted", "reconstructed" if refreshed else "recorded")
+    details = ticker_map(snap)["AAA"]["stages"]["execute"]["details"]
+    assert details["run_id"] == f"{D}-us-AAA-brief-2"
+    assert (details["client_order_id"], details["qty"]) == (
+        (f"{D}-us-AAA-close-2", 3) if refreshed else (f"{D}-us-AAA-close-1", 7))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("origin", ["manual", "core"])
+@pytest.mark.parametrize("identity", [
+    {"order_kind": "close"},
+    {},  # the SELL decision still says it is a close
+    {"order_kind": "bracket"},  # contradicts the SELL decision: nobody's order
+])
+def test_a_recovery_event_without_an_id_is_never_bound_to_another_order(tmp_path, origin, identity):
+    """A close intent, an unrelated entry intent, then the close's recovery."""
+    config = make_config(tmp_path)
+    other = "core" if origin == "manual" else "manual"
+    write_decision(config, ticker="AAA", trigger=origin, date_iso=D, plan=SELL_PLAN)
+    write_decision(config, ticker="AAA", n=2, trigger=other, date_iso=D, plan=BUY_PLAN)
+    write_decision(config, ticker="AAA", n=3, date_iso=D, plan=SELL_PLAN)
+    write_close(config, 1, "intent", qty=7)
+    write_order(config, "AAA", "intent", attempt=2, written_at=f"{D}T14:00:00Z")
+    emit_execute(config, "AAA", "passed", "submitted", attempt=3, at="14:30:00", dry_run=False,
+                 **identity)
+    snap = json.loads(funnel.write_snapshot(config, "us", DAY).read_text(encoding="utf-8"))
+    aaa = ticker_map(snap)["AAA"]
+    details = aaa["stages"]["execute"]["details"]
+    if identity.get("order_kind") == "bracket":
+        assert stage(snap, "AAA", "execute") == ("info", None, "unknown")
+        assert (aaa["final"], details["origin_run_id"]) == ("unknown", None)
+    elif origin == "manual":
+        assert stage(snap, "AAA", "execute") == ("info", "recovered-other-order", "reconstructed")
+        assert (aaa["final"], details["origin_run_id"]) == ("unknown", f"{D}-us-AAA-brief-1")
+    else:
+        assert aaa["final"] == "order-live"
+        assert (details["run_id"], details["client_order_id"], details["qty"]) == (
+            f"{D}-us-AAA-brief-1", f"{D}-us-AAA-close-1", 7)
 
 
 @pytest.mark.unit
