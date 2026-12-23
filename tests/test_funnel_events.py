@@ -153,6 +153,19 @@ def test_current_outcomes_reruns_supersede_only_what_they_decided():
     assert current[("trigger", "AAA")]["outcome"] == "info"
 
 
+@pytest.mark.unit
+def test_current_outcomes_choose_the_live_submission_itself():
+    dry = _event("x1", "execute", "NVDA", "passed", "submitted", dry_run=True)
+    live = _event("x1", "execute", "NVDA", "passed", "submitted", dry_run=False)
+    skip = _event("x2", "execute", "NVDA", "excluded", "stale-quote", dry_run=False)
+    rejected = _event("x1", "execute", "NVDA", "passed", "submitted",
+                      dry_run=False, broker_status="rejected")
+    unmarked = _event("x1", "execute", "NVDA", "passed", "submitted")
+    assert current_outcomes([dry, live, skip])[("execute", "NVDA")]["event"] is live
+    for no_order in (dry, rejected, unmarked):
+        assert current_outcomes([no_order, skip])[("execute", "NVDA")]["event"] is skip
+
+
 # ---------------------------------------------------------------------------
 # Contract model (specs/README.md rule 5)
 # ---------------------------------------------------------------------------

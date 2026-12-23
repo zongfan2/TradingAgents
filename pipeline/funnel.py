@@ -10,7 +10,8 @@ full per-stage trail.
 Every stage of every ticker carries a ``provenance``:
 
 - ``recorded`` — from R1 events, reduced by
-  :func:`pipeline.funnel_events.current_outcomes` (the supersession rule);
+  :func:`pipeline.funnel_events.current_outcomes` (the supersession rule),
+  except that a live order in the ledger stands even when its event is lost;
 - ``reconstructed`` — derived from files by a rule the component itself
   applies deterministically (a watch member is never collected, an
   opportunity brief below the trigger threshold is not evaluated unless the
@@ -50,6 +51,7 @@ from pipeline.contracts.funnel import SNAPSHOT_SCHEMA_VERSION, FunnelSnapshot
 from pipeline.contracts.ledger import DecisionRecord
 from pipeline.contracts.pool import OPPORTUNITY_CAP, WATCH_CAP, PoolFile, read_pool
 from pipeline.execution_adapter import (
+    _attempt_number,
     _latest_attempts,
     load_decision_records,
     non_candidate_reason,
@@ -61,6 +63,7 @@ from pipeline.funnel_events import (
     current_outcomes,
     events_path,
     funnel_dir,
+    is_live_submission,
     reason_code,
 )
 
@@ -302,11 +305,8 @@ class _Slot:
         # their order rows and their execute events.
         manual = {r.run_id for r in slot_records if r.trigger == "manual"}
         all_records = [r for r in slot_records if r.trigger != "manual"]
-        scheduled = {(r.ticker, r.arm) for r in all_records}
-        manual_latest = {
-            (r.ticker, r.arm): r for r in _latest_attempts(slot_records)
-            if r.trigger == "manual" and (r.ticker, r.arm) in scheduled
-        }
+        self.scheduled = {r.run_id: r for r in all_records}
+
         def manual_execute(event: dict) -> bool:
             return (
                 event.get("stage") == "execute"
@@ -362,43 +362,70 @@ class _Slot:
         self.execute_uncertain = (
             self.session == "us" and not self.execute_ran and bool(self.execute_marks)
         )
-        self.shadowed = self._shadowed(manual_latest, execute_events)
+        #: Order rows bound to a scheduled decision, as entries: per run_id,
+        #: and the live submissions per ticker (superseded attempts included).
+        self.order_entries: dict[str, list[Entry]] = {}
+        self.live_orders: dict[str, list[Entry]] = {}
+        for row in self.orders:
+            record = self.scheduled.get(row["run_id"])
+            if record is None or row.get("ticker") != record.ticker or row.get("session") != self.session:
+                continue
+            entry = _order_entry(row, record)
+            if entry is None:
+                continue
+            self.order_entries.setdefault(record.run_id, []).append(entry)
+            if is_live_submission(entry):
+                self.live_orders.setdefault(record.ticker, []).append(entry)
+        self.shadowed = self._shadowed(
+            [r for r in slot_records if r.trigger == "manual"], execute_events
+        )
         macro_dir = Path(self.config.macro_brief_dir)
         self.macro_verdict = _verdict(inputs, macro_dir / f"{self.day}.{self.session}.md")
         self.thresholds = self._thresholds()
 
-    def _shadowed(
-        self, manual_latest: dict[tuple[str, str], DecisionRecord], execute_events: list[dict]
-    ) -> dict[tuple[str, str], DecisionRecord]:
-        """(ticker, arm) whose slot decision a manual attempt shadowed.
+    def _bound(self, event: dict) -> bool:
+        """The execute event names a scheduled decision of its own ticker."""
+        record = self.scheduled.get((event.get("details") or {}).get("run_id"))
+        return record is not None and record.ticker == event.get("ticker")
 
-        Manual runs share the slot's attempt counter and the adapter's
-        latest-attempt rule runs over every row, so a manual attempt that
-        EXISTED when an execute run ran made that run supersede the slot's
-        row and skip the manual one. A manual rerun after execution shadows
-        nothing, and a live order the slot's row placed always stands."""
-        # A submit run writes intent/submitted/skip rows; refresh/cancel rows
-        # come from refresh, which never applies the latest-attempt rule.
-        submit_rows = [r for r in self.orders if r.get("kind") in ("intent", "submitted", "skip")]
-        activity = [
-            t for t in (_instant(x.get("written_at")) for x in (*submit_rows, *execute_events))
-            if t is not None
-        ]
-        live_runs = {
-            row.get("run_id") for row in self.orders
-            if row.get("kind") == "submitted" and not row.get("dry_run")
-            and row.get("broker_status") != "rejected"
-        } | {
-            (e.get("details") or {}).get("run_id") for e in execute_events
-            if e.get("code") == "submitted" and not (e.get("details") or {}).get("dry_run")
-        }
-        scheduled = {(r.ticker, r.arm): r for r in self.records}
-        return {
-            key: manual for key, manual in manual_latest.items()
-            if key in scheduled
-            and scheduled[key].run_id not in live_runs
-            and any(t > manual.decided_at for t in activity)
-        }
+    def _shadowed(
+        self, manual: Sequence[DecisionRecord], execute_events: list[dict]
+    ) -> dict[tuple[str, str], DecisionRecord]:
+        """(ticker, arm) → the manual attempt that shadowed its slot decision.
+
+        Only the adapter's own ``superseded`` event for that exact run_id
+        proves it. A submit run selects its decisions once and then writes for
+        a while, so rows written after a manual decision prove nothing."""
+        bound = [e for e in execute_events if self._bound(e)]
+        live = set(self.live_orders) | {e["ticker"] for e in bound if is_live_submission(e)}
+        shadowed: dict[tuple[str, str], DecisionRecord] = {}
+        for record in self.records:
+            trace = [
+                e for e in bound
+                if e["details"]["run_id"] == record.run_id
+                and (e.get("outcome") != "info" or e.get("code") == "superseded")
+            ]
+            if record.ticker in live or not trace or trace[-1].get("code") != "superseded":
+                continue
+            at = _instant(trace[-1]["written_at"])
+            if any(
+                row["run_id"] == record.run_id
+                and row.get("kind") in ("intent", "submitted", "skip")
+                and _instant(row["written_at"]) > at
+                for row in self.orders
+            ):
+                continue  # this attempt was executed again afterwards
+            later = [
+                m for m in manual
+                if (m.ticker, m.arm) == (record.ticker, record.arm)
+                and _attempt_number(m.run_id) > _attempt_number(record.run_id)
+                and m.decided_at <= at
+            ]
+            if later:
+                shadowed[(record.ticker, record.arm)] = max(
+                    later, key=lambda m: _attempt_number(m.run_id)
+                )
+        return shadowed
 
     def _core_yaml(self) -> list[str]:
         """The core layer the components fall back to without a usable pool
@@ -740,9 +767,6 @@ class _Slot:
                     best["events"] = [_compact(entry) for entry in entries]
                     out[ticker] = best
             return
-        rows_by_run: dict[str, list[dict]] = {}
-        for row in self.orders:
-            rows_by_run.setdefault(str(row.get("run_id")), []).append(row)
         for ticker, records in self._by_ticker().items():
             arm_results: list[Entry] = []  # one per arm, brief first
             trail: list[Entry] = []
@@ -765,8 +789,7 @@ class _Slot:
                     arm_results.append(entry)
                     trail.append(entry)
                     continue
-                rows = [_order_entry(row, record) for row in rows_by_run.get(record.run_id, [])]
-                rows = [row for row in rows if row is not None]
+                rows = self.order_entries.get(record.run_id, [])
                 trail.extend(rows)
                 arm_results.append(_arm_result(rows) or _entry(
                     "info", None, "candidate without an order row", UNKNOWN,
@@ -779,23 +802,55 @@ class _Slot:
                                "a later attempt of this ticker/arm is the slot's decision",
                                arm=record.arm, run_id=record.run_id)
                     )
-            best = dict(_strongest(arm_results))
+            # A live order stands whatever became of its attempt afterwards.
+            live = self.live_orders.get(ticker, [])
+            trail.extend([entry for entry in live if entry not in trail])
+            best = dict(live[-1] if live else _strongest(arm_results))
             best["events"] = [_compact(entry) for entry in trail]
             out[ticker] = best
 
     # -- assembly ----------------------------------------------------------
 
+    def _execute_entry(self, ticker: str, result: dict) -> Entry:
+        """The recorded execute result, unless the ledger shows more: events
+        are best-effort, so a live order's event may be missing and a lone
+        ``superseded`` note may hide the current attempt's own result."""
+        entry = _recorded_entry(result)
+        rebuilt = self.stages["execute"].get(ticker)
+        if rebuilt is None:
+            return entry
+        event = result["event"]
+        if is_live_submission(rebuilt):
+            recorded = is_live_submission(event) and (
+                event["details"]["run_id"] == rebuilt["details"]["run_id"]
+            )
+        else:
+            recorded = not (
+                event.get("code") == "superseded"
+                and rebuilt["outcome"] != "info"
+                and rebuilt["details"].get("arm") == "brief"
+            )
+        if recorded:
+            return entry
+        return {**rebuilt, "events": entry["events"] + rebuilt["events"]}
+
     def snapshot(self) -> dict[str, Any]:
-        recorded = current_outcomes(self.events)
+        # A live submission that names no scheduled decision is no evidence.
+        recorded = current_outcomes([
+            e for e in self.events
+            if e.get("stage") != "execute" or not is_live_submission(e) or self._bound(e)
+        ])
         nomination_failed = None
         for (stage, ticker), result in recorded.items():
             if ticker is None:
                 if stage == "nominate" and result["code"] == "nomination-failed":
                     nomination_failed = result["reason"] or "nomination failed"
                 continue
-            if stage == "execute" and (ticker, "brief") in self.shadowed and self.execute_ran:
+            if stage == "execute" and (ticker, "brief") in self.shadowed:
                 continue  # the recorded 'superseded' would hide the manual shadow
-            self.stages[stage][ticker] = _recorded_entry(result)
+            self.stages[stage][ticker] = (
+                self._execute_entry(ticker, result) if stage == "execute" else _recorded_entry(result)
+            )
         if nomination_failed is None and self.pool is not None and self.pool.carried_forward:
             nomination_failed = "nomination failed (reason not recorded)"
 
@@ -861,7 +916,12 @@ class _Slot:
         )
         execute = trail.get("execute")
         if execute is not None and execute["outcome"] == "passed":
-            final = "order-dry" if execute["details"].get("dry_run") else "order-live"
+            if is_live_submission(execute):
+                final = "order-live"
+            elif execute["details"].get("dry_run") is True:
+                final = "order-dry"
+            else:
+                final = "unknown"
         elif stop is not None:
             final = "excluded"
         elif (
@@ -902,7 +962,7 @@ def _arm_result(rows: Sequence[Entry]) -> Entry | None:
     """One arm's execute result from its order rows (append order): a live
     submission stays at the broker whatever came later; otherwise the latest
     deciding row (``info`` rows — cancels, dedupe — only when nothing else)."""
-    live = [r for r in rows if r["code"] == "submitted" and not r["details"].get("dry_run")]
+    live = [r for r in rows if is_live_submission(r)]
     if live:
         return live[-1]
     deciding = [r for r in rows if r["outcome"] != "info"]
@@ -929,8 +989,10 @@ def _order_entry(row: dict, record: DecisionRecord) -> Entry | None:
         reason = str(row.get("reason") or "skip")
         code = reason_code(reason)
         return _entry("info" if code == "dedupe" else "excluded", code, reason, **details)
-    if kind == "submitted" and row.get("broker_status") == "rejected":
+    if kind == "submitted" and str(row.get("broker_status") or "").lower() == "rejected":
         return _entry("excluded", "rejected", "broker rejected the order", **details)
+    if kind == "submitted" and not isinstance(row.get("dry_run"), bool):
+        return _entry("info", None, "submitted row without a valid dry_run", UNKNOWN, **details)
     if kind == "submitted":
         mode = "dry-run" if row.get("dry_run") else "live"
         return _entry("passed", "submitted", f"submitted ({mode})", **details)
@@ -940,17 +1002,12 @@ def _order_entry(row: dict, record: DecisionRecord) -> Entry | None:
 
 
 def _recorded_entry(result: dict) -> Entry:
-    best = next(
-        (e for e in result["events"]
-         if e.get("outcome") == result["outcome"] and e.get("code") == result["code"]),
-        result["events"][0] if result["events"] else {},
-    )
     return {
         "outcome": result["outcome"],
         "code": result["code"],
         "reason": result["reason"],
         "provenance": RECORDED,
-        "details": best.get("details") or {},
+        "details": result["event"].get("details") or {},
         "events": [
             {
                 "outcome": e.get("outcome"),
