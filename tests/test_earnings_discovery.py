@@ -938,6 +938,70 @@ def test_a_failed_directory_sync_keeps_the_pool_until_a_replay_succeeds(tmp_path
             os.fstat(fd)
 
 
+@pytest.mark.parametrize("followed", [True, False])  # D10 still pending, or no follow-up at all
+@pytest.mark.parametrize("live,status", [
+    (None, None),  # priced for a calendar lead only
+    ("2026-10-01", "done"),  # exactly 35 days old: still followed
+    ("2026-11-03", "following"),
+])
+def test_a_published_record_stays_frozen_until_a_full_run_retries_it(
+        tmp_path, monkeypatch, caplog, live, status, followed):
+    """The host was off for weeks and the first run back publishes the archive
+    but fails to sync its directory, while the issuer is priced for something else."""
+    old, other = "0001751008-26-000001", "0001751008-26-000002"
+    get = sec_get([hit(old, file_date="2026-09-30")] + ([hit(other, file_date=live)] if live else []))
+    data, starts = {"SPY": series(price=500.0), "APP": series({"2026-10-14": (1.10, 1.0)})}, []
+
+    def batch(symbols, start, **kwargs):  # only bars from ``start``, as the real read
+        starts.append(start.date())
+        return {s: pd.DataFrame([(pd.Timestamp(d), c, v) for d, (c, v) in data[s].items()
+                                 if d >= start.date().isoformat()], columns=["Date", "Close", "Volume"])
+                for s in symbols}, []
+
+    monkeypatch.setattr(alpaca_bars, "fetch_daily_bars_batch", batch)
+    root = ed.root_dir(tmp_path / "state")
+    path = root / "disclosures" / f"{old}.APP.json"
+    fsync, failures = os.fsync, [errno.EIO]
+
+    def sync(fd):
+        if failures and path.exists() and os.path.samestat(os.fstat(fd), os.stat(path.parent)):
+            raise OSError(failures.pop(), "sync failed")
+        fsync(fd)
+
+    def held():
+        row = json.loads((root / "pool.json").read_text(encoding="utf-8"))["candidates"]["APP"]
+        return {d["adsh"]: d for d in row["disclosures"]}
+
+    run(tmp_path, get=get, prices=followed, now=datetime(2026, 10, 2, 13, tzinfo=timezone.utc))
+    before = held()[old]
+    if followed:
+        assert (before["followup"]["d1"], before["followup"]["checkpoints"]["D10"]) == ("2026-10-01", "pending")
+    else:
+        assert "followup" not in before
+    assert not path.exists()
+    if live is None:
+        calendar(monkeypatch, [["APP", "AppLovin Corp", pd.Timestamp("2026-11-06"), "AMC"]])
+    monkeypatch.setattr(os, "fsync", sync)
+    starts.clear()
+
+    back = run(tmp_path, get=get, prices=True)
+
+    assert failures == [] and f"archive {path.name} failed (OSError)" in caplog.text
+    assert back["coverage"]["prices"]["priced"] == 1  # bars that reach the old filing's D10 were there
+    assert starts == [date.fromisoformat(live or TODAY.isoformat()) - timedelta(days=ed.PRICE_HISTORY_DAYS)]
+    assert held()[old] == before
+    if live:
+        assert held()[other]["followup"]["status"] == status
+    published, inode = path.read_bytes(), path.stat().st_ino
+    assert json.loads(published)["disclosure"] == before
+
+    run(tmp_path, get=get, prices=True, now=NOW + timedelta(hours=1))
+
+    assert set(held()) == ({other} if live else set())
+    assert path.read_bytes() == published and path.stat().st_ino == inode
+    assert os.listdir(path.parent) == [path.name] and "differs" not in caplog.text
+
+
 def test_a_publisher_citation_is_not_a_company_mention():
     companies = ed.Companies({64040: ("S&P Global Inc.", ["SPGI"])})
 

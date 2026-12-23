@@ -677,13 +677,16 @@ def _session_calendar(spy: dict, found: Mapping[str, dict]) -> list[str]:
     return sorted(set(spy).union(*found.values()))
 
 
-def follow_all(pool: dict, spy: dict, found: Mapping[str, dict]) -> None:
-    """Extend the follow-up of every priced disclosure."""
-    sessions = _session_calendar(spy, found)
+def follow_all(pool: dict, spy: dict, found: Mapping[str, dict], slot_date: date) -> None:
+    """Extend the follow-up of every priced disclosure within retention. An
+    older one is only awaiting its archive, which may already be published:
+    changing it would make every retry differ from that file."""
+    sessions, retained = _session_calendar(spy, found), _retained_since(slot_date)
     for symbol, bars in found.items():
         row = pool[symbol]
         for disclosure in row["disclosures"]:
-            disclosure["followup"] = follow_up(disclosure, row["leads"], bars, spy, sessions=sessions)
+            if disclosure["file_date"] >= retained:
+                disclosure["followup"] = follow_up(disclosure, row["leads"], bars, spy, sessions=sessions)
 
 
 # ---------------------------------------------------------------------------
@@ -1173,7 +1176,7 @@ def _run_locked(root: Path, brief_dir: Path, pool_dir: Path, slot_date: date, no
     except Exception as exc:
         logger.warning("earnings discovery: acceptance lookups failed (%s)", type(exc).__name__)
         lookup = {"status": "failed"}
-    follow_all(pool, spy, found)
+    follow_all(pool, spy, found, slot_date)
     held, compared = trading_pool(pool_dir, slot_date)
     coverage = {"calendar": calendar, "sec": sec, "briefs": briefs, "prices": price,
                 "timing": {**lookup, **timing_counts(pool, slot_date)}, "pool": compared}

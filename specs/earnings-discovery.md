@@ -173,7 +173,11 @@ once the path reads back as a regular file (not a symlink) with exactly the
 record's bytes, whoever wrote it, and `disclosures/` and its parent directory
 have then been synced. Otherwise (it differs or is unreadable, the write or a
 directory sync fails, or the filesystem has no hard links) it stays in
-`pool.json` with a warning and is retried, without widening the price read. Not retained:
+`pool.json` with a warning and is retried, without widening the price read.
+While it waits its record is frozen: once a filing is more than 35 days old no
+follow-up is computed for it, even when its issuer is priced for another filing,
+a lead or a mention, so every retry offers the bytes first published. A filing
+exactly 35 days old is still followed. Not retained:
 a follow-up never computed (it is archived unfinished), and leads, mentions and
 liquidity beyond what a dated snapshot listed.
 
