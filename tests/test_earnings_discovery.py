@@ -1172,13 +1172,117 @@ def test_an_acknowledgement_allows_one_attempt_however_it_ends(tmp_path, monkeyp
     assert pool == {} and path.read_bytes() == data and path.stat().st_ino not in left.values()
 
 
-def test_an_ordinary_publication_ignores_an_acknowledgement(tmp_path):
+@pytest.mark.parametrize("present", [False, True])
+@pytest.mark.parametrize("kind", ["empty", "non-empty", "file", "dangling", "lstat error"])
+def test_a_stray_acknowledgement_blocks_an_unlisted_accession(tmp_path, monkeypatch, caplog, kind, present):
     pool, path, data = aged(tmp_path)
-    ack = acknowledge(path)
+    before, attempts = json.loads(json.dumps(pool)), []
+    if present:
+        path.write_bytes(data)
+    ack = path.with_name(path.name + ".republish")
+    if kind == "file":
+        ack.write_bytes(b"")
+    elif kind == "dangling":
+        ack.symlink_to(tmp_path / "nowhere")  # Path.exists() would call it absent
+    else:
+        ack.mkdir()
+        if kind == "non-empty":
+            (ack / "note").write_text("x", encoding="utf-8")
+    names, inode = sorted(os.listdir(path.parent)), os.lstat(ack).st_ino
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ed, "_publish_once", lambda *args: attempts.append(args))
+        if kind == "lstat error":
+            patch.setattr(os, "lstat", failing(errno.EIO, os.lstat, ack))
+        ed._prune(tmp_path, pool, "2026-10-01")
+
+    assert pool == before and attempts == [] and recovered(tmp_path) == []
+    assert sorted(os.listdir(path.parent)) == names and os.lstat(ack).st_ino == inode
+    assert ack.name in caplog.text and ("not checked: OSError" in caplog.text) is (kind == "lstat error")
+
+    ack.rename(tmp_path / "aside")
+    ed._prune(tmp_path, pool, "2026-10-01")
+    assert pool == {} and path.read_bytes() == data and len(recovered(tmp_path)) == present
+
+
+@pytest.mark.parametrize("folder", ["absent", "file"])
+def test_only_a_missing_name_means_no_acknowledgement(tmp_path, caplog, folder):
+    pool, path, data = aged(tmp_path)
+    path.parent.rmdir()
+    if folder == "file":  # ENOTDIR is not ENOENT
+        path.parent.write_bytes(b"")
 
     ed._prune(tmp_path, pool, "2026-10-01")
 
-    assert pool == {} and path.read_bytes() == data and ack.is_dir()
+    if folder == "absent":
+        assert pool == {} and path.read_bytes() == data and "republish" not in caplog.text
+    else:
+        assert kept(pool) and "not checked: NotADirectoryError" in caplog.text
+
+
+def test_a_stale_acknowledgement_never_clears_a_later_failure(tmp_path, monkeypatch):
+    pool, path, data = aged(tmp_path)
+    path.write_bytes(data)
+    ack, fsync, failed = acknowledge(path), os.fsync, []
+
+    def sync(fd):
+        if os.path.samestat(os.fstat(fd), os.stat(path)):
+            failed.append(fd)
+            raise OSError(errno.EIO, "sync failed")
+        fsync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", sync)
+        ed._prune(tmp_path, pool, "2026-10-01")
+    assert kept(pool) and failed == [] and "archive_unsynced" not in pool["APP"] and ack.is_dir()
+
+    path.unlink()  # the name is lost
+    ed._prune(tmp_path, pool, "2026-10-01")
+    assert kept(pool) and not path.exists() and ack.is_dir()
+
+    ack.rmdir()  # the operator clears it, and only then does the sync fail
+    path.write_bytes(data)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", sync)
+        ed._prune(tmp_path, pool, "2026-10-01")
+    assert len(failed) == 1
+    path.unlink()
+    for _attempt in range(2):
+        pool = json.loads(ed._dump(pool))  # as the next run reads it
+        ed._prune(tmp_path, pool, "2026-10-01")
+        assert kept(pool) and pool["APP"]["archive_unsynced"] == [accession(1)] and not path.exists()
+
+    acknowledge(path)  # made after that failure
+    ed._prune(tmp_path, pool, "2026-10-01")
+    assert pool == {} and path.read_bytes() == data and os.listdir(path.parent) == [path.name]
+
+
+@pytest.mark.parametrize("where", ["disclosures", "disclosure_recovery"])
+def test_a_mkdir_error_on_an_existing_directory_keeps_the_pool(tmp_path, monkeypatch, caplog, where):
+    """mkdir(exist_ok=True) hides EIO when the directory is there."""
+    pool, path, data = aged(tmp_path)
+    folder = tmp_path / where
+    folder.mkdir(exist_ok=True)
+    earlier = folder / "earlier.json"
+    earlier.write_bytes(b"earlier\n")
+    if where == "disclosure_recovery":
+        path.write_bytes(data)  # reused, so a recovery copy is due
+
+    def files():
+        return {p: (p.stat().st_ino, p.read_bytes()) for p in tmp_path.rglob("*") if p.is_file()}
+
+    before = files()
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "mkdir", failing(errno.EIO, os.mkdir, folder))
+        ed._prune(tmp_path, pool, "2026-10-01")
+    assert kept(pool) and "archive_unsynced" not in pool["APP"] and files() == before
+    assert f"archive {path.name} failed (OSError)" in caplog.text
+
+    ed._prune(tmp_path, pool, "2026-10-01")
+    after = files()
+    [new] = set(after) - set(before)
+    assert pool == {} and path.read_bytes() == data == new.read_bytes() and new.parent == folder
+    assert {p: after[p] for p in before} == before
 
 
 @pytest.mark.parametrize("where", ["archive", "raced", "recovery"])
@@ -1714,6 +1818,26 @@ def test_a_failed_snapshot_publication_loses_nothing_and_is_retried(tmp_path, mo
 
     assert "AAA" in {c["symbol"] for c in json.loads(path.read_text(encoding="utf-8"))["candidates"]}
     assert {p.name: p.read_bytes() for p in archive.iterdir()} == {f"{ARCHIVED}.json": before[0]}
+
+
+def test_a_mkdir_error_on_an_existing_snapshot_archive_stops_the_run(tmp_path, monkeypatch):
+    path, report = recorded(tmp_path)
+    archive = path.parent / "archive"
+    archive.mkdir()
+    (archive / "earlier.json").write_bytes(b"earlier\n")
+    before = path.read_bytes(), report.read_bytes()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "mkdir", failing(errno.EIO, os.mkdir, archive))
+        with pytest.raises(OSError):
+            changed(tmp_path, now=NOW + timedelta(hours=1))
+    assert (path.read_bytes(), report.read_bytes()) == before
+    assert os.listdir(archive) == ["earlier.json"]
+
+    changed(tmp_path, now=NOW + timedelta(hours=2))
+    assert path.read_bytes() != before[0] and "AAA" in report.read_text(encoding="utf-8")
+    assert {p.name: p.read_bytes() for p in archive.iterdir()} == {
+        "earlier.json": b"earlier\n", f"{ARCHIVED}.json": before[0]}
 
 
 def test_duplicate_filings_rank_on_the_one_that_broke_out_and_fresh_leaders_lead():

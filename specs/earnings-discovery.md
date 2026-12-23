@@ -170,7 +170,9 @@ archived first, other filings by the same issuer included: issuer CIK and name,
 accession, filing date and link, first observation, acceptance time if found,
 and the follow-up as last computed. An archive file is never overwritten: it is
 published by hard-linking a synced temporary file, which fails if the name is
-taken. Only "no such file" on opening it counts as absent. The disclosure leaves the pool only
+taken. `disclosures/` and `disclosure_recovery/` are made when missing; any error
+making one, except that the directory is already there, fails the attempt.
+Only "no such file" on opening it counts as absent. The disclosure leaves the pool only
 once the path reads back as a regular file (not a symlink) with exactly the
 record's bytes, whoever wrote it, that file has been synced through the same
 descriptor that read it (a restored file or another writer's may never have
@@ -281,14 +283,34 @@ and syncs above. If the acknowledgement is absent or invalid, or either step
 fails, nothing is published. Once removed it is used up whatever follows: a
 taken name, a failed write or sync, or a killed run. The disclosure leaves the
 pool, and the accession the list, only when that attempt succeeds completely.
-For an accession that is not listed the name is never looked at.
 
-To recover, first repair the disk or filesystem and make sure it is mounted
-writable; an acknowledgement given earlier only repeats the fault. Then, in the
-shell set up above, move whatever is at the path into a new evidence directory
-and acknowledge:
+An acknowledgement must be made after the failure it answers. For an accession
+that is *not* listed the run therefore first checks the name with `lstat`: if
+anything is there, or the check fails with any error but "no such file", it warns
+and keeps the disclosure without publishing, checking or syncing the archive
+file, and leaves the name as it is. Otherwise that attempt could fail a sync and
+list the accession, and the old acknowledgement would then lift the new entry.
+
+This relies on every operator holding `.lock` while creating or removing an
+acknowledgement, and on reading the entry from the saved `pool.json` under that
+same lock. A log warning is not enough: the run may have died before saving the
+entry. To check one filing, in the shell set up above:
+
+    STATE='import json, sys; print("listed" if sys.argv[1] in (
+      json.load(open("pool.json", encoding="utf-8"))["candidates"]
+      .get(sys.argv[2], {}).get("archive_unsynced", [])) else "unlisted")'
+    flock -n .lock python3 -I -c "$STATE" "$ACCESSION" "$SYMBOL"
+
+It prints `listed` or `unlisted`; anything else means the lock is held or
+`pool.json` cannot be read, so do nothing yet.
+
+To recover a listed one, first repair the disk or filesystem and make sure it is
+mounted writable; acknowledging earlier only repeats the fault. Then move
+whatever is at the path into a new evidence directory and acknowledge. The entry
+is checked again under the lock that covers the whole step:
 
     flock -n .lock sh -eu -c '
+      [ "$(python3 -I -c "$4" "$2" "$3")" = listed ]
       archive="disclosures/$1"
       mkdir -p disclosures
       if [ -e "$archive" ] || [ -L "$archive" ]; then
@@ -298,15 +320,15 @@ and acknowledge:
       fi
       sync disclosures .
       mkdir "$archive.republish"
-    ' sh "$ARCHIVE"
+    ' sh "$ARCHIVE" "$ACCESSION" "$SYMBOL" "$STATE"
 
 This also covers a lost file (there is nothing to move) and a lost `disclosures/`
 (it is made again; other archive files lost with it are not restored, so look for
 their verified recovery copies). The evidence directory is always new, so earlier
-evidence is never overwritten. A non-zero exit means a run holds the lock or a
-step failed; the acknowledgement is made last, so it was not given, unless one
-was already there. The next run then republishes and logs no warning about the
-file. Do not copy evidence back, and do not edit `archive_unsynced`.
+evidence is never overwritten. A non-zero exit means a run holds the lock, the
+accession is not listed or a step failed; the acknowledgement is made last, so
+it was not given, unless one was already there. The next run then republishes
+and logs no warning about the file. Do not copy evidence back, and do not edit `archive_unsynced`.
 
 - *The attempt failed or was interrupted*, or `pool.json` could not be saved
   after it: the accession is still listed, the acknowledgement is gone, and a new
@@ -315,10 +337,21 @@ file. Do not copy evidence back, and do not edit `archive_unsynced`.
 - *Entries saved by earlier versions* mean the same and need an acknowledgement,
   even if the suspect file was already moved aside. A recovery copy does not lift
   them.
-- *Stale acknowledgements.* Create one only for an accession the log warns about.
-  One left for an accession that is not listed would allow an attempt if it were
-  listed later. `find disclosures -name '*.republish'` lists them; remove an
-  unneeded one with `flock -n .lock rmdir "disclosures/$ARCHIVE.republish"`.
+- *Stale acknowledgements.* One left for an accession that is not listed blocks it
+  until an operator removes it. `find disclosures -name '*.republish'` shows them
+  all. First find out why it is there and that no disk fault is outstanding (a
+  logged sync failure whose entry was not saved is one: repair the disk first).
+  Then remove it, which happens only if the accession is still unlisted and the
+  name is an empty directory:
+
+      flock -n .lock sh -eu -c '
+        [ "$(python3 -I -c "$4" "$2" "$3")" = unlisted ]
+        rmdir "disclosures/$1.republish"
+        sync disclosures
+      ' sh "$ARCHIVE" "$ACCESSION" "$SYMBOL" "$STATE"
+
+  The next run then archives the disclosure as usual. Anything else at that name
+  is not an acknowledgement: inspect it and move it elsewhere under the lock.
 
 While it waits its record is frozen: once a filing is more than 35 days old no
 follow-up is computed for it, even when its issuer is priced for another filing,
@@ -337,7 +370,8 @@ pool.
 A changed rerun first hard-links the day's snapshot to
 `snapshots/archive/<date>.<observed_at>.json` (`.2`, `.3`, ... when another
 revision has that name) and syncs `archive/` and `snapshots/`; only then does
-the new snapshot atomically replace it. If any step fails the run stops with the
+the new snapshot atomically replace it. If any step fails (making `archive/`
+included, unless it is already a directory) the run stops with the
 earlier snapshot and report in place, and a retry uses the same link again. Only
 "no such file" on opening it counts as no snapshot: one that is unreadable or malformed stops
 the run after `pool.json` is written and is left, with its report, as it is.
@@ -424,4 +458,6 @@ tests use fixtures):
 - The archive relies on a trusted state directory and cooperative operators.
   Every program that writes there must hold `.lock`; nothing stops one that does
   not, or one that writes through a leftover name. An acknowledgement carries no
-  identity: the code cannot tell who made it or whether the disk was repaired.
+  identity: the code cannot tell who made it, when, or whether the disk was
+  repaired. One made without the lock while a run is archiving may still be taken
+  for an answer to a failure that came after it.
