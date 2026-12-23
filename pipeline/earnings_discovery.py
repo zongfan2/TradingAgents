@@ -838,18 +838,22 @@ def _plain_opener(name: str, flags: int) -> int:
 
 
 def _holds(path: Path, data: bytes) -> bool | None:
-    """Whether ``path`` is a regular file of exactly ``data``; None only when
-    nothing is there (ENOENT). Any other error raises."""
+    """Whether ``path`` is a regular file of exactly ``data``, synced here since
+    its writer may not have done so; None only when nothing is there (ENOENT).
+    Any other error, a failed sync included, raises."""
     try:
         with open(path, "rb", opener=_plain_opener) as handle:
-            return stat.S_ISREG(os.fstat(handle.fileno()).st_mode) and handle.read(len(data) + 1) == data
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode) or handle.read(len(data) + 1) != data:
+                return False
+            os.fsync(handle.fileno())  # the descriptor just read, not a reopened path
+            return True
     except FileNotFoundError:
         return None
 
 
 def _publish_once(path: Path, data: bytes) -> bool:
     """Create ``path`` with ``data``, never replacing what is there; True only
-    when it was read back as exactly ``data``."""
+    when it was read back as exactly ``data`` and synced."""
     held = _holds(path, data)
     if held is not None:
         return held
@@ -878,8 +882,8 @@ def _sync_dir(path: Path) -> None:
 
 def _archive(root: Path, symbol: str, row: dict, disclosure: dict) -> bool:
     """Write an aging disclosure once to ``disclosures/<accession>.<symbol>.json``.
-    True only when that file holds exactly this record and its directory entries
-    are synced, including for a file that was already there."""
+    True only when that file holds exactly this record and both it and its
+    directory entries are synced, including for a file that was already there."""
     adsh = str(disclosure.get("adsh"))
     if not (_ACCESSION_RE.fullmatch(adsh) and _SYMBOL_RE.fullmatch(symbol)):
         logger.warning("earnings discovery: a disclosure without a safe archive name stays in the pool")

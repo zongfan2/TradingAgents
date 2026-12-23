@@ -170,10 +170,13 @@ and the follow-up as last computed. An archive file is never overwritten: it is
 published by hard-linking a synced temporary file, which fails if the name is
 taken. Only "no such file" counts as absent. The disclosure leaves the pool only
 once the path reads back as a regular file (not a symlink) with exactly the
-record's bytes, whoever wrote it, and `disclosures/` and its parent directory
-have then been synced. Otherwise (it differs or is unreadable, the write or a
-directory sync fails, or the filesystem has no hard links) it stays in
-`pool.json` with a warning and is retried, without widening the price read.
+record's bytes, whoever wrote it, that file has been synced through the same
+descriptor that read it (a restored file or another writer's may never have
+been), and `disclosures/` and its parent directory have then been synced. A file
+that differs or is not regular is not synced. Otherwise (it differs or is
+unreadable, the write or any sync fails, or the filesystem has no hard links) it
+stays in `pool.json` with a warning and is retried, without widening the price
+read.
 While it waits its record is frozen: once a filing is more than 35 days old no
 follow-up is computed for it, even when its issuer is priced for another filing,
 a lead or a mention, so every retry offers the bytes first published. A filing

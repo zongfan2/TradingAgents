@@ -938,6 +938,96 @@ def test_a_failed_directory_sync_keeps_the_pool_until_a_replay_succeeds(tmp_path
             os.fstat(fd)
 
 
+@pytest.mark.parametrize("state", ["fresh", "present", "raced"])
+def test_a_matching_archive_is_synced_before_the_pool_lets_go(tmp_path, monkeypatch, caplog, state):
+    """An equal file from a restore or another writer may never have been synced."""
+    pool, path, data = aged(tmp_path)
+    fsync, link, failures, synced, fds = os.fsync, os.link, [errno.EIO] * 2, [], []
+
+    def sync(fd):
+        fds.append(fd)
+        opened = os.fstat(fd)
+        if path.exists() and os.path.samestat(opened, os.stat(path)):
+            synced.append("archive")
+            assert os.lseek(fd, 0, os.SEEK_CUR) == len(data)  # the descriptor that read the record
+            if failures:
+                raise OSError(failures.pop(), "sync failed")
+        elif os.path.samestat(opened, os.stat(path.parent)):
+            synced.append("disclosures")
+        elif os.path.samestat(opened, os.stat(tmp_path)):
+            synced.append("root")
+        else:
+            synced.append("temporary")
+        fsync(fd)
+
+    def late(source, target, **kwargs):
+        path.write_bytes(data)
+        return link(source, target, **kwargs)
+
+    if state == "present":
+        path.write_bytes(data)
+    elif state == "raced":
+        monkeypatch.setattr(os, "link", late)
+    monkeypatch.setattr(os, "fsync", sync)
+
+    inodes = set()
+    for expected in (["archive"] if state == "present" else ["temporary", "archive"], ["archive"]):
+        synced.clear()
+        caplog.clear()
+        ed._prune(tmp_path, pool, "2026-10-01")
+        assert kept(pool) and path.read_bytes() == data and os.listdir(path.parent) == [path.name]
+        assert synced == expected and f"archive {path.name} failed (OSError)" in caplog.text
+        inodes.add(path.stat().st_ino)
+
+    synced.clear()
+    ed._prune(tmp_path, pool, "2026-10-01")
+
+    assert failures == [] and pool == {} and synced == ["archive", "disclosures", "root"]
+    assert path.read_bytes() == data and inodes == {path.stat().st_ino}  # never replaced
+    for fd in set(fds):
+        with pytest.raises(OSError):  # closed on failure and success alike
+            os.fstat(fd)
+
+
+@pytest.mark.parametrize("raced", [False, True])
+@pytest.mark.parametrize("kind", ["different", "longer", "fifo", "directory", "symlink"])
+def test_an_archive_that_does_not_match_is_never_synced(tmp_path, monkeypatch, kind, raced):
+    pool, path, data = aged(tmp_path)
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_bytes(data)
+    fsync, link, synced, temporary = os.fsync, os.link, [], []
+
+    def occupy():
+        if kind == "fifo":
+            os.mkfifo(path)
+        elif kind == "directory":
+            path.mkdir()
+        elif kind == "symlink":
+            path.symlink_to(elsewhere)
+        else:
+            path.write_bytes(data + b"\n" if kind == "longer" else b"another record\n")
+
+    def late(source, target, **kwargs):
+        temporary.append(os.stat(source).st_ino)
+        occupy()
+        return link(source, target, **kwargs)
+
+    def sync(fd):
+        synced.append(os.fstat(fd).st_ino)
+        fsync(fd)
+
+    if raced:
+        monkeypatch.setattr(os, "link", late)
+    else:
+        occupy()
+    monkeypatch.setattr(os, "fsync", sync)
+
+    ed._prune(tmp_path, pool, "2026-10-01")
+
+    assert kept(pool) and os.listdir(path.parent) == [path.name]
+    assert len(temporary) == raced and synced == temporary  # our own temporary file, nothing else
+
+
 @pytest.mark.parametrize("followed", [True, False])  # D10 still pending, or no follow-up at all
 @pytest.mark.parametrize("live,status", [
     (None, None),  # priced for a calendar lead only
