@@ -1906,6 +1906,24 @@ def test_suite_blocks_writes_into_the_production_archive(
 
 
 @pytest.mark.unit
+def test_suite_guard_reads_legacy_and_modern_rmtree_audit_args(
+    production_verification_dir, blocked_production_writes
+):
+    """Regression: Python 3.10 audits shutil.rmtree as (path,), newer versions
+    as (path, dir_fd); the guard raised IndexError on the former."""
+    target = production_verification_dir / "runs" / ("b" * 40) / "probe"
+    relative = os.path.relpath(target)
+    for args in ((str(target),), (str(target), None), (relative,)):
+        with pytest.raises(PermissionError):
+            sys.audit("shutil.rmtree", *args)
+    # A name relative to a directory fd is not resolved against the cwd.
+    sys.audit("shutil.rmtree", relative, 7)
+    sys.audit("shutil.rmtree", str(Path.home() / "elsewhere"))
+    sys.audit("shutil.rmtree", str(Path.home() / "elsewhere"), None)
+    assert blocked_production_writes == [f"shutil.rmtree {target}"] * 3
+
+
+@pytest.mark.unit
 def test_suite_guard_lets_fd_relative_cleanup_run_after_cwd_removal(
     tmp_path, monkeypatch
 ):

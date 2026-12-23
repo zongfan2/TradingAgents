@@ -232,8 +232,10 @@ def _block_production_verification_writes(event, args):
             return
         targets = ((args[0], None),)
     elif event in _MUTATED_PATHS:
+        # An event without its dir_fd argument (shutil.rmtree before Python
+        # 3.11 audits only the path) is checked like any cwd-relative path.
         targets = [
-            (args[path], None if dir_fd is None else args[dir_fd])
+            (args[path], None if dir_fd is None or dir_fd >= len(args) else args[dir_fd])
             for path, dir_fd in _MUTATED_PATHS[event]
         ]
     else:
