@@ -145,7 +145,7 @@ unchanged.
   jobs that call its `.env` load, e.g. daily review) and `pipeline.run_one`
   fill it from the repo `.env`; direct component commands (`macro_collector`,
   `ticker_collector`, `pool_builder`, `evaluator`, `analysis_runner`, …) do
-  not, so for manual runs it must be exported in the shell (RUNBOOK 7c). A
+  not, so for manual runs it must be exported in the shell (RUNBOOK 7f). A
   direct `analysis_runner` likewise needs `DEEPSEEK_API_KEY` in its
   environment. By design no `.env` load is added to those commands
   (production secrets stay out of direct processes). Fail closed instead
@@ -155,9 +155,15 @@ unchanged.
   macro/ticker collectors, pool builder, evaluator and analysis runner
   refuse before any work (exit 2), naming the export to make; only that key
   is read, nothing is imported or printed. An explicit value, even empty,
-  wins over the file. The analysis runner (not itself a CLI step) passes its
-  own route to every `run_one` child — empty when unset, before the routed
-  profile overlay — so the child's setdefault `.env` load cannot switch it.
+  wins over the file. The analysis runner (not itself a CLI step) binds its
+  children to the route `load_settings` resolved at startup — taken before
+  its resolvers import `tradingagents` (whose import loads `.env` into the
+  runner's own environment) — and passes it to every `run_one` child, empty
+  when unset, before the routed profile overlay; neither that import nor the
+  child's setdefault `.env` load can switch it, even when the guard skipped
+  the file (`TRADINGAGENTS_SKIP_DOTENV`) or could not parse it (e.g. a
+  quoted value). The route in the repo `.env` must be the unquoted exact
+  line `TRADINGAGENTS_LLM_ROUTING=subscription-exit`.
 
 ## Prior art (specs/README.md rule 6)
 
@@ -186,4 +192,6 @@ covered by [llm-cost.md](llm-cost.md)); no new dependency.
 7. With the mode off, the legacy paths are unchanged.
 8. A subscription-exit route only in the repo `.env` makes the direct
    entrypoints refuse with no child, CLI call or write; children receive
-   the parent's route, empty when absent (`tests/test_dotenv_route_guard.py`).
+   the parent's route, empty when absent (`tests/test_dotenv_route_guard.py`),
+   also when `.env` is loaded into the runner after its settings
+   (`tests/test_subscription_exit.py`).

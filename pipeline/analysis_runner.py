@@ -1465,19 +1465,28 @@ class _LlmRouter:
         return remaining_balance(self.config.state_dir, self.clock().strftime("%Y-%m"), "openai")
 
 
-def make_child_runner(config: PipelineConfig) -> ChildRunner:
+def make_child_runner(config: PipelineConfig, *, routing: str | None = None) -> ChildRunner:
     """Default child boundary: one ``pipeline.run_one`` subprocess per run.
 
     The child starts in its own session so a timeout kills the whole process
     group (the orchestrator's ``make_subprocess_runner`` pattern) — killing
     only the direct child would orphan any backend CLI grandchild a future
     graph tool spawns, leaving it burning quota.
+
+    ``routing`` is the parent's resolved route (``settings.llm_routing``);
+    ``main`` always passes it (``""`` when unset — an explicit empty string
+    wins). Only a bare call (``routing=None``) falls back to reading
+    ``os.environ`` here.
     """
     base_env = {key: str(getattr(config, attr)) for key, attr in _CHILD_ENV_KEYS.items()}
     # specs/llm-subscription-exit.md E1: the child runs on THIS process's
-    # route — passed explicitly, empty when unset, so run_one's setdefault
-    # .env load can never flip it (a profile's own env still wins below).
-    base_env[LLM_ROUTING_ENV] = os.environ.get(LLM_ROUTING_ENV, "")
+    # route as resolved by load_settings — passed explicitly, empty when
+    # unset, so neither a later .env load in this process (importing
+    # tradingagents runs its dotenv hook) nor run_one's setdefault .env load
+    # can flip it (a profile's own env still wins below).
+    base_env[LLM_ROUTING_ENV] = (
+        os.environ.get(LLM_ROUTING_ENV, "") if routing is None else routing
+    )
 
     def run(spec: ChildSpec, timeout: float) -> ChildResult:
         argv = [
@@ -2469,13 +2478,20 @@ def main(
         def emit(line: dict) -> None:
             print(json.dumps(line, ensure_ascii=False), flush=True)
 
+        # E1: bind the child route to the settings resolved above, BEFORE
+        # default_resolvers imports tradingagents (whose dotenv hook may then
+        # mutate os.environ). An explicit "" means "no route" and must win.
+        if child_runner is None:
+            child_runner = make_child_runner(config, routing=settings.llm_routing or "")
+        if resolvers is None:
+            resolvers = default_resolvers(config)
         outcome = run_slot(
             args.session,
             slot_date,
             config=config,
             settings=settings,
-            resolvers=resolvers or default_resolvers(config),
-            child_runner=child_runner or make_child_runner(config),
+            resolvers=resolvers,
+            child_runner=child_runner,
             ohlcv_fetcher=ohlcv_fetcher,
             force=args.force,
             manual_ticker=manual,

@@ -429,3 +429,56 @@ def test_run_slot_fails_closed_without_a_deepseek_key(monkeypatch):
     with pytest.raises(SubscriptionExitError):
         analysis_runner.run_slot("us", datetime(2026, 12, 22).date(), config=None, settings=settings,
                                  resolvers=None, child_runner=never)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("parent_route, expected", [(None, ""), ("ladder", "ladder"),
+                                                    (SUBSCRIPTION_EXIT, SUBSCRIPTION_EXIT)])
+def test_main_binds_the_child_route_before_resolvers_load_dotenv(tmp_path, monkeypatch,
+                                                                  parent_route, expected):
+    """E1: main's real argument order — default_resolvers imports tradingagents,
+    whose dotenv hook may set the route in os.environ AFTER load_settings; the
+    child must still run on the parent's resolved route ('' when unset)."""
+    from pipeline import analysis_runner
+
+    route_key = analysis_runner.LLM_ROUTING_ENV
+    if parent_route is None:
+        monkeypatch.delenv(route_key, raising=False)
+    else:
+        monkeypatch.setenv(route_key, parent_route)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-ds")
+    config = SimpleNamespace(python_executable="python-stub",
+                             **dict.fromkeys(analysis_runner._CHILD_ENV_KEYS.values(), tmp_path))
+    monkeypatch.setattr(analysis_runner, "dotenv_only_refusal", lambda *a, **k: None)
+    monkeypatch.setattr(analysis_runner, "load_config", lambda: config)
+    seen: dict = {}
+
+    def resolvers_loading_dotenv(cfg):
+        assert cfg is config
+        analysis_runner.os.environ[route_key] = SUBSCRIPTION_EXIT  # the import-time dotenv mutation
+        return "resolvers-sentinel"
+
+    def fake_popen(argv, **kwargs):
+        seen["env"] = kwargs["env"]
+        raise OSError("no real child")
+
+    def fake_run_slot(session, slot_date, *, settings, resolvers, child_runner, **_):
+        seen["settings_route"] = settings.llm_routing
+        assert resolvers == "resolvers-sentinel"
+        spec = analysis_runner.ChildSpec(ticker="AAPL", date=str(slot_date), session=session,
+                                         arm="brief")
+        seen["child"] = child_runner(spec, 5.0)
+        return SimpleNamespace(summary={})
+
+    monkeypatch.setattr(analysis_runner, "default_resolvers", resolvers_loading_dotenv)
+    monkeypatch.setattr(analysis_runner, "run_slot", fake_run_slot)
+    monkeypatch.setattr(analysis_runner.subprocess, "Popen", fake_popen)
+
+    assert analysis_runner.main(["--session", "us", "--date", "2026-12-22"]) == 0
+    assert seen["settings_route"] == parent_route
+    assert seen["child"].returncode == -1  # the stubbed spawn, nothing real ran
+    assert seen["env"][route_key] == expected
+    # A bare call (no routing=) keeps reading the live environment.
+    analysis_runner.make_child_runner(config)(
+        analysis_runner.ChildSpec(ticker="AAPL", date="2026-12-22", session="us", arm="brief"), 5.0)
+    assert seen["env"][route_key] == SUBSCRIPTION_EXIT

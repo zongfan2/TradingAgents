@@ -667,7 +667,7 @@ tasks needs an elevated Windows shell):
 `ln -s ~/.nvm/versions/node/<version>/bin/codex ~/.local/bin/codex`
 (re-point it after an nvm Node upgrade).
 
-## 7c. Subscription-exit experiment (no Claude; analysis on the PAID DeepSeek API, the ChatGPT subscription covers the codex CLI only)
+## 7f. Subscription-exit experiment (no Claude; analysis on the PAID DeepSeek API, the ChatGPT subscription covers the codex CLI only)
 
 `TRADINGAGENTS_LLM_ROUTING=subscription-exit` (specs/llm-subscription-exit.md)
 is an **experimental, opt-in** route: analysis on the DeepSeek profile only
@@ -725,10 +725,15 @@ grep -q DEEPSEEK_API_KEY .env && echo ok   # required — the slot fails closed 
   `TRADINGAGENTS_SKIP_DOTENV` is unset), the collectors, pool builder,
   evaluator and analysis runner refuse before any work (exit 2; only that one
   key is read, nothing is imported or printed). `pipeline.analysis_runner` is
-  not itself a CLI step: it starts `run_one` children and passes them its own
-  route (empty when unset), so a child never switches to the route in `.env`.
-  Other commands without the variable keep the default route. Export it in
-  the same shell first and check it:
+  not itself a CLI step: it starts `run_one` children and passes them the
+  route it resolved at startup (empty when unset), so a child never switches
+  to a route from `.env` — not even one loaded into the runner itself later
+  (importing `tradingagents` loads `.env`) or one the guard cannot parse.
+  Other commands without the variable keep the default route. In the repo
+  `.env` write the route as an unquoted exact line,
+  `TRADINGAGENTS_LLM_ROUTING=subscription-exit` (no quotes, spaces or
+  `export` prefix), so the guard and `run_one` read it; for direct runs
+  `export` it in the same shell first and check it:
 
   ```bash
   export TRADINGAGENTS_LLM_ROUTING=subscription-exit
@@ -817,7 +822,7 @@ flagged claims. Verdicts are revision-bound (`brief_sha256`): re-collecting a
 brief invalidates its old eval, and re-evaluation happens automatically next
 slot (or manually: `python -m pipeline.evaluator <brief-path>`; `--force` to
 override a hash match). Under the subscription-exit experiment, export the
-routing in the shell first (§7c "Direct commands") — the evaluator does not
+routing in the shell first (§7f "Direct commands") — the evaluator does not
 read `.env`.
 
 **Subscription quota exhaustion.** Under D20 collection *and* evals burn
@@ -837,7 +842,7 @@ slot_time + 1 h. Backfill any gap with
 ticker collector likewise, `--tickers CSV` for a subset). Same-day rewrites
 archive the displaced revision (`archive/<name>.<generated_at>`), so ledger
 hashes keep resolving. Under the subscription-exit experiment, export the
-routing in the shell first (§7c "Direct commands") — the collectors do not
+routing in the shell first (§7f "Direct commands") — the collectors do not
 read `.env`.
 
 **Timezone notes.** Slot dates and weekday gates resolve in the **session**
