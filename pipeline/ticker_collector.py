@@ -40,8 +40,10 @@ import json
 import logging
 import math
 import os
+import re
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -50,6 +52,16 @@ from pathlib import Path
 
 import yaml
 
+from pipeline import news_feed as news_feed_module, price_tape as price_tape_module
+from pipeline.claude_cli import (
+    EnvelopeError,
+    call_env,
+    collect_command,
+    collect_failed,
+    collect_output,
+    failure_stdout,
+    timeout_stdout,
+)
 from pipeline.common import (
     LOG_FIELD_SEPARATOR,
     SESSIONS,
@@ -61,15 +73,18 @@ from pipeline.common import (
     session_for_ticker,
     to_utc_iso,
 )
-from pipeline.config import load_config
+from pipeline.config import collect_max_searches, core_analysis_sessions, load_config
 from pipeline.contracts.base import ContractError
 from pipeline.contracts.briefs import (
+    _IMPACT_RE,  # the validator's own final-line rule: one definition of "canonical"
     TickerBriefMeta,
     parse_ticker_brief,
+    reconcile_sources_count,
     split_frontmatter,
     validate_ticker_brief_path,
 )
 from pipeline.contracts.pool import PoolReadResult, read_pool
+from pipeline.funnel_events import FunnelEvents, best_effort
 from pipeline.prompts import PROMPTS_DIR
 
 logger = logging.getLogger("pipeline.ticker_collector")
@@ -100,45 +115,35 @@ GENERATORS = {
 #: Default backend commands; the rendered prompt is piped on stdin.
 #: ``--skip-git-repo-check``: codex exec refuses to run outside a trusted git
 #: worktree, and orchestrated components inherit an arbitrary cwd — without
-#: it the codex path dies before searching (D19 makes codex the default).
+#: it the codex path dies before searching (codex is selectable per D20).
 #: Deliberately no ``--model`` (unlike the evaluator's pinned gpt-5.6-terra):
 #: collection deep searches ride the codex CLI's user-configured default
 #: model, and the generator id stays the CLI-level ``codex-deep-search``.
+#: The claude command is built per call from the D20 pinned collect
+#: model/effort (:func:`pipeline.claude_cli.collect_command`).
 BACKEND_COMMANDS = {
-    "claude": ("claude", "-p", "--allowedTools", "WebSearch,WebFetch"),
     "codex": ("codex", "exec", "-c", "tools.web_search=true", "--skip-git-repo-check", "-"),
 }
 
-#: Worst-case backend calls per ticker: initial attempt + one errors-appended
-#: validation retry (R4).
-BACKEND_ATTEMPTS = 2
 #: Per-attempt ceiling (the macro collector's precedent); the fan-out budget
 #: maths below only ever shrink it.
 BACKEND_TIMEOUT_SECONDS = 1800.0
-#: Never squeeze a deep-search attempt below this — past this point the
-#: aggregate-budget guarantee degrades gracefully instead of making every
-#: search impossible on very large pools.
-MIN_BACKEND_TIMEOUT_SECONDS = 300.0
 #: Share of the component budget reserved for pool reading, validation, and
 #: the atomic writes around the backend calls.
 FANOUT_HEADROOM_SECONDS = 120.0
 
 
 def fanout_backend_timeout(n_jobs: int, concurrency: int, component_budget: float) -> float:
-    """Per-attempt deep-search timeout for the fan-out's default runner.
+    """Per-job window for the fan-out's default runner.
 
-    Sized so the worst case — every ticker exhausting ``BACKEND_ATTEMPTS``
-    attempts across ``ceil(n_jobs / concurrency)`` waves — fits inside the
-    orchestrator's ``ticker_collectors`` aggregate budget (default 2700s, env
-    ``TRADINGAGENTS_TIMEOUT_TICKER_COLLECTORS``). With the flat 1800s inner
-    timeout, even a single wave of three hung backends (2 × 1800s) would
-    overrun the 2700s budget, so the orchestrator would SIGKILL the fan-out
-    mid-flight and the R6 JSON summary line — the informative per-ticker
-    outcome report — would be lost to a bare component ``timeout``.
+    The window is split across concurrency waves, not speculative attempts:
+    a validation retry shares its job's absolute deadline and consumes only
+    the remainder. The aggregate fan-out deadline reserves headroom for
+    summary handling and writes.
     """
     waves = max(1, math.ceil(n_jobs / max(1, concurrency)))
-    share = (component_budget - FANOUT_HEADROOM_SECONDS) / (BACKEND_ATTEMPTS * waves)
-    return min(BACKEND_TIMEOUT_SECONDS, max(MIN_BACKEND_TIMEOUT_SECONDS, share))
+    share = (component_budget - FANOUT_HEADROOM_SECONDS) / waves
+    return min(BACKEND_TIMEOUT_SECONDS, max(1.0, share))
 
 
 #: Injectable subprocess boundary (tests fake this).
@@ -235,14 +240,22 @@ def _first_line(text: str) -> str:
 
 
 def default_runner(
-    backend: str, prompt: str, timeout: float = BACKEND_TIMEOUT_SECONDS
+    backend: str,
+    prompt: str,
+    timeout: float = BACKEND_TIMEOUT_SECONDS,
+    *,
+    deadline: float | None = None,
 ) -> str:
     """Run the deep-search CLI for ``backend`` with the prompt on stdin.
 
-    ``timeout`` is per attempt; the fan-out passes a budget-derived value
-    (:func:`fanout_backend_timeout`) so the whole run fits its component
-    budget."""
-    command = list(BACKEND_COMMANDS[backend])
+    ``timeout`` is the per-job window ceiling; each call is also capped by
+    the optional absolute deadline shared with that job's retry."""
+    command = collect_command(backend, BACKEND_COMMANDS)
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CollectorError(f"backend '{backend}' deadline exhausted before launch")
+        timeout = min(timeout, remaining)
     try:
         proc = subprocess.run(
             command,
@@ -250,17 +263,23 @@ def default_runner(
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=call_env(command),
         )
     except FileNotFoundError as exc:
         raise CollectorError(f"backend CLI '{command[0]}' not found on PATH") from exc
     except subprocess.TimeoutExpired as exc:
+        collect_failed(backend, timeout_stdout(exc), component="ticker_collector")  # spend so far
         raise CollectorError(
             f"backend '{backend}' timed out after {int(timeout)}s"
         ) from exc
     if proc.returncode != 0:
-        reason = _first_line(proc.stderr or proc.stdout) or "no output"
+        collect_failed(backend, proc.stdout, component="ticker_collector")
+        reason = _first_line(proc.stderr or failure_stdout(backend, proc.stdout)) or "no output"
         raise CollectorError(f"backend '{backend}' exited {proc.returncode}: {reason}")
-    return proc.stdout
+    try:
+        return collect_output(backend, proc.stdout, component="ticker_collector")
+    except EnvelopeError as exc:
+        raise CollectorError(f"backend '{backend}' {exc}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -290,6 +309,23 @@ def render_seed_block(job: TickerJob) -> str:
     return "\n".join(lines)
 
 
+#: The original research protocol, kept byte-for-byte when no cap is set.
+UNCAPPED_SEARCH_BUDGET = (
+    "For each of the five sections below, run at least two\n"
+    "distinct web searches with different angles before writing."
+)
+
+
+def render_search_budget(cap: int | None) -> str:
+    """The ``{{SEARCH_BUDGET}}`` sentence (specs/llm-cost.md R10)."""
+    if cap is None:
+        return UNCAPPED_SEARCH_BUDGET
+    return (
+        f"Run at most {cap} web searches in total for this brief, at least one\n"
+        "per section; spend the rest where fresh news matters most."
+    )
+
+
 def render_ticker_prompt(
     as_of: date,
     ticker: str,
@@ -297,11 +333,15 @@ def render_ticker_prompt(
     generator: str,
     seed_block: str,
     template_path: str | Path | None = None,
+    max_searches: int | None = None,
+    price_tape: str = price_tape_module.UNAVAILABLE,
+    news_feed: str = "",
 ) -> str:
     """Render the per-ticker deep-search prompt; any placeholder left
     unresolved raises (never send a partial render to the backend)."""
     path = Path(template_path) if template_path is not None else TICKER_PROMPT_TEMPLATE
     text = path.read_text(encoding="utf-8")
+    no_tape = price_tape == price_tape_module.UNAVAILABLE
     return render_template(
         text,
         {
@@ -310,6 +350,17 @@ def render_ticker_prompt(
             "SESSION": session,
             "GENERATOR": generator,
             "SEED": seed_block,
+            "SEARCH_BUDGET": render_search_budget(max_searches),
+            "PRICE_TAPE": price_tape,
+            # specs/us-news-feed.md: "" (off, non-us, empty) leaves the prompt unchanged.
+            "NEWS_FEED": news_feed,
+            # Only a writer that has a tape may cite it or take numbers from it
+            # (specs/price-tape.md P2).
+            "TAPE_CITATION_RULE": "" if no_tape else (
+                " (a close or daily move taken from the Verified price tape cites "
+                f"`{price_tape_module.TAPE_CITATION}`)"),
+            "TAPE_NUMBERS_RULE": "" if no_tape else (
+                " or, for past closes and daily moves, the Verified price tape (do not search those)"),
         },
     )
 
@@ -370,11 +421,16 @@ def resolve_jobs(
     session: str,
     as_of: date,
     pool_max_staleness_days: int,
+    *,
+    collect_core: bool = True,
 ) -> tuple[list[TickerJob], PoolReadResult]:
     """R1: the collection set is ``core ∪ opportunity`` per the pool
     contract's reading rule; an absent pool (no file, or gap beyond
     ``pool_max_staleness_days``) drops the opportunity layer and falls back to
-    ``core.<session>.yaml`` so holdings never lose coverage."""
+    ``core.<session>.yaml`` so holdings never lose coverage.
+
+    ``collect_core=False`` (specs/llm-cost.md R8: the session's core tickers
+    are not analysed) leaves every core ticker out, the fallback included."""
     try:
         result = read_pool(pool_dir, session, as_of, pool_max_staleness_days)
     except ContractError as exc:
@@ -406,8 +462,9 @@ def resolve_jobs(
                 as_of.isoformat(),
                 session,
             )
-        for ticker in read_core_yaml(pool_dir, session):
-            add(TickerJob(ticker))
+        if collect_core:
+            for ticker in read_core_yaml(pool_dir, session):
+                add(TickerJob(ticker))
         return jobs, result
 
     if result.staleness == "warn":
@@ -418,8 +475,9 @@ def resolve_jobs(
             result.gap_days or 0,
         )
     assert result.pool is not None  # fresh/warn always carry a parsed file
-    for entry in result.pool.core:
-        add(TickerJob(entry.ticker))
+    if collect_core:
+        for entry in result.pool.core:
+            add(TickerJob(entry.ticker))
     for opp in result.pool.opportunity:
         add(TickerJob(opp.ticker, seed_catalyst_type=opp.catalyst_type,
                       seed_rationale=opp.rationale))
@@ -437,25 +495,159 @@ RETRY_INSTRUCTIONS = (
     "Produce the complete corrected brief in the exact required format,\n"
     "fixing every error:\n"
 )
+#: Last in the retry prompt: the validator's own message shows the line as a
+#: ``a|b|c`` pattern with a ``<rationale>`` slot, which must not be copied.
+RETRY_FINAL_LINE = (
+    "Check the last line before you answer. It must be one Impact line that\n"
+    "starts with exactly one of these (without the backticks):\n"
+    "\n"
+    "- `**Impact**: bullish —`\n"
+    "- `**Impact**: bearish —`\n"
+    "- `**Impact**: neutral —`\n"
+    "- `**Impact**: mixed —`\n"
+    "\n"
+    "and ends, on the same line, with one real sentence giving your reason. Use\n"
+    "one direction only, never a `|` list or a `<...>` slot, and write nothing\n"
+    "after that line.\n"
+)
 
 
 def build_retry_prompt(prompt: str, errors: list[str]) -> str:
-    """R4 retry: the original prompt with the validator's full error list appended."""
+    """R4 retry: the original prompt, the validator's full error list, then
+    the exact final-line instruction."""
     bullets = "\n".join(f"- {error}" for error in errors)
-    return f"{prompt}\n\n{RETRY_INSTRUCTIONS}\n{bullets}\n"
+    return f"{prompt}\n\n{RETRY_INSTRUCTIONS}\n{bullets}\n\n{RETRY_FINAL_LINE}"
+
+
+_DIRECTIONS = "bullish|bearish|neutral|mixed"
+#: The R4 formatting variants of an explicit final Impact line, as a whole
+#: line: label bold or plain, ASCII or full-width colon, direction bold or
+#: capitalized, a dash separator (a hyphen only with spaces around it, so
+#: ``bullish-leaning`` is never read as ``bullish``).
+_IMPACT_VARIANT_RE = re.compile(
+    r"(?:\*\*Impact\*\*[:：]|\*\*Impact[:：]\*\*|Impact[:：])\s*"
+    rf"(?P<bold>\*\*)?(?P<direction>(?i:{_DIRECTIONS}))(?(bold)\*\*)"
+    r"(?:\s*[—–]\s*|\s+-\s+)(?P<rationale>[^\s—–-].*)"
+)
+#: R4's Impact-label line: before the word only whitespace, digits, punctuation
+#: or symbols of the same line (any list marker, quote or emphasis), no letter.
+_IMPACT_LABEL_LINE_RE = re.compile(
+    r"^(?:[^\w\r\n]|[\d_])*impact[*_]*[ \t]*[:：]", re.IGNORECASE | re.MULTILINE
+)
+#: In a rationale: a second label, or a second direction given as a verdict.
+_IMPACT_AMBIGUOUS_RE = re.compile(
+    rf"\bimpact[*_]*\s*[:：]|^\W*(?:{_DIRECTIONS})\b|\b(?:{_DIRECTIONS})\b[*_]*\s*[—–:：|/]",
+    re.IGNORECASE,
+)
+#: Right after a contract-form line's direction: a single ASCII hyphen without
+#: whitespace on both sides joins a compound (``bullish-mixed``), which the
+#: shared rule reads as ``bullish``. ``--`` is a dash.
+_COMPOUND_DIRECTION_RE = re.compile(r"-(?!-)|\s+-(?![\s-])")
+#: In a contract-form line's reason: an Impact label naming a direction, or a
+#: direction that opens a clause and is all of it or takes its own separator
+#: (``; bearish — …``). Narrower than the rewrite's guard above: prose such as
+#: "the read is mixed: …" stays valid.
+_SECOND_VERDICT_RE = re.compile(
+    rf"\bimpact[*_]*\s*[:：][\s*_]*(?:{_DIRECTIONS})\b"
+    r"|(?:^|[.;!?。；！？—–|]|--|\s-\s)[\s*_]*"
+    rf"(?:{_DIRECTIONS})(?:[-/|](?:{_DIRECTIONS}))*[*_]*"
+    r"(?:\s*(?:$|[.;!?。；！？—–:：|]|--)|\s+-\s)",
+    re.IGNORECASE,
+)
+_PLACEHOLDER_RATIONALES = frozenset({
+    "one-line rationale", "one line rationale", "one-sentence reason", "your one-sentence reason",
+    "your reason", "rationale", "reason", "tbd", "todo", "n/a", "none",
+})
+
+
+def _is_placeholder(rationale: str) -> bool:
+    bare = rationale.strip("<>[](){}*_`.… \t").lower()
+    return (
+        not any(char.isalpha() for char in bare)
+        or bare in _PLACEHOLDER_RATIONALES
+        or (rationale.startswith("<") and rationale.rstrip(". ").endswith(">"))
+    )
+
+
+def normalize_final_impact(text: str) -> str:
+    """R4 pre-validation step: rewrite the last non-blank line to
+    ``**Impact**: <direction> — <rationale>`` when it is an explicit Impact
+    that differs only in formatting (``_IMPACT_VARIANT_RE``). Consumers match
+    the contract's exact form, so a ``mixed`` left in a variant would go
+    unread. Everything else — a line the validator accepts, no or several
+    directions, a missing or placeholder rationale, another Impact label in
+    the brief, text after the line — is returned unchanged for the validator.
+    """
+    kept = text.rstrip()
+    lines = kept.splitlines()
+    if not lines:
+        return text
+    last = lines[-1]
+    if _IMPACT_RE.match(last.strip()):
+        return text
+    match = _IMPACT_VARIANT_RE.fullmatch(last.strip())
+    if match is None or len(_IMPACT_LABEL_LINE_RE.findall(kept)) != 1:
+        return text
+    rationale = match["rationale"]
+    if _IMPACT_AMBIGUOUS_RE.search(rationale) or _is_placeholder(rationale):
+        return text
+    logger.info("final Impact line rewritten to the contract's form (formatting only)")
+    canonical = f"**Impact**: {match['direction'].lower()} — {rationale}"
+    return f"{kept[: len(kept) - len(last)]}{canonical}{text[len(kept):]}"
+
+
+def _prepare(raw: str) -> str:
+    """The R4 pre-validation rewrites, applied to every attempt."""
+    return normalize_final_impact(reconcile_sources_count(raw))
+
+
+def _impact_errors(text: str) -> list[str]:
+    """R4 checks the shared validator does not make: a contract-form final
+    line with a compound direction, a second verdict or only a placeholder
+    for a reason, and Impact-label lines that differ from each other (exact
+    repeats are one read). The messages are fixed text: they reach the logs,
+    so they never quote the brief."""
+    lines = [line.strip() for line in split_frontmatter(text)[1].splitlines() if line.strip()]
+    errors: list[str] = []
+    final = _IMPACT_RE.match(lines[-1]) if lines else None
+    if final:
+        # The match ends on the reason's first character; "--" leaves a dash there.
+        reason = lines[-1][final.end() - 1 :].lstrip("—–- ")
+        if _COMPOUND_DIRECTION_RE.match(lines[-1][final.end(1) :]):
+            errors.append(
+                "the final Impact line joins its direction to another word with a hyphen "
+                "— use exactly one direction, then a spaced em dash"
+            )
+        elif _SECOND_VERDICT_RE.search(reason):
+            errors.append(
+                "the final Impact line gives a second verdict — keep one direction "
+                "and put any nuance in the reason's prose"
+            )
+        elif _is_placeholder(reason):
+            errors.append(
+                "the final Impact line has no real reason — replace the placeholder "
+                "with one real sentence"
+            )
+    if len({line for line in lines if _IMPACT_LABEL_LINE_RE.match(line)}) > 1:
+        errors.append(
+            "brief has multiple different Impact lines — keep only one, as the last line"
+        )
+    return errors
 
 
 def _validate(text: str, target: Path, generator: str) -> TickerBriefMeta:
     """Full collector-mode validation (R4): the ticker contract's hard
-    requirements, the word-bound quality gate, the generator match, and the
-    filename/directory cross-check — all errors merged into one
-    :class:`ContractError` so the retry prompt sees the complete list."""
+    requirements, the word-bound quality gate, the generator match, the
+    collector's own Impact checks, and the filename/directory cross-check —
+    all errors merged into one :class:`ContractError` so the retry prompt
+    sees the complete list."""
     errors: list[str] = []
     meta: TickerBriefMeta | None = None
     try:
         meta, _body = parse_ticker_brief(text, expected_generator=generator)
     except ContractError as exc:
         errors.extend(exc.errors)
+    errors.extend(_impact_errors(text))
     if meta is not None:
         try:
             validate_ticker_brief_path(target, meta)
@@ -469,7 +661,7 @@ def _validate(text: str, target: Path, generator: str) -> TickerBriefMeta:
 def _generate_validated(
     runner: Runner, backend: str, prompt: str, target: Path, generator: str
 ) -> tuple[str, TickerBriefMeta, int]:
-    text = runner(backend, prompt)
+    text = _prepare(runner(backend, prompt))
     try:
         return text, _validate(text, target, generator), 1
     except ContractError as first:
@@ -478,7 +670,7 @@ def _generate_validated(
             target,
             len(first.errors),
         )
-        text = runner(backend, build_retry_prompt(prompt, first.errors))
+        text = _prepare(runner(backend, build_retry_prompt(prompt, first.errors)))
         try:
             return text, _validate(text, target, generator), 2
         except ContractError as second:
@@ -532,6 +724,9 @@ def collect_one(
     runner: Runner,
     brief_dir: Path,
     log_path: Path,
+    job_window: float | None = None,
+    aggregate_deadline: float | None = None,
+    max_searches: int | None = None,
 ) -> TickerOutcome:
     """Collect one ticker's brief; never raises (R3: per-ticker isolation —
     any failure becomes a ``failed`` outcome in the summary)."""
@@ -544,8 +739,21 @@ def collect_one(
             _log(log_path, as_of, session, job.ticker, "-", "-", "skipped")
             return TickerOutcome(job.ticker, "skipped", path=target)
 
+        # Market data first: a slow read must not eat the backend's window.
+        price_tape = price_tape_module.render_tape(job.ticker, as_of)
+        logger.info("price tape for %s: newest %s, sha256 %s", job.ticker,
+                    price_tape_module.newest_session(price_tape), price_tape_module.tape_digest(price_tape))
+        news_feed = news_feed_module.render_feed(job.ticker, session, as_of)  # never raises
+        if job_window is not None and aggregate_deadline is not None:
+            job_deadline = min(aggregate_deadline, time.monotonic() + job_window)
+            runner = functools.partial(
+                runner, timeout=job_window, deadline=job_deadline
+            )
+
         prompt = render_ticker_prompt(as_of, job.ticker, session, generator,
-                                      render_seed_block(job))
+                                      render_seed_block(job),
+                                      max_searches=max_searches,
+                                      price_tape=price_tape, news_feed=news_feed)
         text, meta, attempts = _generate_validated(runner, backend, prompt, target, generator)
 
         if target.exists():  # only reachable with --force
@@ -622,11 +830,12 @@ def collect_all(
     pool_dir: str | Path | None = None,
     concurrency: int | None = None,
     pool_max_staleness_days: int | None = None,
+    funnel: FunnelEvents | None = None,
 ) -> CollectSummary:
     """Collect briefs for the session's ``core ∪ opportunity`` tickers.
 
     ``backend`` ``None`` resolves from the shared config's ``collect_backend``
-    (env ``TRADINGAGENTS_COLLECT_BACKEND``, default ``codex`` per D19); an
+    (env ``TRADINGAGENTS_COLLECT_BACKEND``, default ``claude`` per D20); an
     explicit value always wins. Raises :class:`NoTickersError` (R1's distinct
     failure) when even the core-yaml fallback yields no tickers, and
     :class:`CollectorError` on an unreadable pool/core file; individual ticker
@@ -651,14 +860,21 @@ def collect_all(
     max_workers = _resolve_concurrency(concurrency)
     log_path = brief_dir / COLLECTOR_LOG_NAME
 
-    jobs, _pool_result = resolve_jobs(pool_dir, session, as_of, pool_max_staleness_days)
+    try:
+        max_searches = collect_max_searches()
+    except ValueError as exc:
+        raise CollectorError(str(exc)) from None
+    collect_core = session in core_analysis_sessions()
+    jobs, pool_result = resolve_jobs(
+        pool_dir, session, as_of, pool_max_staleness_days, collect_core=collect_core
+    )
     prefailed: list[TickerOutcome] = []
     if tickers is not None:
         jobs, prefailed = _subset_jobs(jobs, tickers)
         for outcome in prefailed:
             logger.warning("requested ticker %s: %s", outcome.ticker, outcome.reason)
             _log(log_path, as_of, session, outcome.ticker, "-", "-", "failed")
-    if not jobs and not prefailed:
+    if not jobs and not prefailed and collect_core:
         raise NoTickersError(
             f"no tickers to collect for session '{session}' on {as_of.isoformat()} — "
             f"pool absent/empty and core.{session}.yaml yields none"
@@ -667,12 +883,13 @@ def collect_all(
     outcomes: list[TickerOutcome] = []
     if jobs:
         run = runner
+        job_window: float | None = None
+        aggregate_deadline: float | None = None
         if run is None:
             budget = float(config.component_timeouts.get("ticker_collectors", 2700))
-            run = functools.partial(
-                default_runner,
-                timeout=fanout_backend_timeout(len(jobs), max_workers, budget),
-            )
+            aggregate_deadline = time.monotonic() + budget - FANOUT_HEADROOM_SECONDS
+            job_window = fanout_backend_timeout(len(jobs), max_workers, budget)
+            run = default_runner
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futures = [
                 pool.submit(
@@ -685,11 +902,79 @@ def collect_all(
                     runner=run,
                     brief_dir=brief_dir,
                     log_path=log_path,
+                    job_window=job_window,
+                    aggregate_deadline=aggregate_deadline,
+                    max_searches=max_searches,
                 )
                 for job in jobs
             ]
             outcomes = [future.result() for future in futures]  # collect_one never raises
-    return CollectSummary(date=as_of, session=session, outcomes=outcomes + prefailed)
+    summary = CollectSummary(date=as_of, session=session, outcomes=outcomes + prefailed)
+    _emit_collect_funnel(
+        funnel or FunnelEvents(config.state_dir, session, as_of, "ticker_collectors"),
+        summary,
+        pool_result,
+        subset=tickers is not None,
+        core_off=not collect_core,
+    )
+    return summary
+
+
+@best_effort
+def _emit_collect_funnel(
+    events: FunnelEvents,
+    summary: CollectSummary,
+    pool_result,
+    *,
+    subset: bool,
+    core_off: bool = False,
+) -> None:
+    """Decision-funnel events (spec decision-funnel R1): one per collected
+    ticker, plus the pool tickers collection never reaches on purpose.
+
+    A core ticker is analysed every slot with or without its brief, so its
+    failed collection is ``info`` (as a core eval ``fail`` is); only an
+    opportunity ticker's failure excludes it."""
+    pool = pool_result.pool
+    if pool is None or pool_result.staleness == "absent":
+        core = None  # only core tickers are collected without a usable pool
+    else:
+        core = {entry.ticker for entry in pool.core}
+    for outcome in summary.outcomes:
+        if outcome.outcome == "failed":
+            is_core = core is None or outcome.ticker in core
+            events.emit(
+                "collect", outcome.ticker, "info" if is_core else "excluded", "failed",
+                outcome.reason or "", attempts=outcome.attempts,
+            )
+        else:
+            events.emit(
+                "collect", outcome.ticker, "passed",
+                "written" if outcome.outcome == "written" else "exists",
+                outcome.reason or "",
+                sources_count=outcome.sources_count, catalyst_score=outcome.catalyst_score,
+            )
+    if subset or pool is None:
+        return  # a manual subset says nothing about the layers it skipped
+    if core_off:
+        for entry in pool.core:
+            events.emit(
+                "collect", entry.ticker, "excluded", "not-collected-core-off",
+                "core not analysed in this session (catalyst-only) — no brief collected",
+            )
+    if pool_result.staleness == "absent":
+        for entry in pool.opportunity:
+            events.emit(
+                "collect", entry.ticker, "excluded", "opportunity-dropped-stale-pool",
+                f"pool {pool_result.gap_days} day(s) old — opportunity layer dropped",
+                gap_days=pool_result.gap_days,
+            )
+        return
+    for entry in pool.watch:
+        events.emit(
+            "collect", entry.ticker, "excluded", "not-collected-watch",
+            "watch layer is not collected", score=entry.score,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -732,8 +1017,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--backend",
         choices=tuple(GENERATORS),
         default=None,
-        help="deep-search backend (default: config collect_backend — codex per "
-        "D19, env TRADINGAGENTS_COLLECT_BACKEND)",
+        help="deep-search backend (default: config collect_backend — claude per "
+        "D20, env TRADINGAGENTS_COLLECT_BACKEND)",
     )
     parser.add_argument(
         "--force",

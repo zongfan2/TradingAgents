@@ -16,7 +16,7 @@ re-score every ticker already listed in the current pool below.
 - Nominate ONLY symbols that belong to the {{SESSION}} session's market.
 
 Search the web for fresh, dated catalysts — emphasize the trailing 48 hours
-and the next ~4 weeks. Allowed `catalyst_type` values (use exactly these):
+and the next ~4 weeks.{{SEARCH_BUDGET}} Allowed `catalyst_type` values (use exactly these):
 
 - `earnings` — scheduled reports, pre-announcements, surprising results.
 - `product` — launches, approvals, major design wins or losses.

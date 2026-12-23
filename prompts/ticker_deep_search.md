@@ -7,8 +7,11 @@ no code fences around the whole document.
 
 {{SEED}}
 
-Work section by section. For each of the five sections below, run at least two
-distinct web searches with different angles before writing. Emphasize the
+# Verified price tape
+
+{{PRICE_TAPE}}{{NEWS_FEED}}
+
+Work section by section. {{SEARCH_BUDGET}} Emphasize the
 trailing 48 hours; add weekly context only where it changes the interpretation.
 Prefer primary sources (company filings, press releases, exchange and regulator
 announcements, official statistics) and major wires (Reuters, Bloomberg, FT,
@@ -55,20 +58,45 @@ dated catalyst.
 # Rules
 
 - Every factual claim carries an inline markdown citation to the URL you got it
-  from: `claim text [Source](https://...)`. No uncited numbers.
+  from: `claim text [Source](https://...)`. No uncited numbers{{TAPE_CITATION_RULE}}.
 - Cite at least 5 distinct source URLs across the brief. Set `sources_count` in
   the frontmatter to the exact number of distinct URLs you cited in the body.
-- Numbers must come from your searches, not memory. If you could not verify
+- Numbers must come from your searches{{TAPE_NUMBERS_RULE}}, not memory. If you could not verify
   something important, say "unverified" rather than asserting it.
+- When sources disagree, the latest dated primary source wins. Check each
+  source's own publication date before you use it: a past event you date to a
+  day needs a source published on or after that day, never an older article
+  about an earlier event, and older context you still use carries its own
+  date. A statement that a later event reversed (a board that said it would
+  not do something, then did it) is reported as superseded, with both dates —
+  never used to dismiss the later event. Before you call a market-moving
+  report unreliable, check the issuer's own newsroom or filings for its latest
+  release, and the price move itself.
 - No forward-dated claims; nothing published after {{DATE}}. Listing a
   *scheduled* future event with its date in the catalyst calendar is not a
   forward-dated claim.
 - No investment advice, no buy/sell language — information and market-implied
   readings only.
-- The brief ends with a final
-  `**Impact**: bullish|bearish|neutral|mixed — <one-line rationale>` line
-  giving the marginal 48h read on this name.
 - Total length 400–1200 words. Dense beats long.
+
+# Final line
+
+The last line of the brief is its Impact line: the marginal 48h read on
+{{TICKER}}. A brief whose last line is anything else is rejected. Pick ONE of
+these four openings, copy it character for character (without the backticks),
+and finish the same line with your reason:
+
+- `**Impact**: bullish —`
+- `**Impact**: bearish —`
+- `**Impact**: neutral —`
+- `**Impact**: mixed —`
+
+- Exactly one direction word, lowercase and not bold: no list of choices, no
+  second direction, no qualifier such as "slightly".
+- The reason is one real sentence about {{TICKER}} on that same line, never a
+  placeholder.
+- Write it once: no other Impact line anywhere in the brief, and nothing
+  after it — no note, source list, sign-off or code fence.
 
 # Output format (exactly this, starting at the frontmatter)
 
@@ -99,4 +127,4 @@ catalyst_window: <date or date range of the primary catalyst; none if none>
 ## Risks
 ...
 
-**Impact**: <bullish|bearish|neutral|mixed> — <one-line rationale>
+(here, as the very last line, your one Impact line exactly as "Final line" above requires)

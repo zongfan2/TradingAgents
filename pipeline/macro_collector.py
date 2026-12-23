@@ -25,15 +25,26 @@ callables) so tests run fully offline.
 from __future__ import annotations
 
 import argparse
+import functools
 import logging
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
 
+from pipeline.claude_cli import (
+    EnvelopeError,
+    call_env,
+    collect_command,
+    collect_failed,
+    collect_output,
+    failure_stdout,
+    timeout_stdout,
+)
 from pipeline.common import (
     SESSIONS,
     append_log_line,
@@ -42,11 +53,12 @@ from pipeline.common import (
     session_date,
     to_utc_iso,
 )
-from pipeline.config import load_config
+from pipeline.config import load_config, macro_max_searches
 from pipeline.contracts.base import ContractError
 from pipeline.contracts.briefs import (
     MacroBriefMeta,
     parse_macro_brief,
+    reconcile_sources_count,
     split_frontmatter,
     validate_macro_brief_path,
 )
@@ -73,22 +85,19 @@ GENERATORS = {
 #: ``--skip-git-repo-check``: codex exec refuses to run outside a trusted git
 #: worktree, and orchestrated components inherit an arbitrary cwd (launchd
 #: starts them in the user's home) — without it the codex path dies before
-#: searching (evaluator R2 precedent, D19 makes codex the collection default).
+#: searching (evaluator R2 precedent; codex is selectable per D20).
 #: Deliberately no ``--model`` (unlike the evaluator's pinned gpt-5.6-terra):
 #: collection deep searches ride the codex CLI's user-configured default
 #: model, and R1 stamps the CLI-level identity ``codex-deep-search``.
+#: The claude command is built per call from the D20 pinned collect
+#: model/effort (:func:`pipeline.claude_cli.collect_command`).
 BACKEND_COMMANDS = {
-    "claude": ("claude", "-p", "--allowedTools", "WebSearch,WebFetch"),
     "codex": ("codex", "exec", "-c", "tools.web_search=true", "--skip-git-repo-check", "-"),
 }
 
-#: R3 worst case: the initial deep search plus one errors-appended retry.
-BACKEND_ATTEMPTS = 2
 #: Share of the component budget reserved for everything that is not a
 #: backend call: prompt render, validation, archive + atomic write, S3 sync.
 HEADROOM_SECONDS = 120.0
-#: Never squeeze a deep-search attempt below this, however small the budget.
-MIN_BACKEND_TIMEOUT_SECONDS = 300.0
 
 S3_TIMEOUT_SECONDS = 300.0
 
@@ -96,19 +105,12 @@ S3_TIMEOUT_SECONDS = 300.0
 def backend_timeout_seconds() -> float:
     """Per-attempt deep-search timeout for :func:`default_runner`.
 
-    Sized so the R3 worst case (``BACKEND_ATTEMPTS`` backend calls) plus the
-    non-backend tail fit inside the orchestrator's ``macro_collector``
-    component budget (config ``component_timeouts``, default 1800s, env
-    ``TRADINGAGENTS_TIMEOUT_MACRO_COLLECTOR``). An inner timeout equal to the
-    outer budget would let the orchestrator SIGKILL the process group at the
-    very moment a hung first backend times out — the run would end as a bare
-    component ``timeout`` with the R6 one-line stderr reason (and the R3
-    retry) lost. Same derivation as ``pool_builder.backend_timeout_seconds``
-    and ``ticker_collector.fanout_backend_timeout``.
+    The first attempt receives the component budget minus non-backend
+    headroom. A validation retry shares the resulting absolute deadline and
+    therefore receives only its remaining time.
     """
     budget = float(load_config().component_timeouts.get("macro_collector", 1800))
-    share = (budget - HEADROOM_SECONDS) / BACKEND_ATTEMPTS
-    return max(MIN_BACKEND_TIMEOUT_SECONDS, share)
+    return max(1.0, budget - HEADROOM_SECONDS)
 
 #: Injectable subprocess boundaries (tests fake these).
 Runner = Callable[[str, str], str]  # (backend, prompt) -> brief text
@@ -150,10 +152,17 @@ def _first_line(text: str) -> str:
     return ""
 
 
-def default_runner(backend: str, prompt: str) -> str:
+def default_runner(
+    backend: str, prompt: str, *, deadline: float | None = None
+) -> str:
     """Run the deep-search CLI for ``backend`` with the prompt on stdin."""
-    command = list(BACKEND_COMMANDS[backend])
+    command = collect_command(backend, BACKEND_COMMANDS)
     timeout = backend_timeout_seconds()
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CollectorError(f"backend '{backend}' deadline exhausted before launch")
+        timeout = min(timeout, remaining)
     try:
         proc = subprocess.run(
             command,
@@ -161,15 +170,21 @@ def default_runner(backend: str, prompt: str) -> str:
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=call_env(command),
         )
     except FileNotFoundError as exc:
         raise CollectorError(f"backend CLI '{command[0]}' not found on PATH") from exc
     except subprocess.TimeoutExpired as exc:
+        collect_failed(backend, timeout_stdout(exc), component="macro_collector")  # spend so far
         raise CollectorError(f"backend '{backend}' timed out after {int(timeout)}s") from exc
     if proc.returncode != 0:
-        reason = _first_line(proc.stderr or proc.stdout) or "no output"
+        collect_failed(backend, proc.stdout, component="macro_collector")
+        reason = _first_line(proc.stderr or failure_stdout(backend, proc.stdout)) or "no output"
         raise CollectorError(f"backend '{backend}' exited {proc.returncode}: {reason}")
-    return proc.stdout
+    try:
+        return collect_output(backend, proc.stdout, component="macro_collector")
+    except EnvelopeError as exc:
+        raise CollectorError(f"backend '{backend}' {exc}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -215,7 +230,7 @@ def _validate(text: str, target: Path, generator: str) -> MacroBriefMeta:
 def _generate_validated(
     runner: Runner, backend: str, prompt: str, target: Path, generator: str
 ) -> tuple[str, MacroBriefMeta, int]:
-    text = runner(backend, prompt)
+    text = reconcile_sources_count(runner(backend, prompt))
     try:
         return text, _validate(text, target, generator), 1
     except ContractError as first:
@@ -224,7 +239,9 @@ def _generate_validated(
             target.name,
             len(first.errors),
         )
-        text = runner(backend, build_retry_prompt(prompt, first.errors))
+        text = reconcile_sources_count(
+            runner(backend, build_retry_prompt(prompt, first.errors))
+        )
         try:
             return text, _validate(text, target, generator), 2
         except ContractError as second:
@@ -301,7 +318,7 @@ def collect(
     """Collect one session-scoped macro brief; raises on any failure (R6).
 
     ``backend`` ``None`` resolves from the shared config's ``collect_backend``
-    (env ``TRADINGAGENTS_COLLECT_BACKEND``, default ``codex`` per D19); an
+    (env ``TRADINGAGENTS_COLLECT_BACKEND``, default ``claude`` per D20); an
     explicit value always wins. The brief is written only after full
     validation passes, via :func:`pipeline.common.atomic_write` — killing the
     process at any point never leaves a partial file (AC2).
@@ -329,9 +346,13 @@ def collect(
         return CollectResult(path=target, outcome="skipped", sources_count=None, attempts=0)
 
     try:
-        prompt = render_macro_prompt(as_of, session, generator)
+        run = runner
+        if run is None:
+            deadline = time.monotonic() + backend_timeout_seconds()
+            run = functools.partial(default_runner, deadline=deadline)
+        prompt = render_macro_prompt(as_of, session, generator, max_searches=macro_max_searches())
         text, meta, attempts = _generate_validated(
-            runner or default_runner, backend, prompt, target, generator
+            run, backend, prompt, target, generator
         )
     except Exception:
         append_log_line(log_path, as_of.isoformat(), session, backend, "-", "failed")
@@ -383,8 +404,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--backend",
         choices=tuple(GENERATORS),
         default=None,
-        help="deep-search backend (default: config collect_backend — codex per "
-        "D19, env TRADINGAGENTS_COLLECT_BACKEND)",
+        help="deep-search backend (default: config collect_backend — claude per "
+        "D20, env TRADINGAGENTS_COLLECT_BACKEND)",
     )
     parser.add_argument(
         "--force",

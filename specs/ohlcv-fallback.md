@@ -1,0 +1,244 @@
+# OHLCV fallback (incomplete Yahoo frames)
+
+**Builder:** Claude Code · **Status:** Implemented (off until `TRADINGAGENTS_OHLCV_FALLBACK=alpaca`)
+
+## Problem
+
+SNDK split 8:1 on 2026-11-20. From that session on, the five-year
+`yf.download(auto_adjust=True)` the analysis fetches before each run listed
+the new sessions with volume but no prices (11-23: a priceless 11-20 row;
+12-04: rows to 11-19, then a priceless 12-03 row). `_clean_dataframe` drops
+priceless rows, so:
+
+- 11-23, 11-24 and 11-26 analysed SNDK on 11-19 closes without any warning
+  (the stale guard allows 10 calendar days);
+- 11-30 to 12-04 every SNDK run failed as `No market data … stale` — five
+  slots of `分析出错` while SNDK rose 31% from 11-24.
+
+A fetch at 22:00 ET on 12-04 returned complete rows again, so Yahoo
+repaired its series; nothing in the pipeline would have noticed either way.
+
+## Rule
+
+A Yahoo OHLCV frame (after the look-ahead filter to the requested date) is
+**incomplete** when either:
+
+1. **Priceless tail** — a row dated on or before the requested date, after
+   the newest row with a Close, has no Close (the session is listed, its
+   prices are missing); or
+2. **Short** — its newest priced row is `INCOMPLETE_MIN_MISSING_WEEKDAYS`
+   (2) or more weekdays before the requested date. A normal pre-market run
+   misses 0 weekdays and a one-day market holiday 1; a longer holiday only
+   costs one fallback attempt that is discarded as not newer (rule 4).
+
+In `load_ohlcv` only, an empty five-year download (`Yahoo Finance returned
+no rows`) is treated the same way. `get_YFin_data_online` keeps upstream
+behavior on an empty range: it raises `NoMarketDataError` without asking
+Alpaca (a range with no rows at all is not the incomplete-frame failure
+this spec covers).
+
+When a frame is incomplete:
+
+3. With `ohlcv_fallback = "off"` (the default, upstream behavior) nothing
+   changes: the priceless rows are dropped and the 10-day stale guard still
+   raises. `load_ohlcv` adds a warning log naming the reason;
+   `get_YFin_data_online` does not even run the check.
+4. With `ohlcv_fallback = "alpaca"`, a plain US equity symbol (1-5 letters,
+   optional class suffix; Yahoo `BRK-B` = Alpaca `BRK.B`) is re-read from
+   Alpaca's consolidated (SIP) daily bars, split- and dividend-adjusted like
+   `auto_adjust=True`. The bars are cleaned, filtered to the requested date
+   (no look-ahead), must pass the same stale guard, and are used **only if
+   their newest row is newer than Yahoo's newest priced row**. Otherwise —
+   or on any fetch error, missing keys, or a symbol Alpaca cannot price —
+   the Yahoo behavior of rule 3 applies. The fallback never raises.
+5. Every use of the fallback logs `OHLCV for <SYM> from Alpaca daily bars
+   through <date> (Yahoo: <reason>)`.
+
+Both OHLCV readers follow the rule:
+
+- `load_ohlcv` (indicators and the verified market snapshot) returns the
+  fallback frame; `load_ohlcv_with_source` also says which source served it.
+- `get_YFin_data_online` (`get_stock_data`, yfinance vendor), for a
+  non-empty incomplete range, renders the fallback rows in the requested range under a header line
+  `# Source: Alpaca SIP daily bars, split- and dividend-adjusted (Yahoo's
+  series was incomplete: <reason>)`. Its other columns (dividends, splits)
+  are absent in that case.
+
+### Plan validator (2026-12-17)
+
+On 2026-12-16 the MU graph was served fresh Alpaca bars, but the analysis
+runner then validated its BUY plan against its own Yahoo read, whose last
+closes were NaN. The runner's price reference (`default_ohlcv_fetcher`) now
+reads `load_finished_ohlcv`: the same loader, adjustment, day caches and
+fallback rules as `load_ohlcv`, applied to finished sessions only.
+
+- **Finished sessions only.** Rows end at the last session on or before the
+  analysis date whose market closed at least 30 minutes ago; an in-progress
+  bar is never a last close. For a pre-market run that is an earlier day, so
+  the child's cached frames are reused as they are, without a second download.
+- **So is the choice of source (intentional).** Later rows are dropped before
+  the completeness rule too, so neither a partial price nor a missing Close of
+  the day in progress can move the check to another vendor. The graph's read
+  does count that day: during the session a priceless run-day row can send the
+  graph to Alpaca while the validator stays on Yahoo's finished bars. In a
+  scheduled pre-market run the run day normally has no bar yet and both reads
+  decide on the same finished rows, which covers MU on 12-16. The graph's
+  frame is not pinned: the request time, a cache refresh or the cutoff below
+  can change the rows or the vendor between the two reads, and no vendor
+  identity is promised.
+- **Cache written after the bar was final.** Day files are keyed by the host's
+  date. At 16:45 New York it is already tomorrow in Shanghai, so a file written
+  during the session passes for a past day's, and the refresh TTL says nothing
+  about the close either. The validator takes a cached Yahoo or Alpaca file
+  only if it was written at or after the finished bar's final instant: the
+  market-local close of the last weekday up to that day (a weekend rolls back
+  to Friday) + 30 minutes. The file time is read before the rows, so a file
+  rewritten in between never looks newer than what was read. An older file is
+  fetched again; if that fails there is no price reference. The graph's own
+  reads keep the TTL rule alone.
+  Limits: the file time is when the rows were saved, seconds after the vendor
+  answered (the 30 minutes absorb that); a weekday holiday or an early close
+  counts as a normal session, which costs at most one extra fetch; a vendor's
+  later revision goes unnoticed. The new file replaces the shared day file, so
+  later graph reads that day are served it too.
+- **Fails closed.** `load_ohlcv` may serve an incomplete Yahoo frame (rule 3);
+  the validator never does. After the fallback had its chance it raises when
+  the newest bar is not the last finished weekday's (below), when fewer than
+  15 priced bars exist (ATR14 and its first previous close), or when a listed
+  bar inside those 15, or after them, is unusable. The BUY plan is then
+  invalid (`reference data unusable`) and never executes.
+- **Unusable bar.** Judged on the rows as delivered, before cleaning: Open,
+  High, Low or Close is missing, not finite or ≤ 0, or High is below / Low is
+  above another price of the bar (beyond 1e-6 relative, the rounding of
+  adjusted prices). Cleaning would fill a missing range price from a
+  neighbouring session, and would drop a row without a Close, so that the next
+  true range spans two sessions. A bad bar before the 15 changes nothing.
+- The check covers Yahoo's and the fallback's rows alike, fresh or cached, and
+  each source answers for its own rows only: a Yahoo hole never rejects a
+  complete fallback frame. A hole between priced rows does not trigger the
+  fallback (the two triggers above are unchanged), so the plan is rejected,
+  not checked on other bars, even if the run day's own row sent the graph to
+  Alpaca.
+- **Last finished weekday.** There is no verified exchange calendar here, so
+  the rule is the price tape's (specs/price-tape.md): the newest bar must be
+  the latest finished weekday's (a weekend rolls back to Friday). A session
+  Yahoo omits altogether cannot be told from a holiday, so one missing weekday
+  fails too, where rule 2 lets the graph run on. The cost: the first session
+  after a US market holiday has no valid BUY plan. It makes no extra request:
+  one missing weekday is still not a reason to ask the fallback.
+- **CN/HK exception.** `.SS`, `.SZ` and `.HK` symbols skip the weekday rule
+  only (their markets close for whole weeks): a newest bar up to the stale
+  guard's 10 calendar days old is tolerated, so an omitted session can go
+  unseen there. Those plans never reach the execution adapter.
+- Reads are serialized in the runner: `yf.download` collects its result in
+  module globals, so two concurrent ticker jobs could swap prices.
+- Its event-log lines carry the analysis date, like the graph's.
+
+### Alpaca details
+
+- Keys are resolved like the execution adapter's S7: `ALPACA_API_KEY` /
+  `ALPACA_SECRET_KEY`, else `ALPACA_API_KEY_ID` / `ALPACA_API_SECRET_KEY`.
+- The free data plan serves SIP history only up to 15 minutes ago, so the
+  request always ends at `now − 16 min`.
+- Bars are stamped at New York midnight; the row date is the New York
+  session date.
+- The fetched frame is cached next to the Yahoo file as
+  `<SYM>-Alpaca-data-<start>-<end>.csv`, with the same day key and the same
+  same-day refresh TTL. An empty or failed fetch is never cached.
+- **Deadline and retry (2026-12-15).** alpaca-py sets no request timeout,
+  and on 2026-12-14 a read from the server hung for minutes. Each bars
+  request runs on a daemon thread abandoned after `REQUEST_DEADLINE_S`
+  (20 s, DNS and connect included), so a stalled socket can neither hold the
+  run nor block the process's exit. A transient failure — a timeout, an
+  unreachable host (requests' errors are `OSError`s) or a 5xx — is retried
+  once after `RETRY_PAUSE_S` (2 s); anything else (a 403 refusal, no keys)
+  raises at once.
+- **Adjustment (2026-12-22).** `fetch_daily_ohlcv(..., adjustment=)` takes
+  `all` — the default, unchanged: split- and dividend-adjusted bars for this
+  fallback — or `split`; any other value raises before a request. The daily
+  review's SPY read asks `split`, the basis of its Yahoo `auto_adjust=False`
+  closes (specs/daily-review.md R2); deadline and retry are the same.
+- **One failed read per run.** A process (one analysis run) remembers the
+  cache files whose Alpaca read failed and does not read them again: a run
+  calls the loader once per indicator, and each call would otherwise wait
+  out the same failing request.
+
+### Event log (2026-12-15)
+
+On 2026-12-10 MU failed with `Yahoo Finance returned no rows` and the
+fallback did not rescue it, but the child run's warnings were discarded, so
+the cause could not be told. With `ohlcv_fallback_log` set, every decision
+on an incomplete frame is appended to that file as one JSON line:
+
+```json
+{"ts": "2026-12-10T10:56:02Z", "symbol": "MU", "date": "2026-12-10",
+ "outcome": "failed", "reason": "Yahoo Finance returned no rows",
+ "through": null, "detail": "TimeoutError: Alpaca bars request exceeded 20s", "pid": 4242}
+```
+
+- `outcome`: `served` (Alpaca rows used; `through` = their newest date),
+  `not-newer` (`through` = Alpaca's newest, kept Yahoo), `failed`
+  (`detail` = exception class and message, at most 200 characters), `off`
+  (the fallback is not configured), `ineligible` (not a US equity).
+- One line per (symbol, requested date, outcome) per process; a later run
+  of the same day writes its own line. A read the run remembers as failed
+  still writes a `failed` line (with the first failure's detail) for each
+  further requested date.
+- The directory is created when needed; a write that fails is a warning,
+  never a failed read. No path configured: nothing is written. A leading
+  `~` is expanded, by the writer and by the daily review alike (a `.env`
+  value is never shell-expanded).
+- The daily review reads the day's lines (specs/daily-review.md R2).
+
+## Configuration
+
+| Setting | Env var | Values | Default |
+|---|---|---|---|
+| `ohlcv_fallback` | `TRADINGAGENTS_OHLCV_FALLBACK` | `off`, `alpaca` | `off` |
+| `ohlcv_fallback_log` | `TRADINGAGENTS_OHLCV_FALLBACK_LOG` | a file path | `""` (no log) |
+
+## Prior art
+
+- Official `alpaca-py` SDK (Apache-2.0, already a dependency for the news
+  feed and execution adapter): `StockHistoricalDataClient.get_stock_bars`
+  with `Adjustment.ALL`, `DataFeed.SIP`; the SDK pages the request itself.
+- yfinance's own `repair=True` price repair was considered and rejected: it
+  rebuilds bad prices from finer intervals of the same Yahoo service, which
+  returned no prices at all for those sessions.
+- Upstream's vendor router (`route_to_vendor`) only chains vendors the user
+  listed (#988); the fallback keeps that principle by being opt-in, and it
+  sits at the OHLCV loader because the verified market snapshot and the
+  indicators read `load_ohlcv` directly, not through the router.
+
+## Acceptance criteria
+
+1. A frame with a priceless tail or a 2+-weekday gap is served from Alpaca
+   when the fallback is on and Alpaca's bars are newer; never with bars
+   after the requested date.
+2. With the fallback off, `load_ohlcv` and `get_YFin_data_online` return
+   what they returned before, with no extra network call (`load_ohlcv`
+   logs a warning).
+3. A complete Yahoo frame, a non-US symbol, or bars that are not newer never
+   use Alpaca; a failed fetch keeps Yahoo's result or its stale error.
+4. Alpaca bars are cached for the day; an empty or failed fetch is not.
+5. The env var rejects any value other than `off`/`alpaca`.
+6. Tests are offline (`tests/test_ohlcv_fallback.py`).
+7. A stalled Alpaca request is abandoned at its deadline; a transient
+   failure is retried once, a refusal never; a run never repeats a failed
+   read.
+8. With a log path, each incomplete-frame decision is one JSON line per
+   (symbol, date, outcome) per process; without one, nothing is written; a
+   failing write never fails the read.
+9. The plan validator reads its last close and ATR14 through the graph's
+   loader (same adjustment, day caches and fallback rules), but both its rows
+   and its choice of source depend on finished sessions only. When those need
+   the fallback, the plan is checked on the fallback rows; a partial or
+   priceless run-day row never selects the source, so the graph's frame and
+   vendor may differ, during the session or after a cache refresh. It never
+   uses an unfinished bar, a window across a listed hole, or (CN/HK aside) a
+   series that stops before the last finished weekday; without usable data it
+   returns none and the BUY plan is invalid. The graph's own read rules do not
+   change.
+10. The plan validator never reads a Yahoo or Alpaca day file written before
+    the finished bar was final, whatever the host's date or the file's age; a
+    file written since is reused without a request.

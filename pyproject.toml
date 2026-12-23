@@ -19,6 +19,7 @@ dependencies = [
     "langgraph-checkpoint-sqlite>=2.0.0",
     "pandas>=2.3.0",
     "parsel>=1.10.0",
+    "pydantic>=2.12,<3",
     "python-dotenv>=1.0.0",
     "pytz>=2025.2",
     "questionary>=2.1.0",
@@ -47,18 +48,20 @@ dev = [
     "pytest-subtests>=0.13",
     # The suite imports webui/server.py — a fresh `pip install -e ".[dev]"`
     # must be able to run every offline test (bit CI on 2026-08-24 and the
-    # 2026-08-05 venv rebuild before that).
-    "tradingagents[webui]",
+    # 2026-08-05 venv rebuild before that). Some tests also need alpaca-py
+    # (the execution extra below).
+    "tradingagents[webui,execution]",
 ]
 # Amazon Bedrock support (AWS SigV4 auth + boto3). Optional so the core install
 # stays lean: pip install "tradingagents[bedrock]".
 bedrock = [
     "langchain-aws>=1.5.0",
 ]
-# Alpaca paper-trading SDK for the execution adapter (adapter spec R2;
-# lazy-imported by pipeline/execution_adapter.py only). Optional so the
-# offline pipeline and tests — which fake the broker boundary — never need
-# it: pip install "tradingagents[execution]".
+# Alpaca SDK for the paper execution adapter (adapter spec R2) and the broker
+# and market-data reads; lazy-imported. Optional so the ordinary install stays
+# lean: pip install "tradingagents[execution]". dev includes it because tests
+# instantiate SDK request objects and clients with a mocked transport — no real
+# broker or network.
 execution = [
     "alpaca-py>=0.33.0",
 ]
@@ -67,7 +70,7 @@ execution = [
 tradingagents = "cli.main:app"
 
 [tool.setuptools.packages.find]
-include = ["tradingagents*", "cli*"]
+include = ["tradingagents*", "cli*", "devtools*"]
 
 [tool.setuptools.package-data]
 cli = ["static/*"]

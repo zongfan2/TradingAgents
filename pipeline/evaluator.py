@@ -1,12 +1,14 @@
 """Brief evaluator (macro + ticker) — specs/macro-brief-evaluator.md.
 
 Scores a collected brief for accuracy with a web-search-enabled CLI backend —
-``claude -p`` (identity ``claude-eval``, the D19 default) or GPT-5.6 Terra via
-``codex exec`` — and writes the ``*.eval.json`` next to the brief per its data
-contract. The backend is selectable (``--backend claude|codex``, default from
-config ``eval_backend``, env ``TRADINGAGENTS_EVAL_BACKEND``); a backend that
-matches the config's ``collect_backend`` degrades collector/evaluator
-independence (R2) and warns loudly on stderr without failing. One evaluator
+``claude -p`` (identity ``claude-eval``, the default; D20 pins its model and
+effort, Opus 5.5 by default) or GPT-5.6 Terra via ``codex exec`` — and writes
+the ``*.eval.json`` next to the brief per its data contract. The backend is
+selectable (``--backend claude|codex``, default from config ``eval_backend``,
+env ``TRADINGAGENTS_EVAL_BACKEND``); an evaluator on the same model as the
+collector (same backend, and for claude the same pinned model) degrades
+collector/evaluator independence (R2) and warns loudly on stderr without
+failing. One evaluator
 handles both brief kinds, detecting the kind from the frontmatter (``ticker``
 present ⇒ ticker brief).
 
@@ -42,8 +44,19 @@ from pathlib import Path
 
 from pydantic import Field, ValidationError
 
+from pipeline import price_tape as price_tape_module
+from pipeline.claude_cli import (
+    EnvelopeError,
+    call_env,
+    claude_command,
+    envelope_line,
+    parse_envelope,
+    record_failed_call,
+    record_usage,
+    timeout_stdout,
+)
 from pipeline.common import append_log_line, archive_existing, atomic_write, sha256_text, to_utc_iso
-from pipeline.config import load_config
+from pipeline.config import PipelineConfig, core_analysis_sessions, load_config
 from pipeline.contracts.base import ContractError, ContractModel, validation_error_messages
 from pipeline.contracts.briefs import (
     LegacyMacroBriefMeta,
@@ -64,10 +77,11 @@ from pipeline.contracts.evals import (
     TickerEvalReport,
     compute_verdict,
 )
+from pipeline.funnel_events import FunnelEvents
 
 EVALUATOR_MODEL = "gpt-5.6-terra"
 #: Evaluator identity written into the eval json for the claude backend (the
-#: D19 default). Never model-reported — the harness stamps it (R3).
+#: default). Never model-reported — the harness stamps it (R3).
 CLAUDE_EVALUATOR = "claude-eval"
 
 #: Per-backend evaluator identity for the eval json's ``evaluator`` field.
@@ -157,6 +171,7 @@ def codex_runner(prompt: str) -> str:
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=call_env(command),
         )
     except FileNotFoundError as exc:
         raise BackendError("codex CLI not found on PATH") from exc
@@ -173,9 +188,13 @@ def claude_runner(prompt: str) -> str:
 
     Same contract as :func:`codex_runner`: a new subprocess per evaluation
     (independence from the collector's backend session), prompt over stdin,
-    same timeout class, strict-JSON output parsed by the shared judgment path.
+    same timeout class. Claude's result envelope is unwrapped here; the shared
+    judgment path remains backend-neutral and parses only the judgment object.
     """
-    command = ["claude", "-p", "--allowedTools", "WebSearch,WebFetch"]
+    schema = json.dumps(_ModelJudgment.model_json_schema(), separators=(",", ":"))
+    config = load_config()
+    model, effort = config.claude_eval_model, config.claude_eval_effort
+    command = claude_command(model, effort, "--json-schema", schema, role="eval")
     timeout = backend_timeout_seconds()
     try:
         proc = subprocess.run(
@@ -184,15 +203,28 @@ def claude_runner(prompt: str) -> str:
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=call_env(command),
         )
     except FileNotFoundError as exc:
         raise BackendError("claude CLI not found on PATH") from exc
     except subprocess.TimeoutExpired as exc:
+        record_failed_call("evaluator", model, effort, timeout_stdout(exc))  # spend so far
         raise BackendError(f"claude -p timed out after {int(timeout)}s") from exc
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()[:500]
+        record_failed_call("evaluator", model, effort, proc.stdout)
+        detail = (proc.stderr or envelope_line(proc.stdout or "")).strip()[:500]
         raise BackendError(f"claude -p failed (exit {proc.returncode}): {detail}")
-    return proc.stdout
+    try:
+        envelope = parse_envelope(proc.stdout)
+    except EnvelopeError as exc:
+        record_failed_call("evaluator", model, effort, proc.stdout)
+        raise BackendError(str(exc)) from exc
+    structured_output = envelope.get("structured_output")
+    if not isinstance(structured_output, dict):
+        record_usage("evaluator", model, effort, envelope, outcome="error")
+        raise BackendError("claude -p result missing structured_output object")
+    record_usage("evaluator", model, effort, envelope)
+    return json.dumps(structured_output)
 
 
 #: Production runner per backend; tests inject fakes through ``runner=``.
@@ -240,15 +272,38 @@ identity fields and the verdict are computed by the harness and anything extra y
 is discarded."""
 
 
+#: ``[price tape]`` as a writer may spell it (case, spacing).
+_TAPE_CITATION_RE = re.compile(r"\[\s*price\s+tape\s*\]", re.IGNORECASE)
+_MACRO_CITATION_RULES = """\
+An unreachable URL is a 'minor' flag; a URL that contradicts or does not contain the
+   claim is a 'major' flag; a fabricated-looking source is a 'fabrication' flag."""
+#: Ticker briefs (specs/price-tape.md P3): a right claim behind the wrong page is
+#: minor, and a ``[price tape]`` figure is a valid URL-less citation.
+_TICKER_CITATION_RULES = f"""\
+An unreachable URL is a 'minor' flag. A URL that does not contain the claim is a
+   'minor' flag when you verified the claim itself elsewhere (say so in the issue) and a
+   'major' flag when you could not verify it or found it wrong; a URL that contradicts the
+   claim is a 'major' flag; a fabricated-looking source is a 'fabrication' flag. A close
+   or daily move cited as `{price_tape_module.TAPE_CITATION}` is market data from the collector's verified
+   tape, a valid citation without a URL (never a missing-URL or fabrication flag):
+   check it against the price tape block below when there is one, else by search."""
+
+
 def build_eval_prompt(
-    kind: str, meta: MacroBriefMeta | TickerBriefMeta, brief_text: str
+    kind: str, meta: MacroBriefMeta | TickerBriefMeta, brief_text: str,
+    price_tape: str | None = None,
 ) -> str:
-    """Evaluation prompt: five scored dimensions embedding the brief verbatim."""
+    """Evaluation prompt: five scored dimensions embedding the brief verbatim
+    (ticker briefs: plus the verified price tape, specs/price-tape.md)."""
     date = meta.as_of_date.isoformat()
+    # A writer given a tape is told to cite it (prompts/ticker_deep_search.md);
+    # one without a tape never sees the citation, so it is the evidence.
+    writer_had_tape = bool(_TAPE_CITATION_RE.search(brief_text))
     if kind == "ticker":
         assert isinstance(meta, TickerBriefMeta)
         subject = f"single-ticker research brief for {meta.ticker} (as of {date})"
         coverage_target = f"what moved {meta.ticker} in the 48h before {date}"
+        citation_rules = _TICKER_CITATION_RULES
         consistency_extra = (
             f" For this ticker brief, consistency includes catalyst_score inflation: the "
             f"frontmatter self-reports catalyst_score={meta.catalyst_score}; a "
@@ -259,7 +314,13 @@ def build_eval_prompt(
         session = f", session {meta.session}" if meta.session else ""
         subject = f"daily global macro brief (as of {date}{session})"
         coverage_target = f"what moved global markets in the 48h before {date}"
-        consistency_extra = ""
+        citation_rules = _MACRO_CITATION_RULES
+        consistency_extra = (
+            " For this macro brief, if every Impact line reads 'mixed' and the rationales do not "
+            "say why the opposing forces balance or which one matters most, flag it under "
+            "coverage with severity 'minor': the brief gives a reader no read at all. This flag "
+            "alone must not take any dimension score below 6."
+        )
     return f"""\
 You are an independent accuracy evaluator for a {subject}. You have web search
 enabled: verify claims against independent sources — never by trusting the brief's own
@@ -269,17 +330,43 @@ citations alone. Score the brief on five dimensions, each a 0-10 float:
    searches, not just the brief's own citations.
 2. citation_support — fetch a sample (at least 5, always including the most
    market-moving claims) of cited URLs and verify each supports the claim it anchors.
-   An unreachable URL is a 'minor' flag; a URL that contradicts or does not contain the
-   claim is a 'major' flag; a fabricated-looking source is a 'fabrication' flag.
+   {citation_rules}
 3. coverage — run an independent "{coverage_target}" search; score down for obvious
    misses and list them in notes.
 4. timeliness — is the content actually about the trailing 48h/week as of {date}?
 5. consistency — internal contradictions between sections or Impact lines.{consistency_extra}
 
-{_JSON_INSTRUCTIONS}
+{_tape_section(price_tape, date, writer_had_tape)}{_JSON_INSTRUCTIONS}
 
 --- BRIEF UNDER EVALUATION (verbatim, including frontmatter) ---
 {brief_text}"""
+
+
+def _tape_section(price_tape: str | None, as_of: str = "as-of", writer_had_tape: bool = True) -> str:
+    """The verified closes (before as_of — no look-ahead) as the reference for
+    the brief's session closes and session-over-session moves. The ⚠ coverage
+    rule only binds a brief whose writer had a tape: the collector and the
+    evaluator read market data at different times (a cn session is listed
+    with a NaN close until complete), so the writer may have had none."""
+    if not price_tape:
+        return ""
+    coverage = (
+        "A ⚠\nmove the brief neither explains nor marks 'driver unverified' is a 'major' coverage\nflag."
+        if writer_had_tape else
+        "This brief's\nwriter had no tape: an unexplained ⚠ move is scored as an ordinary coverage miss,\nnot a 'major' flag."
+    )
+    return f"""--- VERIFIED PRICE TAPE (market data; reference, not part of the brief) ---
+{price_tape}
+
+Use this tape for the session closes and session-over-session moves it lists, and
+for price trends across those sessions — do not search for them. Pre-market,
+after-hours, intraday and {as_of}-session moves are not in the tape: check those by
+search as usual. A brief statement that contradicts the tape (wrong close, wrong
+direction, a rebound described as a decline) is a 'major' factual_accuracy flag. {coverage}
+A figure cited as {price_tape_module.TAPE_CITATION} that matches the tape is
+correctly cited.
+
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -376,6 +463,7 @@ def _build_report(
     brief_sha256: str,
     evaluated_at: datetime,
     evaluator_id: str,
+    price_tape: str | None = None,
 ) -> MacroEvalReport | TickerEvalReport:
     """Identity fields come from the brief meta / file content — never from the
     model; the verdict is recomputed via ``compute_verdict`` (R3/R4).
@@ -393,7 +481,9 @@ def _build_report(
     }
     if kind == "ticker":
         assert isinstance(meta, TickerBriefMeta)
-        return TickerEvalReport(ticker=meta.ticker, session=meta.session, **common)
+        return TickerEvalReport(ticker=meta.ticker, session=meta.session,
+                                price_tape_newest=price_tape_module.newest_session(price_tape or ""),
+                                price_tape_sha256=price_tape_module.tape_digest(price_tape or ""), **common)
     if isinstance(meta, LegacyMacroBriefMeta) and meta.session is None:
         return _LegacyMacroEvalReport(**common)
     return MacroEvalReport(session=meta.session, **common)
@@ -500,7 +590,7 @@ def evaluate_brief(
     """Evaluate one brief file; returns the process exit code.
 
     ``backend`` ``None`` resolves from the shared config's ``eval_backend``
-    (env ``TRADINGAGENTS_EVAL_BACKEND``, default ``claude`` per D19); an
+    (env ``TRADINGAGENTS_EVAL_BACKEND``, default ``claude`` per D19/D20); an
     explicit value always wins. The backend picks the production runner and
     the harness-stamped ``evaluator`` identity; an injected ``runner`` (tests)
     replaces only the subprocess boundary.
@@ -515,13 +605,16 @@ def evaluate_brief(
             file=sys.stderr,
         )
         return EXIT_ERROR
-    if backend == config.collect_backend:
+    if backend == config.collect_backend and (
+        backend != "claude" or config.claude_eval_model == config.claude_collect_model
+    ):
         # Evaluator R2 independence: warn loudly, never fail — the run is
-        # still an evaluation, just a same-family one.
+        # still an evaluation, just a same-model one. D20: claude on both
+        # roles stays independent while the pinned models differ.
         print(
-            f"warning: eval backend '{backend}' matches collect_backend — "
-            "collector/evaluator independence (R2) is degraded; keep "
-            "TRADINGAGENTS_EVAL_BACKEND and TRADINGAGENTS_COLLECT_BACKEND apart",
+            f"warning: eval backend '{backend}' matches collect_backend on the "
+            "same model — collector/evaluator independence (R2) is degraded; keep "
+            "the eval and collect backends (or claude models) apart",
             file=sys.stderr,
         )
     evaluator_id = EVALUATOR_IDENTITIES[backend]
@@ -552,7 +645,15 @@ def evaluate_brief(
         )
         return EXIT_OK
 
-    prompt = build_eval_prompt(kind, meta, text)
+    tape = None
+    if kind == "ticker" and isinstance(meta, TickerBriefMeta):
+        tape = price_tape_module.render_tape(meta.ticker, meta.as_of_date, for_writer=False)
+        if tape == price_tape_module.UNAVAILABLE:
+            # No tape: the evaluator checks prices by its own searches, as before.
+            print(f"evaluator: warning: price tape unavailable for {meta.ticker} — "
+                  "price statements checked by search only", file=sys.stderr)
+            tape = None
+    prompt = build_eval_prompt(kind, meta, text, price_tape=tape)
     try:
         judgment = _run_judgment(runner, prompt)
     except BackendError as exc:
@@ -560,7 +661,7 @@ def evaluate_brief(
         return EXIT_BACKEND_FAILURE
 
     now = datetime.now(timezone.utc)
-    report = _build_report(kind, meta, judgment, brief_sha256, now, evaluator_id)
+    report = _build_report(kind, meta, judgment, brief_sha256, now, evaluator_id, price_tape=tape)
     payload = report.model_dump(mode="json")
     if payload.get("session") is None:
         payload.pop("session", None)  # legacy v1 briefs carry no session anywhere
@@ -610,6 +711,68 @@ def _batch_catalyst_score(text: str) -> float | None:
     return float(meta.catalyst_score)
 
 
+def _post_catalyst_check(
+    config: PipelineConfig, session: str, day: date
+) -> Callable[[str, Path, str, float], bool]:
+    """``(ticker, brief path, brief text, score) -> due``: will step 6 run this
+    below-threshold opportunity brief as a post-catalyst follow-up
+    (specs/analysis-runner.md "Trigger rules")? The runner's own predicate,
+    window parsing and ledger reader answer, so the two scopes cannot drift.
+
+    Only the follow-up's own setting is read (a bad value of another runner
+    setting is the runner's to report) and the ledger at most once, on first
+    need. An unusable setting or history warns and answers no: the eval then
+    stays ``missing``, which the runner's state table keeps from executing by
+    default, and the other briefs are evaluated as usual.
+    """
+    from pipeline import analysis_runner as runner_rules
+
+    raw = (os.environ.get(runner_rules.POST_CATALYST_SESSIONS_ENV) or "").strip()
+    try:
+        settings = runner_rules.RunnerSettings(post_catalyst_sessions=int(raw or 0))
+    except ValueError as exc:
+        print(
+            f"evaluator: warning: {runner_rules.POST_CATALYST_SESSIONS_ENV} unusable ({exc}) — "
+            "post-catalyst follow-up briefs not evaluated",
+            file=sys.stderr,
+        )
+        settings = runner_rules.RunnerSettings()
+    rows: list[dict] | None = None
+
+    def due(ticker: str, path: Path, text: str, score: float) -> bool:
+        nonlocal rows
+        if settings.post_catalyst_sessions <= 0:
+            return False
+        try:
+            if rows is None:
+                rows = []  # a failed read is not retried for the next ticker
+                rows = runner_rules.read_decision_rows(config.ledger_dir)
+            window = (split_frontmatter(text)[0] or {}).get("catalyst_window")
+            info = runner_rules.BriefInfo(
+                "missing",  # its eval is what this step is about to write
+                catalyst_score=score,
+                abs_path=str(path),
+                brief_date=day,
+                catalyst_window_end=runner_rules.catalyst_window_end(window),
+            )
+            return runner_rules.post_catalyst_due(
+                ticker, info, session=session, slot_date=day, settings=settings,
+                decision_rows=rows,
+                window_end_of=lambda row: runner_rules.recorded_window_end(
+                    config.ticker_brief_dir, row
+                ),
+            ) is not None
+        except Exception as exc:  # noqa: BLE001 — bad history never costs the other briefs
+            print(
+                f"evaluator: warning: post-catalyst check failed for {ticker} "
+                f"({type(exc).__name__}) — treated as below threshold",
+                file=sys.stderr,
+            )
+            return False
+
+    return due
+
+
 def batch_tickers(
     session: str,
     *,
@@ -617,13 +780,20 @@ def batch_tickers(
     force: bool = False,
     backend: str | None = None,
     runner: Runner | None = None,
+    funnel: FunnelEvents | None = None,
+    macro_eval_fail: bool = False,
 ) -> int:
     """Orchestrator step 5: evaluate the day's ticker briefs per the quota
     policy — every collected core brief, plus every opportunity brief whose
-    ``catalyst_score`` ≥ the analysis trigger threshold (those are about to
-    influence — and possibly execute — a run). Per-brief isolation: one
+    ``catalyst_score`` ≥ the analysis trigger threshold or that step 6 follows
+    up below it after its catalyst (those are about to influence — and
+    possibly execute — a run). Per-brief isolation: one
     failure never aborts the rest; the final stdout line is a JSON summary
     for the orchestrator's outcome mapper.
+
+    ``macro_eval_fail`` (specs/llm-cost.md R13): the slot's macro eval
+    failed, so step 6 runs every job feeds-only — the same scope is recorded
+    ``macro-eval-fail`` in the funnel and no backend is called.
     """
     from concurrent.futures import ThreadPoolExecutor
 
@@ -654,50 +824,106 @@ def batch_tickers(
         opportunity = [
             entry.ticker for entry in result.pool.opportunity if entry.ticker not in set(core)
         ]
+    if session not in core_analysis_sessions():
+        # specs/llm-cost.md R8: core briefs of a catalyst-only session are
+        # neither collected nor evaluated.
+        core = []
 
+    events = funnel or FunnelEvents(config.state_dir, session, day, "ticker_evaluators")
     jobs: list[Path] = []
+    #: brief path -> (ticker, layer) for the funnel events
+    job_tickers: dict[Path, tuple[str, str]] = {}
     absent = 0
     below_threshold = 0
+    #: Jobs below the threshold that step 6 runs as post-catalyst follow-ups.
+    follow_ups: set[Path] = set()
+    follow_up_due = _post_catalyst_check(config, session, day)
     brief_root = Path(config.ticker_brief_dir)
     for ticker in core:
         path = brief_root / ticker / f"{day.isoformat()}.md"
         if path.is_file():
             jobs.append(path)
+            job_tickers[path] = (ticker, "core")
         else:
             absent += 1
+            events.emit("evaluate", ticker, "info", "skipped-absent", "no brief to evaluate")
     for ticker in opportunity:
         path = brief_root / ticker / f"{day.isoformat()}.md"
         if not path.is_file():
             absent += 1
+            events.emit("evaluate", ticker, "excluded", "skipped-absent", "no brief to evaluate")
             continue
-        score = _batch_catalyst_score(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        score = _batch_catalyst_score(text)
         if score is not None and score < threshold:
-            below_threshold += 1
-            continue
+            if not follow_up_due(ticker, path, text, score):
+                below_threshold += 1
+                events.emit(
+                    "evaluate", ticker, "excluded", "skipped-below-threshold",
+                    f"brief catalyst_score {score:g} < trigger {threshold:g}",
+                    score=score, threshold=threshold,
+                )
+                continue
+            follow_ups.add(path)
         jobs.append(path)
+        job_tickers[path] = (ticker, "opportunity")
+
+    def phase(path: Path) -> str:
+        return " (post-catalyst follow-up)" if path in follow_ups else ""
 
     counts = {"ok": 0, "refused": 0, "backend_failed": 0, "errors": 0}
     verdicts: dict[str, int] = {}
+    if macro_eval_fail:
+        for path in jobs:
+            events.emit(
+                "evaluate", job_tickers[path][0], "info", "macro-eval-fail",
+                f"not evaluated — macro eval fail, step 6 runs it feeds-only{phase(path)}",
+            )
+        print(json.dumps({
+            "entrypoint": "batch_tickers", "date": day.isoformat(), "session": session,
+            "requested": len(jobs), "absent": absent, "below_threshold": below_threshold,
+            "post_catalyst": len(follow_ups), **counts, "verdicts": verdicts, "macro_eval_fail": True,
+        }))
+        return EXIT_OK
 
     def _evaluate(path: Path) -> None:
         rc = evaluate_brief(path, force=force, backend=backend, runner=runner)
+        ticker, layer = job_tickers[path]
         if rc == EXIT_OK:
             counts["ok"] += 1
+            flagged = None
             try:
-                verdict = str(
-                    json.loads(eval_path_for(path).read_text(encoding="utf-8")).get(
-                        "verdict", "unknown"
-                    )
-                )
-            except (OSError, ValueError):
+                payload = json.loads(eval_path_for(path).read_text(encoding="utf-8"))
+                verdict = str(payload.get("verdict", "unknown"))
+                flagged = len(payload.get("flagged_claims") or [])
+            except (OSError, ValueError, AttributeError):
                 verdict = "unknown"
             verdicts[verdict] = verdicts.get(verdict, 0) + 1
-        elif rc == EXIT_REFUSED:
+            if verdict in ("pass", "warn"):
+                events.emit(
+                    "evaluate", ticker, "passed", verdict, f"eval {verdict}{phase(path)}",
+                    flagged_claims=flagged,
+                )
+            elif verdict == "fail":
+                # Core still runs (brief withheld); an opportunity stops here.
+                events.emit(
+                    "evaluate", ticker, "info" if layer == "core" else "excluded", "fail",
+                    "eval fail" + (" — brief withheld" if layer == "core" else phase(path)),
+                    flagged_claims=flagged,
+                )
+            else:
+                events.emit("evaluate", ticker, "info", "eval-error", f"eval verdict unreadable{phase(path)}")
+            return
+        if rc == EXIT_REFUSED:
             counts["refused"] += 1
+            why = "refused"
         elif rc == EXIT_BACKEND_FAILURE:
             counts["backend_failed"] += 1
+            why = "backend failed"
         else:
             counts["errors"] += 1
+            why = f"exit {rc}"
+        events.emit("evaluate", ticker, "info", "eval-error", f"evaluation {why}{phase(path)}")
 
     if jobs:
         with ThreadPoolExecutor(max_workers=min(TICKER_EVAL_CONCURRENCY, len(jobs))) as pool:
@@ -717,6 +943,7 @@ def batch_tickers(
                 "requested": len(jobs),
                 "absent": absent,
                 "below_threshold": below_threshold,
+                "post_catalyst": len(follow_ups),
                 **counts,
                 "verdicts": verdicts,
             }
@@ -744,7 +971,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--batch-tickers",
         action="store_true",
         help="orchestrator step 5: evaluate the day's ticker briefs (core ∪ "
-        "would-trigger opportunity) for --session/--date",
+        "would-trigger or followed-up opportunity) for --session/--date",
     )
     parser.add_argument("--session", choices=("cn", "us"), help="session for --batch-tickers")
     parser.add_argument("--date", help="YYYY-MM-DD for --batch-tickers (default: session today)")
@@ -752,13 +979,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--backend",
         choices=tuple(EVALUATOR_IDENTITIES),
         default=None,
-        help="evaluation backend (default: config eval_backend — claude per D19, "
+        help="evaluation backend (default: config eval_backend — claude per D20, "
         "env TRADINGAGENTS_EVAL_BACKEND)",
     )
     parser.add_argument(
         "--force",
         action="store_true",
         help="re-evaluate even when the existing eval matches the brief hash",
+    )
+    parser.add_argument(
+        "--macro-eval-fail",
+        action="store_true",
+        help="with --batch-tickers: the slot's macro eval failed — record the scope "
+        "as macro-eval-fail, evaluate nothing (specs/llm-cost.md R13)",
     )
     return parser
 
@@ -781,7 +1014,10 @@ def main(
             force=args.force,
             backend=args.backend,
             runner=runner,
+            macro_eval_fail=args.macro_eval_fail,
         )
+    if args.macro_eval_fail:
+        parser.error("--macro-eval-fail requires --batch-tickers")
     if args.brief is None:
         parser.error("a brief path is required (or use --batch-tickers)")
     return evaluate_brief(

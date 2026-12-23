@@ -1,6 +1,8 @@
 """Shared pytest fixtures that prevent CI hangs when API keys are absent."""
 
 import os
+import sys
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -38,20 +40,102 @@ _API_KEY_ENV_VARS = (
 
 
 @pytest.fixture(autouse=True)
+def _offline_price_tape(monkeypatch):
+    """Tests are offline: the price tape never reaches yfinance (a test that
+    needs a tape injects its own fetch)."""
+    from pipeline import price_tape
+
+    def offline(ticker):
+        raise RuntimeError("price tape is offline in tests")
+
+    monkeypatch.setattr(price_tape, "fetch_daily_closes", offline)
+
+
+@pytest.fixture(autouse=True)
+def _offline_alpaca_bars(monkeypatch):
+    """Tests are offline: Alpaca's bars API is never reached, by the OHLCV
+    fallback or the daily review's SPY read (the developer's .env keys
+    survive the strip below; a test that needs bars injects its own client)."""
+    from tradingagents.dataflows import alpaca_bars
+
+    def offline(*args, **kwargs):
+        raise RuntimeError("Alpaca bars are offline in tests")
+
+    monkeypatch.setattr(alpaca_bars, "_bars_client", offline)
+
+
+@pytest.fixture(autouse=True)
+def _offline_news_feed(monkeypatch):
+    """Tests are offline: the US news feed never reaches Alpaca or EDGAR (a
+    test that needs a feed injects its own fetches)."""
+    from pipeline import news_feed
+
+    def offline(*args, **kwargs):
+        raise RuntimeError("news feed is offline in tests")
+
+    monkeypatch.setattr(news_feed, "_news_client", offline)
+    monkeypatch.setattr(news_feed, "_http_get", offline)
+    monkeypatch.delenv(news_feed.FEED_ENV, raising=False)
+    monkeypatch.setattr(news_feed, "_down_until", {})  # outage pauses never leak between tests
+    monkeypatch.setattr(news_feed, "_cik_retry_at", 0.0)
+
+
+@pytest.fixture(autouse=True)
+def _offline_earnings_calendar(monkeypatch):
+    """Tests are offline: the earnings discovery's yfinance calendar is never
+    reached (its SEC and Alpaca reads use the seams guarded above)."""
+    from pipeline import earnings_discovery
+
+    def offline(*args, **kwargs):
+        raise RuntimeError("earnings calendar is offline in tests")
+
+    monkeypatch.setattr(earnings_discovery, "_calendar_page", offline)
+
+
+@pytest.fixture(autouse=True)
+def _offline_digest_summaries(monkeypatch):
+    """Tests are offline: the research digest's summary call never runs a
+    model (a test that needs summaries injects its own ``_run_summary``)."""
+    from pipeline import research_digest
+
+    monkeypatch.setattr(research_digest, "REAL_RUN_SUMMARY", research_digest._run_summary, raising=False)
+
+    def offline(prompt):
+        raise RuntimeError("digest summaries are offline in tests")
+
+    monkeypatch.setattr(research_digest, "_run_summary", offline)
+
+    def no_closes(ticker, start=None):
+        raise RuntimeError("digest price reads are offline in tests")
+
+    def no_fills(since):
+        raise RuntimeError("digest fill reads are offline in tests")
+
+    monkeypatch.setattr(research_digest, "_daily_closes", no_closes)
+    monkeypatch.setattr(research_digest, "_fills", no_fills)
+
+
+@pytest.fixture(autouse=True)
+def _offline_influencer_calls(monkeypatch):
+    """Tests are offline: no YouTube feed read, no extraction model call
+    (a test that needs them injects its own fetch/runner)."""
+    from pipeline import influencer_calls
+
+    monkeypatch.setattr(influencer_calls, "REAL_RUN_EXTRACT", influencer_calls._run_extract, raising=False)
+
+    def offline(*a, **k):
+        raise RuntimeError("influencer calls are offline in tests")
+
+    monkeypatch.setattr(influencer_calls, "_fetch", offline)
+    monkeypatch.setattr(influencer_calls, "_run_extract", offline)
+
+
+@pytest.fixture(autouse=True)
 def _dummy_api_keys(monkeypatch):
     for env_var in _API_KEY_ENV_VARS:
         # `or` not a .get default: an env var present but empty (e.g. a key left
         # blank in a .env copied from .env.example) must still get the placeholder.
         monkeypatch.setenv(env_var, os.environ.get(env_var) or "placeholder")
-
-
-@pytest.fixture(autouse=True)
-def _isolate_pipeline_backends(monkeypatch):
-    """Strip the D19 backend-role env overrides so every test sees the shipped
-    defaults (collect=codex, eval=claude) unless it sets them explicitly —
-    ambient developer environments must not skew backend-resolution tests."""
-    for env_var in ("TRADINGAGENTS_COLLECT_BACKEND", "TRADINGAGENTS_EVAL_BACKEND"):
-        monkeypatch.delenv(env_var, raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -94,3 +178,110 @@ def _hermetic_tradingagents_env(monkeypatch):
         if key.startswith("TRADINGAGENTS_"):
             monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("TRADINGAGENTS_SKIP_DOTENV", "1")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_claude_usage_log(_hermetic_tradingagents_env, monkeypatch, tmp_path):
+    """Route the D20 claude usage log to a per-test temp file. It requests the
+    env strip above so the redirect is always set after it: autouse fixtures
+    carry no ordering guarantee between themselves, and the strip would remove
+    the redirect. The HOME sandbox below is the second line of defence."""
+    monkeypatch.setenv("TRADINGAGENTS_CLAUDE_USAGE_LOG", str(tmp_path / "claude_usage.jsonl"))
+
+
+@pytest.fixture(autouse=True)
+def _no_desktop_notifications(monkeypatch):
+    """A Notifier built without an injected runner would really run osascript
+    (macOS) or pop a Windows toast (WSL). Tests that care inject their own
+    runner; every other one gets a runner that delivers nothing."""
+    from pipeline import orchestrator
+
+    monkeypatch.setattr(orchestrator, "default_osascript_runner", lambda argv: 0)
+
+
+# The developer's real review archive (claude_review's default report dir),
+# resolved at import, before any fixture can sandbox HOME. By 2026-10-14 tests
+# that omitted report_dir had filed 500+ fake runs/bbbb… records there.
+_PRODUCTION_VERIFICATION_DIR = Path(
+    os.path.realpath(Path.home() / ".tradingagents" / "verification")
+)
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
+# Mutating audit event -> (path arg, its dir_fd arg or None) pairs to check.
+# For links only the new name is a write; the source may lie anywhere.
+_MUTATED_PATHS = {
+    "os.mkdir": ((0, 2),), "os.rmdir": ((0, 1),), "os.remove": ((0, 1),),
+    "os.rename": ((0, 2), (1, 3)), "os.link": ((1, 3),), "os.symlink": ((1, 2),),
+    "os.utime": ((0, 3),), "os.chmod": ((0, 2),), "os.chown": ((0, 3),),
+    "os.chflags": ((0, None),), "os.truncate": ((0, None),),
+    "shutil.rmtree": ((0, 1),),
+}
+_blocked_writes: list[str] = []
+
+
+def _block_production_verification_writes(event, args):
+    """Audit hook: refuse writes this process aims at the real archive.
+
+    Defense in depth behind ``_sandbox_home`` that also covers paths captured
+    before the sandbox existed. It is process-local on purpose: a before/after
+    snapshot of the archive would blame the suite for concurrent real reviews
+    writing there (Layer 1 runs this suite inside those reviews). Not covered:
+    sqlite files, names relative to a directory fd, and child processes (they
+    inherit the sandboxed HOME)."""
+    if event == "open":
+        if not args[2] & _WRITE_FLAGS:
+            return
+        targets = ((args[0], None),)
+    elif event in _MUTATED_PATHS:
+        # An event without its dir_fd argument (shutil.rmtree before Python
+        # 3.11 audits only the path) is checked like any cwd-relative path.
+        targets = [
+            (args[path], None if dir_fd is None or dir_fd >= len(args) else args[dir_fd])
+            for path, dir_fd in _MUTATED_PATHS[event]
+        ]
+    else:
+        return
+    for candidate, dir_fd in targets:
+        # fd-based rmtree audits bare names relative to dir_fd, not the cwd.
+        if dir_fd not in (None, -1) or not isinstance(candidate, (str, bytes, os.PathLike)):
+            continue
+        try:
+            path = Path(os.fsdecode(os.path.realpath(candidate)))
+        except (OSError, ValueError):  # e.g. a deleted cwd; the call itself reports it
+            continue
+        if path.is_relative_to(_PRODUCTION_VERIFICATION_DIR):
+            _blocked_writes.append(f"{event} {path}")
+            raise PermissionError(f"tests must not write the real archive: {path}")
+
+
+sys.addaudithook(_block_production_verification_writes)
+
+
+@pytest.fixture(scope="session")
+def production_verification_dir():
+    return _PRODUCTION_VERIFICATION_DIR
+
+
+@pytest.fixture(autouse=True)
+def _sandbox_home(monkeypatch, tmp_path_factory):
+    """Point ``~`` at a fresh per-test directory, so defaults resolved at call
+    time, such as claude_review's ``~/.tradingagents/verification``, land there
+    instead of in the developer's real home (values computed at import keep the
+    real home); the shipped defaults stay untouched. Fails the test if the
+    audit guard had to block a write to the real archive."""
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+    yield
+    blocked = list(_blocked_writes)
+    _blocked_writes.clear()
+    if blocked:
+        pytest.fail(
+            "test wrote to the real verification archive:\n" + "\n".join(blocked),
+            pytrace=False,
+        )
+
+
+@pytest.fixture
+def blocked_production_writes(_sandbox_home):
+    """The guard's log, for tests of the guard itself: what they provoke on
+    purpose is dropped before ``_sandbox_home`` checks for leaks."""
+    yield _blocked_writes
+    _blocked_writes.clear()

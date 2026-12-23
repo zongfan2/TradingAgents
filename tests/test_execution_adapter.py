@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import sys
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -86,6 +87,7 @@ def write_decision(
     ticker_v="pass",
     session="us",
     date_iso=DATE_ISO,
+    ticker_brief=None,
 ):
     """Append one contract-shaped decisions.jsonl row."""
     action = None if plan is None else plan["action"]
@@ -101,7 +103,7 @@ def write_decision(
         "catalyst_score": None,
         "macro_eval_verdict": macro,
         "ticker_eval_verdict": ticker_v,
-        "inputs": {"macro_brief": None, "ticker_brief": None, "pool": None, "config_digest": "d"},
+        "inputs": {"macro_brief": None, "ticker_brief": ticker_brief, "pool": None, "config_digest": "d"},
         "decided_at": "2026-08-07T13:00:00Z",
         "decision": decision or (action or "HOLD"),
         "plan": plan,
@@ -233,6 +235,7 @@ class FakeBroker:
         equity=100_000.0,
         buying_power=200_000.0,
         trading_day=True,
+        holidays=(),
         now=NOW,
         quotes=None,
         assets=None,
@@ -246,6 +249,7 @@ class FakeBroker:
         self.equity = equity
         self.buying_power = buying_power
         self.trading_day = trading_day
+        self.holidays = set(holidays)
         self.now = now
         self.quotes = dict(quotes or {})
         self.assets = dict(assets or {})
@@ -257,6 +261,7 @@ class FakeBroker:
         self.submit_hook = None
         self.calls: list[str] = []
         self.client_queries: list[str] = []
+        self.leg_queries: list[str] = []
         self.submitted: list[ea.OrderSpec] = []
         self.canceled: list[str] = []
 
@@ -276,6 +281,12 @@ class FakeBroker:
     def get_calendar_today(self):
         self._touch("get_calendar_today")
         return ea.CalendarDay(date=self.now.date()) if self.trading_day else None
+
+    def get_trading_days(self, start, end):
+        """Weekdays in [start, end] minus ``holidays`` — the broker calendar."""
+        self._touch("get_trading_days")
+        days = (start + timedelta(days=n) for n in range((end - start).days + 1))
+        return [d for d in days if d.weekday() < 5 and d not in self.holidays]
 
     def get_asset(self, ticker):
         self._touch("get_asset")
@@ -297,6 +308,15 @@ class FakeBroker:
         self._touch("get_order_by_client_id")
         self.client_queries.append(client_order_id)
         return self.broker_orders.get(client_order_id)
+
+    def get_order_legs(self, order_id):
+        """The nested parent's legs (``broker_order(..., legs=...)``)."""
+        self._touch("get_order_legs")
+        self.leg_queries.append(order_id)
+        for order in self.broker_orders.values():
+            if order.order_id == order_id:
+                return order.legs
+        return ()
 
     def submit_order(self, spec):
         self._touch("submit_order")
@@ -422,6 +442,10 @@ def test_s2_default_disabled_appends_dry_run_rows(tmp_path):
     )
     assert row["tif"] == "gtc"
     assert summary["dry_run"] == 1 and summary["submitted"] == 0 and summary["live"] is False
+    # R4: one digest entry per non-intent row, for the Lark summary.
+    assert summary["orders"] == [
+        {key: row[key] for key in ea.DIGEST_KEYS}
+    ]
 
 
 @pytest.mark.unit
@@ -449,6 +473,10 @@ def test_s2_enabled_submits_live_gtc_bracket(tmp_path):
     ]
     assert rows[1]["broker_status"] == "accepted"
     assert summary["submitted"] == 1 and summary["dry_run"] == 0
+    # The intent row is not part of the digest; its outcome row is.
+    assert [(o["kind"], o["broker_status"]) for o in summary["orders"]] == [
+        ("submitted", "accepted")
+    ]
 
 
 @pytest.mark.unit
@@ -888,6 +916,9 @@ def test_s6_live_submissions_per_slot_cap(tmp_path):
     rows = read_orders(config)
     assert (rows[-1]["ticker"], rows[-1]["reason"]) == ("NVDA", "max-orders-per-slot")
     assert summary["submitted"] == 1 and summary["skipped"] == 1
+    assert [(o["ticker"], o["kind"], o["reason"]) for o in summary["orders"]] == [
+        ("AAPL", "submitted", None), ("NVDA", "skip", "max-orders-per-slot"),
+    ]
 
     # Prior live submissions recorded in the ledger count against the budget
     # too (a recovery rerun cannot double the slot's order budget).
@@ -1075,6 +1106,64 @@ def test_s8_stale_quote_skips_and_fresh_quote_passes(tmp_path):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("plan", [BUY_PLAN, SELL_PLAN], ids=["buy", "sell"])
+@pytest.mark.parametrize("ahead", [timedelta(microseconds=1), timedelta(minutes=5)])
+def test_s8_future_quote_blocks_submit_without_canceling_protection(tmp_path, plan, ahead):
+    config = make_config(tmp_path)
+    write_decision(config, plan=plan)
+    stop_order = broker_order("protective-stop", side="sell", stop=90.0)
+    broker = FakeBroker(
+        quotes={"NVDA": ea.Quote(bid=99.5, ask=100.0, timestamp=NOW + ahead)},
+        positions=[position(qty=50)] if plan["action"] == "SELL" else [],
+        open_orders=[stop_order] if plan["action"] == "SELL" else [],
+    )
+    submit_slot(config, broker, settings=live_settings())
+    assert [(r["kind"], r["reason"]) for r in read_orders(config)] == [("skip", "guard-unavailable")]
+    assert broker.submitted == []
+    assert broker.canceled == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("age_seconds,reason", [(0, None), (900, None), (900.000001, "stale-quote")])
+def test_s8_quote_age_inclusive_boundaries(tmp_path, age_seconds, reason):
+    config = make_config(tmp_path)
+    write_decision(config)
+    broker = FakeBroker(quotes={"NVDA": ea.Quote(
+        bid=99.5, ask=100.0, timestamp=NOW - timedelta(seconds=age_seconds))})
+    submit_slot(config, broker, settings=live_settings())
+    if reason is None:
+        assert [spec.ticker for spec in broker.submitted] == ["NVDA"]
+    else:
+        assert broker.submitted == []
+        assert read_orders(config)[-1]["reason"] == reason
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("timestamp", [
+    NOW.astimezone(timezone(timedelta(hours=-4))),
+    NOW.replace(tzinfo=None),
+])
+def test_s8_equivalent_quote_time_is_not_future(tmp_path, timestamp):
+    config = make_config(tmp_path)
+    write_decision(config)
+    broker = FakeBroker(quotes={"NVDA": ea.Quote(bid=99.5, ask=100.0, timestamp=timestamp)})
+    submit_slot(config, broker, settings=live_settings())
+    assert [spec.ticker for spec in broker.submitted] == ["NVDA"]
+
+
+@pytest.mark.unit
+def test_s8_quote_after_slot_start_but_before_check_is_fresh(tmp_path):
+    config = make_config(tmp_path)
+    write_decision(config, ticker="AAPL")
+    write_decision(config, ticker="NVDA")
+    broker = FakeBroker(quotes={"NVDA": ea.Quote(
+        bid=99.5, ask=100.0, timestamp=NOW + timedelta(minutes=1))})
+    broker.submit_hook = lambda spec: setattr(broker, "now", NOW + timedelta(minutes=2))
+    submit_slot(config, broker, settings=live_settings())
+    assert [spec.ticker for spec in broker.submitted] == ["AAPL", "NVDA"]
+
+
+@pytest.mark.unit
 def test_s8_quote_age_measured_at_check_time_not_slot_start(tmp_path):
     """The quote-age guard is the operational halt proxy: as the queue drags,
     staleness must be measured against the clock at the moment of the check
@@ -1160,6 +1249,28 @@ def test_s9_addon_pyramid_up_violation(tmp_path):
     broker = addon_scenario(config, fill_price=101.0)
     submit_slot(config, broker, settings=live_settings())
     assert read_orders(config)[-1]["reason"] == "pyramid-up-only"
+    assert broker.submitted == []
+
+
+@pytest.mark.unit
+def test_s9_addon_spacing_counts_holidays_out(tmp_path):
+    """Monday 08-03 → Friday 08-07 is 4 weekdays, but with two holidays in
+    between only 2 broker sessions < 3 — the weekday count would have passed."""
+    config = make_config(tmp_path)
+    broker = addon_scenario(config)
+    broker.holidays = {date(2026, 8, 4), date(2026, 8, 5)}
+    submit_slot(config, broker, settings=live_settings())
+    assert read_orders(config)[-1]["reason"] == "add-spacing"
+    assert broker.submitted == []
+
+
+@pytest.mark.unit
+def test_s9_addon_spacing_fails_closed_without_calendar(tmp_path):
+    config = make_config(tmp_path)
+    broker = addon_scenario(config)
+    broker.errors.add("get_trading_days")
+    submit_slot(config, broker, settings=live_settings())
+    assert read_orders(config)[-1]["reason"] == "add-spacing"
     assert broker.submitted == []
 
 
@@ -1331,12 +1442,39 @@ def test_sell_cancel_failure_fails_closed_without_a_close(tmp_path):
 
 
 @pytest.mark.unit
-def test_trading_days_since_weekday_arithmetic():
+def test_trading_days_since_counts_broker_sessions():
     friday, monday = date(2026, 8, 7), date(2026, 8, 3)
-    assert ea.trading_days_since(monday, friday) == 4  # Tue..Fri
-    assert ea.trading_days_since(date(2026, 8, 6), friday) == 1
-    assert ea.trading_days_since(friday, friday) == 0
-    assert ea.trading_days_since(friday, date(2026, 8, 10)) == 1  # Fri → Mon
+    broker = FakeBroker()
+    assert ea.trading_days_since(broker, monday, friday) == 4  # Tue..Fri
+    assert ea.trading_days_since(broker, date(2026, 8, 6), friday) == 1
+    assert ea.trading_days_since(broker, friday, friday) == 0
+    assert ea.trading_days_since(broker, friday, date(2026, 8, 10)) == 1  # Fri → Mon
+    # Thanksgiving 2026-11-26: Wed → Fri is one session, not two.
+    thanksgiving = FakeBroker(holidays={date(2026, 11, 26)})
+    assert ea.trading_days_since(thanksgiving, date(2026, 11, 25), date(2026, 11, 27)) == 1
+    # A window holding only a holiday is a true zero, not "calendar empty".
+    assert ea.trading_days_since(thanksgiving, date(2026, 11, 25), date(2026, 11, 26)) == 0
+    with pytest.raises(ea.BrokerError):
+        ea.trading_days_since(FakeBroker(holidays=thanksgiving.holidays | {
+            date(2026, 11, 25) + timedelta(days=n) for n in range(30)
+        }), date(2026, 11, 25), date(2026, 11, 27))
+
+
+@pytest.mark.unit
+def test_weekdays_since_fallback_arithmetic():
+    friday, monday = date(2026, 8, 7), date(2026, 8, 3)
+    assert ea.weekdays_since(monday, friday) == 4
+    assert ea.weekdays_since(friday, friday) == 0
+    assert ea.weekdays_since(friday, date(2026, 8, 10)) == 1
+
+
+@pytest.mark.unit
+def test_next_session_after_skips_weekends_and_holidays():
+    broker = FakeBroker(holidays={date(2026, 11, 26)})
+    assert ea.next_session_after(broker, date(2026, 11, 25)) == date(2026, 11, 27)
+    assert ea.next_session_after(broker, date(2026, 8, 7)) == date(2026, 8, 10)
+    closed = FakeBroker(holidays={date(2026, 8, 7) + timedelta(days=n) for n in range(15)})
+    assert ea.next_session_after(closed, date(2026, 8, 7)) is None
 
 
 # ---------------------------------------------------------------------------
@@ -1360,6 +1498,12 @@ def test_refresh_appends_rows_for_non_terminal_orders_only(tmp_path):
         run_id="2026-08-05-us-MSFT-brief-1", written_at="2026-08-05T14:00:00Z",
         broker_status="filled", filled_qty=10, filled_avg_price=99.0,
     )
+    for leg, status, filled in (("target", "filled", 10), ("stop", "canceled", 0)):  # its exits, recorded
+        append_order_row(
+            config, ticker="MSFT", client_order_id=f"{done_cid}-{leg}", kind="refresh", order_kind=None,
+            run_id="2026-08-05-us-MSFT-brief-1", written_at="2026-08-06T15:00:00Z",
+            broker_status=status, filled_qty=filled, filled_avg_price=109.0 if filled else None,
+        )
     broker = FakeBroker(
         broker_orders={
             live_cid: broker_order(
@@ -1378,6 +1522,249 @@ def test_refresh_appends_rows_for_non_terminal_orders_only(tmp_path):
     )
     assert summary["refreshed"] == 1
     assert broker.submitted == []  # refresh never submits new entries
+
+
+def leg_order(oid, *, leg, status, filled=0.0, favg=None, qty=10.0):
+    """A bracket leg as the nested parent shows it (the broker mints its id)."""
+    return broker_order(
+        f"broker-{oid}", side="sell", qty=qty, limit=None if leg == "stop" else 120.0,
+        stop=90.0 if leg == "stop" else None, status=status, filled=filled, favg=favg, oid=oid,
+    )
+
+
+def filled_entry_broker(cid, legs, **kwargs):
+    return FakeBroker(
+        broker_orders={cid: broker_order(cid, status="filled", filled=10, favg=100.0, oid="oid-parent",
+                                         legs=legs)},
+        **kwargs,
+    )
+
+
+def leg_rows(config):
+    return [r for r in read_orders(config) if r["client_order_id"].endswith(("-stop", "-target"))]
+
+
+@pytest.mark.unit
+def test_refresh_records_a_filled_entrys_bracket_exit_once(tmp_path):
+    """The take-profit leg filled at the broker: refresh records both legs
+    under the entry's leg ids, and an entry whose legs are all terminal is
+    never queried again."""
+    config = make_config(tmp_path)
+    seed_entry_fill(config, "NVDA", "2026-08-05", 100.0, qty=10)
+    cid = "2026-08-05-us-NVDA-entry"
+    broker = filled_entry_broker(cid, [
+        leg_order("oid-tp", leg="target", status="filled", filled=10, favg=120.05),
+        leg_order("oid-sl", leg="stop", status="canceled"),
+    ])
+    summary = refresh(config, broker)
+    rows = leg_rows(config)
+    assert [(r["client_order_id"], r["broker_status"], r["filled_qty"], r["filled_avg_price"]) for r in rows] == [
+        (f"{cid}-stop", "canceled", 0.0, None),
+        (f"{cid}-target", "filled", 10.0, 120.05),
+    ]
+    assert {(r["kind"], r["run_id"], r["ticker"], r["order_kind"], r["dry_run"]) for r in rows} == {
+        ("refresh", "2026-08-05-us-NVDA-brief-1", "NVDA", None, False)}
+    assert (rows[0]["stop_price"], rows[1]["limit_price"]) == (90.0, 120.0)
+    assert broker.client_queries == [cid] and broker.leg_queries == ["oid-parent"]
+    assert summary["refreshed"] == 2 and summary["errors"] == 0
+    again = filled_entry_broker(cid, [])
+    refresh(config, again)
+    assert again.client_queries == [] and again.leg_queries == []  # settled: not queried
+    assert len(leg_rows(config)) == 2
+
+
+@pytest.mark.unit
+def test_refresh_appends_a_leg_row_only_when_the_leg_changes(tmp_path):
+    config = make_config(tmp_path)
+    seed_entry_fill(config, "NVDA", "2026-08-05", 100.0, qty=10)
+    cid = "2026-08-05-us-NVDA-entry"
+    open_legs = [leg_order("oid-tp", leg="target", status="new"), leg_order("oid-sl", leg="stop", status="held")]
+    refresh(config, filled_entry_broker(cid, open_legs))
+    assert [r["broker_status"] for r in leg_rows(config)] == ["held", "new"]
+    unchanged = filled_entry_broker(cid, open_legs)
+    summary = refresh(config, unchanged)
+    assert unchanged.leg_queries == ["oid-parent"]  # still open: polled
+    assert len(leg_rows(config)) == 2 and summary["refreshed"] == 0
+    stopped = [leg_order("oid-tp", leg="target", status="canceled"),
+               leg_order("oid-sl", leg="stop", status="filled", filled=10, favg=89.9)]
+    refresh(config, filled_entry_broker(cid, stopped))
+    assert [(r["client_order_id"], r["broker_status"]) for r in leg_rows(config)[2:]] == [
+        (f"{cid}-stop", "filled"), (f"{cid}-target", "canceled")]
+    done = filled_entry_broker(cid, stopped)
+    refresh(config, done)
+    assert done.leg_queries == []
+
+
+@pytest.mark.unit
+def test_refresh_never_polls_legs_of_an_unfilled_or_dry_run_entry(tmp_path):
+    config = make_config(tmp_path)
+    live_cid = f"{DATE_ISO}-us-NVDA-entry"
+    append_order_row(config, client_order_id=live_cid)  # accepted, no fill
+    append_order_row(config, ticker="MSFT", client_order_id=f"{DATE_ISO}-us-MSFT-entry",
+                     run_id=f"{DATE_ISO}-us-MSFT-brief-1", dry_run=True)
+    broker = FakeBroker(broker_orders={live_cid: broker_order(live_cid, status="new", legs=[
+        leg_order("oid-sl", leg="stop", status="held")])})
+    refresh(config, broker)
+    assert broker.leg_queries == [] and leg_rows(config) == []
+
+
+@pytest.mark.unit
+def test_refresh_leg_read_failure_is_an_error_and_the_pass_goes_on(tmp_path):
+    config = make_config(tmp_path)
+    seed_entry_fill(config, "NVDA", "2026-08-05", 100.0, qty=10)
+    seed_entry_fill(config, "AAPL", "2026-08-05", 50.0, qty=10)
+    nvda, aapl = "2026-08-05-us-NVDA-entry", "2026-08-05-us-AAPL-entry"
+    broker = FakeBroker(broker_orders={
+        nvda: broker_order(nvda, status="filled", filled=10, favg=100.0, oid="oid-nvda",
+                           legs=[leg_order("oid-n-sl", leg="stop", status="held")]),
+        aapl: broker_order(aapl, ticker="AAPL", status="filled", filled=10, favg=50.0, oid="oid-aapl",
+                           legs=[leg_order("oid-a-tp", leg="target", status="filled", filled=10, favg=60.0)]),
+    })
+    real = broker.get_order_legs
+
+    def flaky(order_id):
+        if order_id == "oid-aapl":  # sorted: AAPL first — its failure must not stop NVDA
+            raise RuntimeError("legs unavailable")
+        return real(order_id)
+
+    broker.get_order_legs = flaky
+    summary = refresh(config, broker)
+    assert summary["errors"] == 1
+    assert [r["client_order_id"] for r in leg_rows(config)] == [f"{nvda}-stop"]  # NVDA after AAPL failed
+    assert broker.client_queries == [aapl, nvda]
+    assert (config.ledger_dir / "positions.json").exists()
+
+
+@pytest.mark.unit
+def test_refresh_keeps_polling_until_both_legs_are_recorded(tmp_path):
+    """Review round 1 F1: a pass that ended after the stop's row (or whose
+    target row failed) must not leave the target's fill unrecorded for good."""
+    config = make_config(tmp_path)
+    seed_entry_fill(config, "NVDA", "2026-08-05", 100.0, qty=10)
+    cid = "2026-08-05-us-NVDA-entry"
+    append_order_row(config, client_order_id=f"{cid}-stop", kind="refresh", order_kind=None,
+                     run_id="2026-08-05-us-NVDA-brief-1", written_at="2026-08-06T15:00:00Z",
+                     broker_status="canceled", filled_qty=0.0, limit_price=None, stop_price=90.0,
+                     target_price=None, qty=10.0)
+    broker = filled_entry_broker(cid, [
+        leg_order("oid-tp", leg="target", status="filled", filled=10, favg=120.0),
+        leg_order("oid-sl", leg="stop", status="canceled"),
+    ])
+    refresh(config, broker)
+    assert broker.leg_queries == ["oid-parent"]
+    assert [(r["client_order_id"], r["broker_status"]) for r in leg_rows(config)] == [
+        (f"{cid}-stop", "canceled"), (f"{cid}-target", "filled")]  # the stop row was unchanged
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ledger_qty", [None, 10.0])
+def test_refresh_polls_legs_of_an_entry_whose_fill_shows_only_in_its_status(tmp_path, ledger_qty):
+    """Review round 1 F2: a submit answered ``filled`` leaves no quantity."""
+    config = make_config(tmp_path)
+    cid = "2026-08-05-us-NVDA-entry"
+    append_order_row(config, client_order_id=cid, run_id="2026-08-05-us-NVDA-brief-1",
+                     written_at="2026-08-05T13:00:00Z", broker_status="filled", filled_qty=ledger_qty)
+    broker = filled_entry_broker(cid, [leg_order("oid-sl", leg="stop", status="held")])
+    refresh(config, broker)
+    assert broker.leg_queries == ["oid-parent"] and len(leg_rows(config)) == 1
+
+
+@pytest.mark.unit
+def test_refresh_records_the_fill_of_an_entry_answered_filled_at_submit(tmp_path):
+    """Review round 2 F1: the submitted row of a submit answered ``filled``
+    carries no fill; refresh re-reads it once, so its price reaches the
+    ledger with its legs, and then leaves it alone."""
+    config = make_config(tmp_path)
+    cid = "2026-08-05-us-NVDA-entry"
+    append_order_row(config, client_order_id=cid, run_id="2026-08-05-us-NVDA-brief-1",
+                     written_at="2026-08-05T13:00:00Z", broker_status="filled")
+    legs = [leg_order("oid-tp", leg="target", status="filled", filled=10, favg=110.0),
+            leg_order("oid-sl", leg="stop", status="canceled")]
+    broker = filled_entry_broker(cid, legs)
+    refresh(config, broker)
+    rows = read_orders(config)
+    assert [(r["client_order_id"], r["broker_status"], r["filled_qty"], r["filled_avg_price"]) for r in rows[1:]] == [
+        (cid, "filled", 10.0, 100.0), (f"{cid}-stop", "canceled", 0.0, None), (f"{cid}-target", "filled", 10.0, 110.0)]
+    assert broker.client_queries == [cid]  # one read serves the fill and the legs
+    again = filled_entry_broker(cid, legs)
+    refresh(config, again)
+    assert again.client_queries == [] and again.leg_queries == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("case", ["unknown", "no-legs"])
+def test_refresh_counts_an_entry_whose_exits_cannot_be_read_as_an_error(tmp_path, case):
+    """Review round 1 F3: never a silent skip on every pass."""
+    config = make_config(tmp_path)
+    seed_entry_fill(config, "NVDA", "2026-08-05", 100.0, qty=10)
+    cid = "2026-08-05-us-NVDA-entry"
+    for _ in range(2):
+        broker = FakeBroker() if case == "unknown" else filled_entry_broker(cid, [])
+        summary = refresh(config, broker)
+        assert summary["errors"] == 1 and broker.client_queries == [cid]
+    assert leg_rows(config) == []
+
+
+@pytest.mark.unit
+def test_refresh_records_legs_of_an_entry_filling_in_this_pass(tmp_path):
+    """Review round 1 F5a: the fill is seen on this pass's own refresh of the
+    entry — its legs are read from that order, not queried by id again."""
+    config = make_config(tmp_path)
+    cid = f"{DATE_ISO}-us-NVDA-entry"
+    append_order_row(config, client_order_id=cid)  # accepted in the ledger
+    broker = FakeBroker(broker_orders={cid: broker_order(
+        cid, status="filled", filled=10, favg=99.5, oid="oid-parent",
+        legs=[leg_order("oid-tp", leg="target", status="new"), leg_order("oid-sl", leg="stop", status="held")])})
+    summary = refresh(config, broker)
+    rows = read_orders(config)
+    assert [(r["client_order_id"], r["broker_status"]) for r in rows[1:]] == [
+        (cid, "filled"), (f"{cid}-stop", "held"), (f"{cid}-target", "new")]
+    assert broker.client_queries == [cid] and broker.leg_queries == ["oid-parent"]
+    assert summary["refreshed"] == 3
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("order", ["replaced-first", "replaced-last"])
+def test_refresh_records_a_replaced_legs_replacement(tmp_path, order):
+    """Review round 1 F5b: after a qty adjustment the broker lists the old
+    leg as ``replaced`` beside its replacement."""
+    config = make_config(tmp_path)
+    seed_entry_fill(config, "NVDA", "2026-08-05", 100.0, qty=10)
+    cid = "2026-08-05-us-NVDA-entry"
+    old = replace(leg_order("oid-sl-1", leg="stop", status="replaced"), stop_price=89.0)
+    new = leg_order("oid-sl-2", leg="stop", status="held")
+    stops = [old, new] if order == "replaced-first" else [new, old]
+    refresh(config, filled_entry_broker(cid, [*stops, leg_order("oid-tp", leg="target", status="new")]))
+    stop = next(r for r in leg_rows(config) if r["client_order_id"] == f"{cid}-stop")
+    assert (stop["broker_status"], stop["stop_price"]) == ("held", 90.0)
+
+
+@pytest.mark.unit
+def test_alpaca_broker_reads_legs_from_the_nested_order():
+    """Review round 1 F5c: the seam asks Alpaca for the nested parent."""
+    from types import SimpleNamespace
+
+    def order_obj(oid, *, legs=None, stop=None, limit=None, status="filled"):
+        return SimpleNamespace(id=oid, client_order_id=f"c-{oid}", symbol="NVDA", side="sell", qty="10",
+                               limit_price=limit, stop_price=stop, status=status, time_in_force="gtc",
+                               filled_qty="10" if status == "filled" else "0",
+                               filled_avg_price="120.5" if status == "filled" else None,
+                               submitted_at=None, legs=legs)
+
+    seen = {}
+
+    class Trading:
+        def get_order_by_id(self, order_id, filter=None):
+            seen["args"] = (order_id, filter)
+            return order_obj(order_id, limit="100", legs=[order_obj("tp", limit="120"),
+                                                         order_obj("sl", stop="90", status="canceled")])
+
+    broker = object.__new__(ea.AlpacaPaperBroker)
+    broker._trading = Trading()
+    legs = broker.get_order_legs("oid-parent")
+    assert seen["args"][0] == "oid-parent" and seen["args"][1].nested is True
+    assert [(ea._leg_name(leg), leg.status, leg.filled_qty, leg.filled_avg_price) for leg in legs] == [
+        ("target", "filled", 10.0, 120.5), ("stop", "canceled", 0.0, None)]
 
 
 @pytest.mark.unit
@@ -1424,6 +1811,74 @@ def test_refresh_cancels_stale_unfilled_entry_but_never_a_filled_entry(tmp_path)
     assert summary["canceled_stale"] == 1
 
 
+def thursday_entry_book(config, **broker_kwargs):
+    """One unfilled entry submitted Thursday 08-06, refreshed on SLOT (Fri)."""
+    cid = "2026-08-06-us-NVDA-entry"
+    append_order_row(
+        config, client_order_id=cid, written_at="2026-08-06T13:00:00Z",
+        run_id="2026-08-06-us-NVDA-brief-1",
+    )
+    return FakeBroker(
+        broker_orders={cid: broker_order(cid, status="accepted", oid="oid-thu")},
+        **broker_kwargs,
+    )
+
+
+@pytest.mark.unit
+def test_refresh_stale_entry_age_counts_broker_sessions(tmp_path):
+    """No session after Thursday's submit (Friday is a holiday) ⇒ not yet
+    stale; the weekday count would have canceled it."""
+    config = make_config(tmp_path)
+    broker = thursday_entry_book(config, holidays={SLOT})
+    summary = refresh(config, broker)
+    assert broker.canceled == [] and summary["canceled_stale"] == 0
+
+
+@pytest.mark.unit
+def test_refresh_stale_entry_falls_back_to_weekdays_without_calendar(tmp_path):
+    """Calendar down ⇒ weekday count, which can only cancel earlier."""
+    config = make_config(tmp_path)
+    broker = thursday_entry_book(config, holidays={SLOT}, errors={"get_trading_days"})
+    summary = refresh(config, broker)
+    assert broker.canceled == ["oid-thu"] and summary["canceled_stale"] == 1
+
+
+@pytest.mark.unit
+def test_refresh_stale_entry_empty_calendar_falls_back_to_weekdays(tmp_path):
+    """An SDK answering [] without raising is unavailable, not zero sessions."""
+    config = make_config(tmp_path)
+    broker = thursday_entry_book(config)
+    broker.get_trading_days = lambda start, end: []
+    summary = refresh(config, broker)
+    assert broker.canceled == ["oid-thu"] and summary["canceled_stale"] == 1
+
+
+@pytest.mark.unit
+def test_s9_addon_spacing_fails_closed_on_empty_calendar(tmp_path):
+    config = make_config(tmp_path)
+    broker = addon_scenario(config)
+    broker.get_trading_days = lambda start, end: []
+    submit_slot(config, broker, settings=live_settings())
+    assert read_orders(config)[-1]["reason"] == "add-spacing"
+    assert broker.submitted == []
+
+
+@pytest.mark.unit
+def test_refresh_snapshot_records_next_session(tmp_path):
+    config = make_config(tmp_path)
+    refresh(config, FakeBroker(holidays={date(2026, 8, 10)}))
+    snapshot = json.loads((config.ledger_dir / "positions.json").read_text(encoding="utf-8"))
+    assert snapshot["next_session"] == "2026-08-11"  # Fri as_of → Mon holiday → Tue
+
+
+@pytest.mark.unit
+def test_refresh_snapshot_next_session_null_without_calendar(tmp_path):
+    config = make_config(tmp_path)
+    refresh(config, FakeBroker(errors={"get_trading_days"}))
+    snapshot = json.loads((config.ledger_dir / "positions.json").read_text(encoding="utf-8"))
+    assert snapshot["next_session"] is None
+
+
 @pytest.mark.unit
 def test_refresh_resubmits_unfilled_close_exactly_once_under_close_2(tmp_path):
     config = make_config(tmp_path)
@@ -1451,6 +1906,58 @@ def test_refresh_resubmits_unfilled_close_exactly_once_under_close_2(tmp_path):
         ("submitted", "2026-08-06-us-NVDA-close-2"),
     ]
     assert summary["close_resubmitted"] == 1
+
+
+def expired_close_book(tmp_path):
+    config = make_config(tmp_path)
+    close_1 = "2026-08-06-us-NVDA-close-1"
+    append_order_row(
+        config, client_order_id=close_1, order_kind="close", tif="day", qty=50,
+        limit_price=95.0, stop_price=None, target_price=None,
+        run_id="2026-08-06-us-NVDA-brief-1", written_at="2026-08-06T13:30:00Z",
+    )
+    broker = FakeBroker(
+        broker_orders={
+            close_1: broker_order(close_1, side="sell", qty=50, limit=95.0,
+                                  status="expired", tif="day")
+        },
+        positions=[position(qty=50, avg=90.0)],
+    )
+    return config, broker
+
+
+@pytest.mark.unit
+def test_refresh_without_close_resubmit_leaves_the_retry_for_later(tmp_path):
+    """Settle's pre-market refresh when the execute job owns re-submission:
+    no submit, no skip row, no alert — the once-only retry stays unspent,
+    while the other refresh duties still run."""
+    config, broker = expired_close_book(tmp_path)
+    before = len(read_orders(config))
+    summary = ea.run_refresh(
+        config=config, settings=live_settings(), broker=broker, today=SLOT, clock=clock,
+        close_resubmit=False,
+    )
+    assert broker.submitted == []
+    assert summary["close_resubmit"] is False
+    assert summary["close_resubmitted"] == 0 and summary["skipped"] == 0
+    assert summary["alerts"] == []
+    new_rows = read_orders(config)[before:]
+    assert [r["kind"] for r in new_rows] == ["refresh"]  # status refresh still ran
+    assert (config.ledger_dir / "positions.json").exists()
+    # The later full refresh (the execute job) still gets the one retry.
+    summary = refresh(config, broker, settings=live_settings())
+    assert [spec.client_order_id for spec in broker.submitted] == ["2026-08-06-us-NVDA-close-2"]
+    assert summary["close_resubmit"] is True and summary["close_resubmitted"] == 1
+
+
+@pytest.mark.unit
+def test_cli_no_close_resubmit_flag_reaches_refresh(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("TRADINGAGENTS_STATE_DIR", str(tmp_path / "state"))
+    broker = FakeBroker()
+    assert ea.main(["refresh", "--date", DATE_ISO, "--no-close-resubmit"],
+                   broker_factory=lambda: broker) == 0
+    summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert summary["close_resubmit"] is False
 
 
 @pytest.mark.unit
@@ -1604,6 +2111,27 @@ def test_refresh_close_resubmit_quote_age_uses_check_time_clock(tmp_path):
     assert broker.submitted == []
     assert read_orders(config)[-1]["reason"] == "stale-quote"
     assert summary["skipped"] == 1
+
+
+@pytest.mark.unit
+def test_refresh_future_quote_does_not_spend_close_retry(tmp_path):
+    config = make_config(tmp_path)
+    seed_expired_close(config)
+    broker = FakeBroker(
+        positions=[position(qty=50, avg=90.0)],
+        quotes={"NVDA": ea.Quote(bid=99.5, ask=100.0, timestamp=NOW + timedelta(microseconds=1))},
+    )
+    summary = refresh(config, broker, settings=live_settings())
+    assert summary["skipped"] == 1 and summary["close_resubmitted"] == 0
+    assert broker.submitted == []
+    rows = read_orders(config)
+    assert rows[-1]["reason"] == "guard-unavailable"
+    assert not any(r["kind"] == "intent" and r["client_order_id"].endswith("-close-2") for r in rows)
+
+    broker.quotes["NVDA"] = ea.Quote(bid=99.5, ask=100.0, timestamp=NOW)
+    retried = refresh(config, broker, settings=live_settings())
+    assert retried["close_resubmitted"] == 1
+    assert [spec.client_order_id for spec in broker.submitted] == ["2026-08-06-us-NVDA-close-2"]
 
 
 @pytest.mark.unit
@@ -1765,6 +2293,8 @@ def test_ac3_mixed_fixture_slot_produces_exact_dry_run_ledger(tmp_path):
         "recovered": 0,
         "errors": 0,
         "rejected": 0,
+        # Every row but intents, in write order (the cancel included).
+        "orders": [{key: row[key] for key in ea.DIGEST_KEYS} for row in rows],
     }
 
 
@@ -1882,3 +2412,435 @@ def test_r4_broker_error_on_one_order_never_aborts_the_slot(tmp_path):
     ]
     assert rows[1]["reason"].startswith("submit-error: ")
     assert summary["errors"] == 1 and summary["submitted"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Decision-funnel events (specs/decision-funnel.md R1)
+# ---------------------------------------------------------------------------
+
+
+def funnel_rows(config):
+    from pipeline.funnel_events import read_events
+
+    return [
+        (e["ticker"], e["outcome"], e["code"])
+        for e in read_events(config.state_dir, "us", SLOT)
+        if e["stage"] == "execute"
+    ]
+
+
+@pytest.mark.unit
+def test_funnel_records_non_candidates_with_their_reason(tmp_path):
+    config = make_config(tmp_path)
+    write_decision(config, ticker="META", arm="feeds", plan=BUY_PLAN)
+    write_decision(config, ticker="AMZN", plan=None, decision="HOLD", plan_valid=True)
+    write_decision(config, ticker="INTC", plan=BUY_PLAN, plan_valid=False)
+    write_decision(config, ticker="IBM", plan=None, decision="ERROR", plan_valid=False)
+    write_decision(config, ticker="0700.HK", session="cn", plan=BUY_PLAN)
+    submit_slot(config, FakeBroker(), settings=live_settings())
+    assert sorted(funnel_rows(config)) == [
+        ("AMZN", "excluded", "hold"),
+        ("IBM", "excluded", "error"),
+        ("INTC", "excluded", "plan-invalid"),
+        ("META", "excluded", "feeds-arm"),
+    ]
+
+
+@pytest.mark.unit
+def test_non_candidate_reason_is_the_candidate_filter():
+    from pipeline.contracts.ledger import DecisionRecord
+
+    base = {
+        "run_id": "2026-08-07-us-NVDA-brief-1", "pair_id": None, "date": DATE_ISO,
+        "session": "us", "ticker": "NVDA", "arm": "brief", "preset": "t", "trigger": "core",
+        "catalyst_score": None, "macro_eval_verdict": "pass", "ticker_eval_verdict": "pass",
+        "inputs": {"macro_brief": None, "ticker_brief": None, "pool": None, "config_digest": "d"},
+        "decided_at": "2026-08-07T13:00:00Z", "decision": "BUY", "plan": BUY_PLAN,
+        "plan_valid": True,
+    }
+    cases = [
+        ({}, None),
+        ({"arm": "feeds", "run_id": "2026-08-07-us-NVDA-feeds-1"}, "feeds-arm"),
+        ({"decision": "HOLD", "plan": None}, "hold"),
+        ({"plan_valid": False}, "plan-invalid"),
+        ({"decision": "SELL"}, "action-mismatch"),
+    ]
+    for overrides, expected in cases:
+        record = DecisionRecord.model_validate({**base, **overrides})
+        assert ea.non_candidate_reason(record) == expected
+        assert ea.is_execution_candidate(record) is (expected is None)
+
+
+@pytest.mark.unit
+def test_funnel_records_skips_submissions_and_superseded_attempts(tmp_path):
+    config = make_config(tmp_path)
+    write_decision(config, n=1)
+    write_decision(config, n=2)
+    write_decision(config, ticker="TSLA", plan=SELL_PLAN)  # no position to close
+    submit_slot(config, FakeBroker(), settings=live_settings())
+    assert funnel_rows(config) == [
+        ("NVDA", "info", "superseded"),
+        ("NVDA", "passed", "submitted"),
+        ("TSLA", "excluded", "no-position"),
+    ]
+    from pipeline.funnel_events import read_events
+
+    submitted = next(e for e in read_events(config.state_dir, "us", SLOT) if e["code"] == "submitted")
+    assert submitted["reason"] == "submitted (live)"
+    assert submitted["details"]["run_id"] == "2026-08-07-us-NVDA-brief-2"
+    assert submitted["details"]["broker_status"] == "accepted"
+
+
+@pytest.mark.unit
+def test_funnel_failure_never_changes_orders_or_summary(tmp_path):
+    from pipeline import funnel_events
+
+    plain, broken = make_config(tmp_path / "a"), make_config(tmp_path / "b")
+    for config in (plain, broken):
+        write_decision(config)
+        write_decision(config, ticker="TSLA", plan=SELL_PLAN)
+    # The events path is a directory: every event write fails.
+    funnel_events.events_path(broken.state_dir, "us", SLOT).mkdir(parents=True)
+    results = [submit_slot(c, FakeBroker(), settings=live_settings()) for c in (plain, broken)]
+    assert results[0] == results[1]
+
+    def shape(config):
+        return [{k: v for k, v in r.items() if k != "written_at"} for r in read_orders(config)]
+
+    assert shape(plain) == shape(broken)
+
+
+@pytest.mark.unit
+def test_funnel_records_a_broker_rejection_as_excluded(tmp_path):
+    from pipeline.funnel_events import read_events
+
+    config = make_config(tmp_path)
+    write_decision(config)
+    summary = submit_slot(config, FakeBroker(submit_status="rejected"), settings=live_settings())
+    assert summary["rejected"] == 1
+    assert funnel_rows(config) == [("NVDA", "excluded", "rejected")]
+    event = read_events(config.state_dir, "us", SLOT)[0]
+    assert event["details"]["broker_status"] == "rejected"
+    assert event["details"]["arm"] == "brief"
+
+
+@pytest.mark.unit
+def test_funnel_paired_slot_reduces_to_the_live_order(tmp_path):
+    """Supersession rule (spec R1): a superseded attempt and the feeds-arm
+    non-candidate sit beside the brief arm's order; the ticker's execute
+    outcome is still `submitted`."""
+    from pipeline.funnel_events import current_outcomes, read_events
+
+    config = make_config(tmp_path)
+    write_decision(config, n=1)
+    write_decision(config, n=2)
+    write_decision(config, arm="feeds", plan=BUY_PLAN)
+    submit_slot(config, FakeBroker(), settings=live_settings())
+    outcome = current_outcomes(read_events(config.state_dir, "us", SLOT))[("execute", "NVDA")]
+    assert (outcome["outcome"], outcome["code"]) == ("passed", "submitted")
+    assert sorted(e["code"] for e in outcome["events"]) == ["feeds-arm", "submitted", "superseded"]
+    assert {e["details"]["arm"] for e in outcome["events"]} == {"brief", "feeds"}
+
+
+@pytest.mark.unit
+def test_funnel_rerun_never_downgrades_a_placed_order(tmp_path):
+    """Review 1118c0a: a second submit for the same slot skips the placed
+    order as ``dedupe`` (info) and re-emits the feeds-arm non-candidate; the
+    ticker's execute outcome must stay the first run's ``submitted``."""
+    from pipeline.funnel_events import current_outcomes, read_events
+
+    config = make_config(tmp_path)
+    write_decision(config)
+    write_decision(config, arm="feeds", plan=BUY_PLAN)
+    broker = FakeBroker()
+    submit_slot(config, broker, settings=live_settings())
+    submit_slot(config, broker, settings=live_settings())
+    assert len(broker.submitted) == 1
+    events = read_events(config.state_dir, "us", SLOT)
+    assert ("NVDA", "info", "dedupe") in funnel_rows(config)
+    outcome = current_outcomes(events)[("execute", "NVDA")]
+    assert (outcome["outcome"], outcome["code"]) == ("passed", "submitted")
+    assert {e["code"] for e in outcome["notes"]} >= {"dedupe"}
+
+
+@pytest.mark.unit
+def test_funnel_live_skip_replaces_an_earlier_dry_run_submission(tmp_path):
+    """Review 63e04de: a dry run places nothing, so the later live run's
+    exclusion is the ticker's execute outcome."""
+    from pipeline.funnel_events import current_outcomes, read_events
+
+    config = make_config(tmp_path)
+    write_decision(config)
+    submit_slot(config, FakeBroker())  # default settings: dry run
+    stale = ea.Quote(bid=99.5, ask=100.0, timestamp=NOW - timedelta(hours=2))
+    submit_slot(config, FakeBroker(quotes={"NVDA": stale}), settings=live_settings())
+    outcome = current_outcomes(read_events(config.state_dir, "us", SLOT))[("execute", "NVDA")]
+    assert (outcome["outcome"], outcome["code"]) == ("excluded", "stale-quote")
+    assert [e["details"]["dry_run"] for e in outcome["notes"]] == [True]
+
+
+@pytest.mark.unit
+def test_funnel_rerun_can_upgrade_a_skip_to_submitted(tmp_path):
+    from pipeline.funnel_events import current_outcomes, read_events
+
+    config = make_config(tmp_path)
+    write_decision(config)
+    submit_slot(config, FakeBroker(quotes={"NVDA": ea.Quote(bid=99.5, ask=100.0, timestamp=NOW - timedelta(hours=2))}), settings=live_settings())
+    submit_slot(config, FakeBroker(), settings=live_settings())
+    outcome = current_outcomes(read_events(config.state_dir, "us", SLOT))[("execute", "NVDA")]
+    assert (outcome["outcome"], outcome["code"]) == ("passed", "submitted")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("bid", "ask", "submitted", "reason"), [
+    (99.5, 100.0, True, None),          # inside the zone [99, 100]
+    (101.0, 101.5, True, None),         # above: the limit rests for a pullback
+    (98.02, 98.5, True, None),          # within 1 % of the zone low (98.01)
+    (96.0, 96.5, False, "below-entry-zone"),  # gapped through the zone
+    (96.0, 0.0, False, "below-entry-zone"),   # no ask: the bid decides
+    (93.0, 99.5, False, "below-entry-zone"),  # a wide one-venue quote: the bid gives the gap away
+    (0.0, 0.0, False, "guard-unavailable"),   # no usable price fails closed
+])
+def test_s8a_a_buy_below_its_entry_zone_is_skipped(tmp_path, bid, ask, submitted, reason):
+    config = make_config(tmp_path)
+    write_decision(config)
+    broker = FakeBroker(quotes={"NVDA": ea.Quote(bid=bid, ask=ask, timestamp=NOW)})
+    submit_slot(config, broker, settings=live_settings())
+    assert bool(broker.submitted) is submitted
+    if reason:
+        assert [(r["kind"], r["reason"]) for r in read_orders(config)] == [("skip", reason)]
+
+
+@pytest.mark.unit
+def test_s8a_the_mu_gap_down_would_have_been_skipped():
+    plan = ea.TradePlan.model_validate({**BUY_PLAN, "entry_zone": [925.0, 940.0], "stop": 850.0,
+                                        "targets": [980.38, 1105.55]})
+    gap = ea.Quote(bid=893.5, ask=893.92, timestamp=NOW)
+    assert ea.entry_zone_reason(plan, gap) == "below-entry-zone"
+    assert ea.entry_zone_reason(plan, ea.Quote(bid=929.0, ask=930.0, timestamp=NOW)) is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("quote", [ea.Quote(bid=float("nan"), ask=0.0, timestamp=NOW),
+                                   ea.Quote(bid=float("nan"), ask=float("nan"), timestamp=NOW),
+                                   ea.Quote(bid=100.0, ask=float("inf"), timestamp=NOW)])
+def test_s8a_a_non_finite_price_fails_closed(quote):
+    plan = ea.TradePlan.model_validate(BUY_PLAN)
+    assert ea.entry_zone_reason(plan, quote) == "guard-unavailable"
+
+
+GAPPED = ea.Quote(bid=96.0, ask=96.5, timestamp=NOW)  # zone [99, 100]
+
+
+@pytest.mark.unit
+def test_s8a_guards_add_ons_and_keeps_maintain_for_a_held_view_refresh(tmp_path):
+    config = make_config(tmp_path)
+    broker = addon_scenario(config)
+    broker.quotes["NVDA"] = GAPPED
+    submit_slot(config, broker, settings=live_settings())
+    assert broker.submitted == [] and read_orders(config)[-1]["reason"] == "below-entry-zone"
+
+    config2 = make_config(tmp_path / "maintain")
+    broker2 = addon_scenario(config2)
+    write_decision(config2, plan=BUY_PLAN, n=10)  # latest attempt: no add_intent
+    broker2.quotes["NVDA"] = GAPPED
+    submit_slot(config2, broker2, settings=live_settings())
+    assert broker2.submitted == [] and read_orders(config2)[-1]["reason"] == "maintain"
+
+
+@pytest.mark.unit
+def test_s8a_applies_to_the_manual_path_and_reaches_the_funnel(tmp_path):
+    config = make_config(tmp_path)
+    row = write_decision(config, n=1, trigger="manual")  # a real manual run: submit --run-id --execute
+    broker = FakeBroker(quotes={"NVDA": GAPPED})
+    submit_slot(config, broker, settings=live_settings(), run_id=row["run_id"], execute=True)
+    assert broker.submitted == [] and read_orders(config)[-1]["reason"] == "below-entry-zone"
+
+    config2 = make_config(tmp_path / "funnel")
+    write_decision(config2)
+    submit_slot(config2, FakeBroker(quotes={"NVDA": GAPPED}), settings=live_settings())
+    assert funnel_rows(config2) == [("NVDA", "excluded", "below-entry-zone")]
+
+
+
+
+def brief_ref(config, impact, ticker="NVDA"):
+    """A ticker brief on disk ending on ``impact`` and its InputRef."""
+    from pipeline.common import sha256_file
+
+    path = config.ticker_brief_dir / ticker / f"{DATE_ISO}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"---\nticker: {ticker}\n---\n\n## Risks\n\n- x\n\n**Impact**: {impact} — why.\n", encoding="utf-8")
+    return {"path": f"{ticker}/{DATE_ISO}.md", "generated_at": "2026-08-07T12:00:00Z", "sha256": sha256_file(path)}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("impact", "submitted"), [("mixed", False), ("bullish", True), ("neutral", True),
+                                                   ("bearish", True)])
+def test_s8c_a_buy_on_a_mixed_brief_is_skipped(tmp_path, impact, submitted):
+    config = make_config(tmp_path)
+    write_decision(config, ticker_brief=brief_ref(config, impact))
+    broker = FakeBroker()
+    submit_slot(config, broker, settings=live_settings())
+    assert bool(broker.submitted) is submitted
+    if not submitted:
+        assert [(r["kind"], r["reason"]) for r in read_orders(config)] == [("skip", "mixed-brief")]
+        assert funnel_rows(config) == [("NVDA", "excluded", "mixed-brief")]
+
+
+@pytest.mark.unit
+def test_s8c_no_brief_read_is_not_judged_and_an_unverifiable_one_fails_closed(tmp_path):
+    config = make_config(tmp_path)
+    write_decision(config)  # no ticker brief read (none, or withheld after an eval fail)
+    broker = FakeBroker()
+    submit_slot(config, broker, settings=live_settings())
+    assert broker.submitted
+
+    config2 = make_config(tmp_path / "changed")
+    ref = brief_ref(config2, "bullish")
+    (config2.ticker_brief_dir / ref["path"]).write_text("rewritten after the run\n**Impact**: bullish — x.\n")
+    write_decision(config2, ticker_brief=ref)
+    broker2 = FakeBroker()
+    submit_slot(config2, broker2, settings=live_settings())
+    assert broker2.submitted == [] and read_orders(config2)[-1]["reason"] == "brief-unverified"
+
+    config3 = make_config(tmp_path / "gone")
+    ref3 = brief_ref(config3, "bullish")
+    (config3.ticker_brief_dir / ref3["path"]).unlink()
+    write_decision(config3, ticker_brief=ref3)
+    broker3 = FakeBroker()
+    submit_slot(config3, broker3, settings=live_settings())
+    assert broker3.submitted == [] and read_orders(config3)[-1]["reason"] == "brief-unverified"
+
+
+@pytest.mark.unit
+def test_s8c_a_low_reward_risk_plan_is_no_longer_skipped(tmp_path):
+    config = make_config(tmp_path)  # S8b retired: the 11-06 MSFT shape (0.66 R) goes through
+    write_decision(config, plan={**BUY_PLAN, "targets": [105.0, 130.0]})
+    broker = FakeBroker()
+    submit_slot(config, broker, settings=live_settings())
+    assert broker.submitted
+
+
+@pytest.mark.unit
+def test_s8c_guards_add_ons_and_the_manual_path_and_keeps_maintain(tmp_path):
+    config = make_config(tmp_path)
+    broker = addon_scenario(config)
+    write_decision(config, plan=ADDON_PLAN, n=10, ticker_brief=brief_ref(config, "mixed"))  # latest attempt: an add-on
+    submit_slot(config, broker, settings=live_settings())
+    assert broker.submitted == [] and read_orders(config)[-1]["reason"] == "mixed-brief"
+
+    config2 = make_config(tmp_path / "manual")
+    row = write_decision(config2, n=1, trigger="manual", ticker_brief=brief_ref(config2, "mixed"))
+    broker2 = FakeBroker()
+    submit_slot(config2, broker2, settings=live_settings(), run_id=row["run_id"], execute=True)
+    assert broker2.submitted == [] and read_orders(config2)[-1]["reason"] == "mixed-brief"
+
+    config3 = make_config(tmp_path / "maintain")
+    broker3 = addon_scenario(config3)
+    write_decision(config3, plan=BUY_PLAN, n=10, ticker_brief=brief_ref(config3, "mixed"))  # held, no add_intent
+    submit_slot(config3, broker3, settings=live_settings())
+    assert broker3.submitted == [] and read_orders(config3)[-1]["reason"] == "maintain"
+
+
+# ---------------------------------------------------------------------------
+# S9 tranche count — a tranche its own bracket legs exited no longer counts
+# ---------------------------------------------------------------------------
+
+
+def seed_leg(config, entry_day, leg, *, status, qty, price, ticker="NVDA"):
+    """A refresh row for an entry's broker-minted leg (ledger "Bracket legs")."""
+    entry_cid = f"{entry_day}-us-{ticker}-entry"
+    append_order_row(
+        config, run_id=f"{entry_day}-us-{ticker}-brief-1", written_at=f"{entry_day}T19:00:00Z",
+        ticker=ticker, kind="refresh", client_order_id=f"{entry_cid}-{leg}", order_kind=None, tif=None,
+        qty=50, limit_price=None if leg == "stop" else price, stop_price=price if leg == "stop" else None,
+        target_price=None, broker_status=status, filled_avg_price=price if qty else None,
+        filled_qty=qty or None,
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("legs", "expected"), [
+    ([], 2),  # no leg rows: both tranches still held
+    ([("stop", "filled", 50)], 1),  # the old entry's stop sold all of it
+    ([("target", "filled", 50)], 1),
+    ([("stop", "canceled", 20), ("target", "filled", 30)], 1),
+    ([("stop", "partially_filled", 20)], 2),  # 30 shares of the old tranche still held
+    ([("stop", "partially_filled", 60)], 2),  # 4:1 split while held: 140 of 200 still held
+    ([("stop", "filled", 200)], 1),  # 4:1 split while held: the filled leg sold them all
+    ([("stop", "filled", 5)], 1),  # 1:10 reverse split: likewise, fewer shares than bought
+    ([("stop", "canceled", 20), ("target", "canceled", 30)], 2),  # no leg filled: fail closed
+    ([("stop", "canceled", 0), ("target", "canceled", 0)], 2),  # canceled unfilled: no exit
+])
+def test_count_tranches_drops_a_tranche_its_legs_exited(tmp_path, legs, expected):
+    config = make_config(tmp_path)
+    seed_entry_fill(config, "NVDA", "2026-07-20", 95.0)
+    seed_entry_fill(config, "NVDA", "2026-08-03", 96.0)
+    for leg, status, qty in legs:
+        seed_leg(config, "2026-07-20", leg, status=status, qty=qty, price=85.0)
+    assert ea.count_tranches(ea.read_order_rows(config.ledger_dir), "NVDA") == expected
+
+
+@pytest.mark.unit
+def test_count_tranches_never_compares_share_counts(tmp_path):
+    """Review round 1: a filled leg closes its tranche whatever quantity the
+    entry recorded (a submit answered ``filled`` records none); a working leg
+    keeps it counting even when its partial fill exceeds the entry's
+    quantity (a forward split)."""
+    config = make_config(tmp_path)
+    for day, status in (("2026-07-20", "filled"), ("2026-07-27", "partially_filled")):
+        append_order_row(config, run_id=f"{day}-us-NVDA-brief-1", written_at=f"{day}T13:00:00Z",
+                         client_order_id=f"{day}-us-NVDA-entry", qty=50, broker_status=status)
+    seed_leg(config, "2026-07-20", "stop", status="filled", qty=50, price=85.0)
+    seed_leg(config, "2026-07-27", "stop", status="partially_filled", qty=120, price=21.0)
+    assert ea.count_tranches(ea.read_order_rows(config.ledger_dir), "NVDA") == 1
+
+
+@pytest.mark.unit
+def test_refresh_snapshot_counts_the_leg_exit_that_same_refresh_recorded(tmp_path):
+    """Review round 1: the 08-03 tranche's stop filled; the refresh that
+    records it writes ``tranches: 1`` for the 08-05 tranche still held — not
+    2 until the next refresh."""
+    config = make_config(tmp_path)
+    seed_entry_fill(config, "NVDA", "2026-08-03", 100.0, qty=10)
+    seed_entry_fill(config, "NVDA", "2026-08-05", 105.0, qty=10)
+    old, new = "2026-08-03-us-NVDA-entry", "2026-08-05-us-NVDA-entry"
+    broker = FakeBroker(
+        broker_orders={
+            old: broker_order(old, status="filled", filled=10, favg=100.0, oid="oid-old", legs=[
+                leg_order("oid-old-sl", leg="stop", status="filled", filled=10, favg=90.0),
+                leg_order("oid-old-tp", leg="target", status="canceled"),
+            ]),
+            new: broker_order(new, status="filled", filled=10, favg=105.0, oid="oid-new", legs=[
+                leg_order("oid-new-sl", leg="stop", status="held"),
+                leg_order("oid-new-tp", leg="target", status="new"),
+            ]),
+        },
+        positions=[position(qty=10.0, avg=105.0, mv=1050.0)],
+    )
+    refresh(config, broker)
+    snapshot = json.loads((config.ledger_dir / "positions.json").read_text(encoding="utf-8"))
+    assert [p["tranches"] for p in snapshot["positions"]] == [1]
+
+
+@pytest.mark.unit
+def test_s9_addon_after_a_leg_closed_an_earlier_position_is_not_max_tranches(tmp_path):
+    """The 07-20 position was closed by its own stop leg (no SELL close row);
+    08-03 opened a new one. An add-on for it is the second tranche, not the
+    third: before 2026-11-29 the stopped-out entry still counted and the
+    add-on skipped ``max-tranches``."""
+    config = make_config(tmp_path)
+    seed_entry_fill(config, "NVDA", "2026-07-20", 80.0)
+    seed_leg(config, "2026-07-20", "stop", status="filled", qty=50, price=72.0)
+    seed_leg(config, "2026-07-20", "target", status="canceled", qty=0, price=96.0)
+    broker = addon_scenario(config)  # the 08-03 tranche at 95, every add-on condition met
+    submit_slot(config, broker, settings=live_settings())
+    assert [spec.client_order_id for spec in broker.submitted] == ["2026-08-07-us-NVDA-entry"]
+
+    # Without the leg fill the stopped-out entry would still be a tranche.
+    config = make_config(tmp_path / "unexited")
+    seed_entry_fill(config, "NVDA", "2026-07-20", 80.0)
+    broker = addon_scenario(config)
+    submit_slot(config, broker, settings=live_settings())
+    assert read_orders(config)[-1]["reason"] == "max-tranches"

@@ -6,6 +6,7 @@ fixtures.
 """
 
 import json
+import logging
 import math
 import subprocess
 import sys
@@ -31,6 +32,7 @@ from pipeline.pool_builder import (
     technical_gate,
     weekly_closes,
 )
+from tests.claude_envelopes import claude_envelope
 
 RUN_DATE = date(2026, 8, 10)  # a Monday
 FRIDAY = date(2026, 8, 7)  # the trading day before, across the weekend
@@ -185,6 +187,8 @@ def pool_dir(tmp_path, monkeypatch):
     directory = tmp_path / "pools"
     directory.mkdir()
     monkeypatch.setenv(pool_builder.POOL_DIR_ENV, str(directory))
+    # No test reads the real positions snapshot (held names join core).
+    monkeypatch.setenv("TRADINGAGENTS_LEDGER_DIR", str(tmp_path / "ledger"))
     # These tests' fixtures are claude-flavored; the shipped default backend
     # is codex per D19, so pin the config env (the resolution itself is
     # covered by the dedicated default-backend test below).
@@ -895,17 +899,17 @@ def test_fresh_run_writes_contract_valid_pool(pool_dir):
 
 
 @pytest.mark.unit
-def test_default_backend_is_codex_when_env_unset(pool_dir, monkeypatch):
-    # D19: with no TRADINGAGENTS_COLLECT_BACKEND set, nomination runs on codex
+def test_default_backend_is_claude_when_env_unset(pool_dir, monkeypatch):
+    # D20: with no TRADINGAGENTS_COLLECT_BACKEND set, nomination runs on claude
     # and both the pool's generator and the cache provenance record it.
     monkeypatch.delenv("TRADINGAGENTS_COLLECT_BACKEND", raising=False)
     runner = FakeRunner([nomination_json(nominee("AVGO", 7.5))])
     result = build_pool("us", as_of=RUN_DATE, runner=runner, fetch_ohlcv=FakeFetcher())
     assert result.outcome == "written"
-    assert runner.calls[0][0] == "codex"
-    assert read_written_pool(pool_dir).generator == "codex-deep-search"
+    assert runner.calls[0][0] == "claude"
+    assert read_written_pool(pool_dir).generator == "claude-deep-search"
     cache = pool_builder.nomination_cache_path(pool_dir, "us", RUN_DATE)
-    assert json.loads(cache.read_text(encoding="utf-8"))["backend"] == "codex"
+    assert json.loads(cache.read_text(encoding="utf-8"))["backend"] == "claude"
 
 
 @pytest.mark.unit
@@ -1691,11 +1695,14 @@ def test_default_runner_uses_the_budget_sized_timeout(monkeypatch):
     def fake_run(cmd, **kwargs):
         seen["cmd"] = cmd
         seen["timeout"] = kwargs.get("timeout")
-        return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout=claude_envelope("[]"), stderr="")
 
     monkeypatch.setattr(pool_builder.subprocess, "run", fake_run)
     assert pool_builder.default_runner("claude", "PROMPT") == "[]"
     assert seen["cmd"][0] == "claude"
+    # D20: pinned collect model/effort + JSON envelope, never the CLI default.
+    assert seen["cmd"][seen["cmd"].index("--model") + 1] == "claude-sonnet-5-5"
+    assert seen["cmd"][seen["cmd"].index("--effort") + 1] == "medium"
     assert seen["timeout"] == 360.0  # budget-derived, not the outer 900s
 
 
@@ -1714,3 +1721,382 @@ def test_default_runner_codex_command_is_a_working_invocation(monkeypatch):
     # check skipped (components inherit an arbitrary cwd), prompt over stdin.
     assert seen["cmd"] == ["codex", "exec", "-c", "tools.web_search=true", "--skip-git-repo-check", "-"]
     assert seen["input"] == "PROMPT"
+
+
+# ---------------------------------------------------------------------------
+# Decision-funnel events (specs/decision-funnel.md R1)
+# ---------------------------------------------------------------------------
+
+
+def funnel_codes(events, stage):
+    return {e["ticker"]: (e["outcome"], e["code"]) for e in events.emitted if e["stage"] == stage}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "closes, gate, rule",
+    [
+        (PASS_CLOSES, "pass", "bollinger-pass"),
+        (OVERHEAT_CLOSES, "watch", "bollinger-daily-extended"),
+        (WEEKLY_BROKEN_CLOSES, "watch", "bollinger-weekly-broken"),
+        (NEITHER_CLOSES, "fail", "bollinger-both"),
+        (SHORT_CLOSES, "fail", "insufficient-bars"),
+    ],
+)
+def test_gate_rule_names_the_step_that_settled_the_verdict(closes, gate, rule):
+    from pipeline.pool_builder import technical_gate_rule
+
+    # No session: the structure legs alone (the liquidity floor is tested below).
+    block, fired = technical_gate_rule(make_bars(closes))
+    assert (block.gate, fired) == (gate, rule)
+    assert technical_gate(make_bars(closes)) == block
+
+
+@pytest.mark.unit
+def test_gate_rule_liquidity_and_volume_demotion():
+    from pipeline.pool_builder import technical_gate_rule
+
+    thin = make_bars(PASS_CLOSES, volumes=[10.0] * len(PASS_CLOSES))
+    assert technical_gate_rule(thin, session="us")[1] == "liquidity"
+    flat = make_bars(PASS_CLOSES, volumes=[LIQUID_BASE_VOLUME] * len(PASS_CLOSES))
+    assert technical_gate_rule(flat, session="us")[0].gate == "watch"
+    assert technical_gate_rule(flat, session="us")[1] == "volume-demotion"
+
+
+@pytest.mark.unit
+def test_build_pool_records_every_nominee_and_layer_decision(pool_dir, tmp_path):
+    from pipeline.funnel_events import FunnelEvents
+
+    write_core(pool_dir, [{"ticker": "NVDA", "note": "holding"}])
+    write_prior_pool(
+        pool_dir,
+        FRIDAY.isoformat(),
+        opportunity=[
+            prior_opportunity("OLD", score=3.0, low=2),
+            prior_opportunity("KEEP"),
+            prior_opportunity("QUIET", score=6.5),  # not re-nominated, streak 0 ⇒ stays
+        ],
+    )
+    runner = FakeRunner(
+        [
+            nomination_json(
+                nominee("AVGO", 7.5),  # pass + high ⇒ enter
+                nominee("MRVL", 5.0),  # pass + [exit, entry) ⇒ watch
+                nominee("LOWW", 3.0),  # pass + < exit ⇒ dropped
+                nominee("DOWN", 5.0),  # fetch error ⇒ gate fail + low ⇒ dropped
+                nominee("KEEP", 7.0),
+                nominee("0700.HK", 8.0),  # wrong session
+                nominee("AVGO", 9.9),  # duplicate
+            )
+        ]
+    )
+    fetcher = FakeFetcher({"DOWN": ConnectionError("down")})
+    events = FunnelEvents(tmp_path / "state", "us", RUN_DATE, "pool_builder")
+    build_pool("us", as_of=RUN_DATE, runner=runner, fetch_ohlcv=fetcher, funnel=events)
+
+    assert funnel_codes(events, "nominate") == {
+        "AVGO": ("excluded", "duplicate"),  # the dropped second occurrence
+        "MRVL": ("passed", "nominated"),
+        "LOWW": ("passed", "nominated"),
+        "DOWN": ("passed", "nominated"),
+        "KEEP": ("passed", "nominated"),
+        "0700.HK": ("excluded", "wrong-session"),
+    }
+    nominated = [e["ticker"] for e in events.emitted if e["code"] == "nominated"]
+    assert nominated.count("AVGO") == 1
+    pool = funnel_codes(events, "pool")
+    assert pool == {
+        "NVDA": ("passed", "core"),
+        "AVGO": ("passed", "opportunity-enter"),
+        "KEEP": ("passed", "opportunity-stay"),
+        "QUIET": ("passed", "opportunity-stay"),
+        "OLD": ("excluded", "removed-low-score-streak"),
+        "MRVL": ("excluded", "watch"),
+        "LOWW": ("excluded", "dropped-low-score"),
+        "DOWN": ("excluded", "dropped-gate-fail"),
+    }
+    by_ticker = {e["ticker"]: e for e in events.emitted if e["stage"] == "pool"}
+    assert by_ticker["DOWN"]["details"]["gate_rule"] == "fetch-error"
+    assert by_ticker["DOWN"]["details"]["gate"] == "fail"
+    assert by_ticker["AVGO"]["details"]["gate_rule"] == "bollinger-pass"
+    assert by_ticker["MRVL"]["reason"] == "score 5 in [exit 4, entry 6)"
+    assert by_ticker["LOWW"]["details"]["thresholds"] == {"entry": 6.0, "exit": 4.0}
+    # Review cb2e8d9: carried scores, not null, for members absent from today.
+    assert by_ticker["QUIET"]["details"]["score"] == 6.5
+    assert by_ticker["OLD"]["details"]["score"] == 3.0
+    assert by_ticker["KEEP"]["details"]["score"] == 7.0  # today's nomination
+
+
+@pytest.mark.unit
+def test_build_pool_records_cap_truncations(pool_dir, tmp_path):
+    from pipeline.funnel_events import FunnelEvents
+    from pipeline.pool_builder import OPPORTUNITY_CAP, WATCH_CAP
+
+    entrants = [nominee(f"E{i}", 9.0 - i * 0.1) for i in range(OPPORTUNITY_CAP + 1)]
+    watchers = [nominee(f"W{i:02d}", 5.5 - i * 0.01) for i in range(WATCH_CAP + 1)]
+    runner = FakeRunner([nomination_json(*entrants, *watchers)])
+    events = FunnelEvents(tmp_path / "state", "us", RUN_DATE, "pool_builder")
+    build_pool("us", as_of=RUN_DATE, runner=runner, fetch_ohlcv=FakeFetcher(), funnel=events)
+    pool = funnel_codes(events, "pool")
+    assert pool[f"E{OPPORTUNITY_CAP}"] == ("excluded", "cap-truncated")
+    assert pool[f"W{WATCH_CAP:02d}"] == ("excluded", "watch-cap")
+    assert pool["E0"] == ("passed", "opportunity-enter")
+    assert pool["W00"] == ("excluded", "watch")
+
+
+@pytest.mark.unit
+def test_carried_forward_pool_records_nomination_failure(pool_dir, tmp_path):
+    from pipeline.funnel_events import FunnelEvents
+
+    write_prior_pool(
+        pool_dir, FRIDAY.isoformat(),
+        opportunity=[prior_opportunity("AVGO")], watch=[prior_watch("MRVL")],
+    )
+    events = FunnelEvents(tmp_path / "state", "us", RUN_DATE, "pool_builder")
+    build_pool(
+        "us", as_of=RUN_DATE, runner=FakeRunner([RuntimeError("backend down")]),
+        fetch_ohlcv=FakeFetcher(), funnel=events,
+    )
+    (failure,) = [e for e in events.emitted if e["stage"] == "nominate"]
+    assert (failure["ticker"], failure["code"]) == (None, "nomination-failed")
+    assert "backend down" in failure["reason"]
+    assert funnel_codes(events, "pool") == {
+        "AVGO": ("passed", "carried-forward"),
+        "MRVL": ("excluded", "carried-forward"),
+    }
+
+
+@pytest.mark.unit
+def test_build_pool_default_events_land_in_the_state_dir(pool_dir, tmp_path, monkeypatch):
+    from pipeline.funnel_events import read_events
+
+    monkeypatch.setenv("TRADINGAGENTS_STATE_DIR", str(tmp_path / "state"))
+    runner = FakeRunner([nomination_json(nominee("AVGO", 7.5))])
+    build_pool("us", as_of=RUN_DATE, runner=runner, fetch_ohlcv=FakeFetcher())
+    events = read_events(tmp_path / "state", "us", RUN_DATE)
+    assert {(e["stage"], e["ticker"], e["code"]) for e in events} == {
+        ("nominate", "AVGO", "nominated"),
+        ("pool", "AVGO", "opportunity-enter"),
+    }
+
+
+@pytest.mark.unit
+def test_build_pool_default_emitter_config_error_never_escapes(pool_dir, monkeypatch, caplog):
+    """The pool is already written when the default emitter is built: a junk
+    config value only skips the events (review 6c8de48 finding 2)."""
+    caplog.set_level(logging.WARNING, logger="pipeline.funnel_events")
+    monkeypatch.setenv("TRADINGAGENTS_TIMEOUT_POOL_BUILDER", "junk")
+    runner = FakeRunner([nomination_json(nominee("AVGO", 7.5))])
+    result = build_pool(
+        "us", as_of=RUN_DATE, backend="claude", pool_dir=pool_dir,
+        runner=runner, fetch_ohlcv=FakeFetcher(),
+    )
+    assert result.outcome == "written"
+    assert "| written" in builder_log(pool_dir)
+    assert "funnel events skipped in _emit_pool_funnel" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# Held positions join core while held (user decision 2026-11-09)
+# ---------------------------------------------------------------------------
+
+
+def write_positions(tmp_path, positions):
+    ledger = tmp_path / "ledger"
+    ledger.mkdir(exist_ok=True)
+    (ledger / "positions.json").write_text(json.dumps({
+        "as_of": "2026-11-10T00:30:07Z", "next_session": None, "equity": 100000.0,
+        "positions": [{"ticker": t, "qty": qty, "avg_entry": 10.0, "last_fill_at": "2026-11-09T14:45:00Z",
+                       "market_value": 10.0 * qty, "unrealized_pl": 0.0, "tranches": 1,
+                       "open_orders": orders} for t, qty, orders in positions]}), encoding="utf-8")
+
+
+@pytest.mark.unit
+def test_a_held_name_joins_core_after_the_yaml_and_folds_its_opportunity_entry(pool_dir, tmp_path):
+    write_core(pool_dir, [{"ticker": "MSFT"}, {"ticker": "AAPL", "note": "long"}])
+    write_prior_pool(pool_dir, FRIDAY.isoformat(), opportunity=[prior_opportunity("HUM")])
+    write_positions(tmp_path, [("MSFT", 16.0, []), ("HUM", 5.0, []), ("0700.HK", 100.0, []),
+                               ("CRWD", 0.0, [{"client_order_id": "x", "leg": "entry", "price": 300.0}]),
+                               ("TSLA", 0.0, [])])
+    build_pool("us", as_of=RUN_DATE, runner=FakeRunner(["[]"]), fetch_ohlcv=FakeFetcher())
+    pool = read_written_pool(pool_dir)
+    assert [(c.ticker, c.note) for c in pool.core] == [
+        ("MSFT", None), ("AAPL", "long"),  # the yaml first, verbatim
+        ("CRWD", pool_builder.HELD_NOTE), ("HUM", pool_builder.HELD_NOTE)]  # a resting entry counts; flat TSLA does not
+    assert pool.opportunity == []  # HUM folds into core, never a cross-layer duplicate
+
+
+@pytest.mark.unit
+def test_a_closed_position_leaves_core_and_a_bad_snapshot_adds_nothing(pool_dir, tmp_path, capsys):
+    write_core(pool_dir, [{"ticker": "MSFT"}])
+    build_pool("us", as_of=RUN_DATE, runner=FakeRunner(["[]"]), fetch_ohlcv=FakeFetcher())
+    assert [c.ticker for c in read_written_pool(pool_dir).core] == ["MSFT"]  # no snapshot
+    assert "positions" not in capsys.readouterr().err  # a missing snapshot is silent
+    (tmp_path / "ledger").mkdir()
+    (tmp_path / "ledger" / "positions.json").write_text("{broken", encoding="utf-8")
+    build_pool("us", as_of=RUN_DATE, runner=FakeRunner(["[]"]), fetch_ohlcv=FakeFetcher())
+    assert [c.ticker for c in read_written_pool(pool_dir).core] == ["MSFT"]
+    assert "no held names added to core" in capsys.readouterr().err
+
+
+@pytest.mark.unit
+def test_a_held_cn_name_joins_only_the_cn_core(pool_dir, tmp_path):
+    write_core(pool_dir, [{"ticker": "600183.SS"}], session="cn")
+    write_positions(tmp_path, [("0700.HK", 100.0, []), ("MSFT", 16.0, [])])
+    build_pool("cn", as_of=RUN_DATE, runner=FakeRunner(["[]"]), fetch_ohlcv=FakeFetcher())
+    pool = read_written_pool(pool_dir, session="cn")
+    assert [c.ticker for c in pool.core] == ["600183.SS", "0700.HK"]
+
+
+@pytest.mark.unit
+def test_a_held_name_reaches_core_on_a_carried_forward_pool(pool_dir, tmp_path):
+    write_core(pool_dir, [{"ticker": "MSFT"}])
+    write_positions(tmp_path, [("HUM", 5.0, [])])
+    build_pool("us", as_of=RUN_DATE, runner=FakeRunner(["not json", "still not json"]), fetch_ohlcv=FakeFetcher())
+    pool = read_written_pool(pool_dir)
+    assert pool.carried_forward and [c.ticker for c in pool.core] == ["MSFT", "HUM"]
+
+
+@pytest.mark.unit
+def test_a_closed_position_drops_out_of_core_on_the_next_pool(pool_dir, tmp_path):
+    write_core(pool_dir, [{"ticker": "MSFT"}])
+    write_positions(tmp_path, [("HUM", 5.0, [])])
+    build_pool("us", as_of=FRIDAY, runner=FakeRunner(["[]"]), fetch_ohlcv=FakeFetcher())
+    assert [c.ticker for c in read_written_pool(pool_dir, date_str=FRIDAY.isoformat()).core] == ["MSFT", "HUM"]
+    write_positions(tmp_path, [("HUM", 0.0, [])])  # closed
+    build_pool("us", as_of=RUN_DATE, runner=FakeRunner(["[]"]), fetch_ohlcv=FakeFetcher())
+    pool = read_written_pool(pool_dir)
+    assert [c.ticker for c in pool.core] == ["MSFT"]
+    assert "HUM" not in {e.ticker for e in (*pool.opportunity, *pool.watch)}
+
+
+@pytest.mark.unit
+def test_held_names_join_core_only_where_core_is_analysed(pool_dir, tmp_path, monkeypatch):
+    monkeypatch.setenv("TRADINGAGENTS_CORE_ANALYSIS_SESSIONS", "us")
+    write_core(pool_dir, [{"ticker": "600183.SS"}], session="cn")
+    write_prior_pool(pool_dir, FRIDAY.isoformat(), session="cn", opportunity=[prior_opportunity("0700.HK")])
+    write_positions(tmp_path, [("0700.HK", 100.0, [])])
+    build_pool("cn", as_of=RUN_DATE, runner=FakeRunner(["[]"]), fetch_ohlcv=FakeFetcher())
+    pool = read_written_pool(pool_dir, session="cn")
+    assert [c.ticker for c in pool.core] == ["600183.SS"]  # catalyst-only cn: it keeps its opportunity coverage
+    assert [e.ticker for e in pool.opportunity] == ["0700.HK"]
+
+
+@pytest.mark.unit
+def test_an_odd_symbol_or_a_junk_config_never_fails_the_build(pool_dir, tmp_path, monkeypatch, capsys):
+    write_core(pool_dir, [{"ticker": "MSFT"}])
+    write_positions(tmp_path, [("", 1.0, []), ("BTC/USD", 1.0, []), ("hum ", 2.0, [])])
+    result = build_pool("us", as_of=RUN_DATE, runner=FakeRunner(["[]"]), fetch_ohlcv=FakeFetcher())
+    assert result.outcome == "written"
+    assert [c.ticker for c in read_written_pool(pool_dir).core] == ["MSFT", "HUM"]
+    assert capsys.readouterr().err.count("is not a pipeline ticker") == 2
+    monkeypatch.setenv("TRADINGAGENTS_CORE_ANALYSIS_SESSIONS", "mars")
+    assert pool_builder.held_core_entries("us", {"MSFT"}, tmp_path / "ledger") == []
+    assert "no held names added to core" in capsys.readouterr().err
+
+
+@pytest.mark.unit
+def test_a_core_yaml_entry_in_another_case_is_not_added_twice(pool_dir, tmp_path):
+    write_core(pool_dir, [{"ticker": "msft"}])
+    write_positions(tmp_path, [("MSFT", 16.0, [])])
+    assert pool_builder.held_core_entries("us", {"msft"}, tmp_path / "ledger") == []
+
+
+@pytest.mark.unit
+def test_a_stale_snapshot_still_covers_its_names_with_a_warning(pool_dir, tmp_path, capsys):
+    write_core(pool_dir, [{"ticker": "MSFT"}])
+    write_positions(tmp_path, [("HUM", 5.0, [])])  # as_of 2026-11-10T00:30Z: 11-09 in New York
+    nxt = date(2026, 11, 10)  # the next us slot: yesterday's entries may be missing
+    assert [c.ticker for c in pool_builder.held_core_entries("us", {"MSFT"}, tmp_path / "ledger", nxt)] == ["HUM"]
+    assert "not refreshed since 2026-11-09" in capsys.readouterr().err
+    pool_builder.held_core_entries("cn", set(), tmp_path / "ledger", date(2026, 11, 10))  # 08:30 Shanghai, same day
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.unit
+def test_a_held_name_folds_its_opportunity_entry_in_any_case(pool_dir, tmp_path):
+    write_core(pool_dir, [{"ticker": "MSFT"}])
+    write_prior_pool(pool_dir, FRIDAY.isoformat(), opportunity=[prior_opportunity("Hum")])
+    write_positions(tmp_path, [("HUM", 5.0, [])])
+    build_pool("us", as_of=RUN_DATE, runner=FakeRunner(["[]"]), fetch_ohlcv=FakeFetcher())
+    pool = read_written_pool(pool_dir)
+    assert [c.ticker for c in pool.core] == ["MSFT", "HUM"] and pool.opportunity == []
+
+
+@pytest.mark.unit
+def test_rebuilding_a_past_date_warns_that_positions_are_today_s(tmp_path, capsys):
+    write_positions(tmp_path, [("HUM", 5.0, [])])  # as_of 2026-11-10
+    pool_pinned = pool_builder.held_core_entries("us", set(), tmp_path / "ledger", date(2026, 11, 2))
+    assert [c.ticker for c in pool_pinned] == ["HUM"]
+    assert "rebuilding 2026-11-02 with the positions of 2026-11-09" in capsys.readouterr().err
+    pool_builder.held_core_entries("us", set(), tmp_path / "ledger", date(2026, 11, 9))  # a same-day NY rerun
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.unit
+def test_build_pool_passes_its_run_date_to_the_snapshot_check(pool_dir, tmp_path, capsys):
+    write_core(pool_dir, [{"ticker": "MSFT"}])
+    write_positions(tmp_path, [("HUM", 5.0, [])])  # 2026-11-09 in New York
+    build_pool("us", as_of=date(2026, 11, 10), runner=FakeRunner(["[]"]), fetch_ohlcv=FakeFetcher())
+    assert "positions snapshot not refreshed since 2026-11-09" in capsys.readouterr().err
+
+
+@pytest.mark.unit
+def test_a_carried_forward_pool_folds_a_held_member_in_any_case(pool_dir, tmp_path):
+    write_core(pool_dir, [{"ticker": "MSFT"}])
+    write_prior_pool(pool_dir, FRIDAY.isoformat(), opportunity=[prior_opportunity("Hum")],
+                     watch=[prior_watch("crwd")])
+    write_positions(tmp_path, [("HUM", 5.0, []), ("CRWD", 1.0, [])])
+    build_pool("us", as_of=RUN_DATE, runner=FakeRunner(["not json", "still not json"]), fetch_ohlcv=FakeFetcher())
+    pool = read_written_pool(pool_dir)
+    assert pool.carried_forward and [c.ticker for c in pool.core] == ["MSFT", "CRWD", "HUM"]
+    assert pool.opportunity == [] and pool.watch == []
+
+
+@pytest.mark.unit
+def test_a_corrupted_snapshot_date_never_fails_the_build(pool_dir, tmp_path, capsys):
+    write_core(pool_dir, [{"ticker": "MSFT"}])
+    write_positions(tmp_path, [("HUM", 5.0, [])])
+    path = tmp_path / "ledger" / "positions.json"
+    path.write_text(path.read_text().replace("2026-11-10T00:30:07Z", "0001-01-01T00:00:00Z"))
+    result = build_pool("us", as_of=RUN_DATE, runner=FakeRunner(["[]"]), fetch_ohlcv=FakeFetcher())
+    assert result.outcome == "written" and [c.ticker for c in read_written_pool(pool_dir).core] == ["MSFT", "HUM"]
+
+
+# ---------------------------------------------------------------------------
+# specs/llm-cost.md R14 — the nomination's web-search cap
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_nomination_prompt_carries_the_search_cap(pool_dir, monkeypatch):
+    write_core(pool_dir, [{"ticker": "NVDA"}])
+    monkeypatch.setenv("TRADINGAGENTS_POOL_MAX_SEARCHES", "12")
+    runner = FakeRunner([nomination_json(nominee())])
+    build_pool("us", as_of=RUN_DATE, runner=runner, fetch_ohlcv=FakeFetcher())
+    (_backend, prompt), = runner.calls
+    assert ("and the next ~4 weeks. Run at most 12 web searches in total; spend them where "
+            "fresh catalysts matter most. Allowed `catalyst_type`") in prompt
+
+
+@pytest.mark.unit
+def test_uncapped_nomination_prompt_is_the_original(pool_dir, monkeypatch):
+    write_core(pool_dir, [{"ticker": "NVDA"}])
+    monkeypatch.delenv("TRADINGAGENTS_POOL_MAX_SEARCHES", raising=False)
+    runner = FakeRunner([nomination_json(nominee())])
+    build_pool("us", as_of=RUN_DATE, runner=runner, fetch_ohlcv=FakeFetcher())
+    (_backend, prompt), = runner.calls
+    assert "and the next ~4 weeks. Allowed `catalyst_type` values (use exactly these):" in prompt
+    assert "Run at most" not in prompt
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("raw", ["twelve", "4"])
+def test_a_junk_pool_cap_fails_before_the_nomination(pool_dir, monkeypatch, raw):
+    write_core(pool_dir, [{"ticker": "NVDA"}])
+    monkeypatch.setenv("TRADINGAGENTS_POOL_MAX_SEARCHES", raw)
+    runner = FakeRunner([])
+    with pytest.raises(pool_builder.BuilderError, match="TRADINGAGENTS_POOL_MAX_SEARCHES"):
+        build_pool("us", as_of=RUN_DATE, runner=runner, fetch_ohlcv=FakeFetcher())
+    assert runner.calls == []
+    assert not (pool_dir / "us" / f"{RUN_DATE}.json").exists()

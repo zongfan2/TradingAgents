@@ -32,8 +32,9 @@ investigate, not an instruction to accept blindly.
 ### Claude Code — independent verifier
 
 Claude receives a bounded review packet after Codex has a coherent change. It
-checks the governing specs and contracts, reviews the diff, runs targeted tests,
-adds adversarial test ideas, and reports findings. The runner always checks out
+checks the governing specs and contracts, reviews the diff and deterministic
+Layer 1 evidence, adds adversarial test ideas, and reports findings. Claude has
+only Read capability; it does not run shell commands. The runner always checks out
 the head revision into an isolated temporary worktree and starts Claude there;
 the primary worktree is never exposed as Claude's writable working directory.
 Any experiment stays in the temporary worktree, which is removed after the
@@ -81,6 +82,12 @@ Claude gets the review packet defined below and returns the structured report.
 A required Claude verdict of `fail`, an invalid report, a timeout, or missing
 authentication blocks merge until Claude passes or the user records a waiver.
 A `warn` verdict requires Codex to disposition every finding before completion.
+When Layer 2 is explicitly optional and Claude authentication is unavailable,
+only the Claude invocation is suppressed: tracked cleanliness, exact base/head
+resolution, detached exact-head creation, and Layer 1 in that checkout must
+still succeed before the command may continue with no report. Invalid refs and
+Layer 1 failures remain blocking, and this path never invokes Claude or writes
+a review report.
 
 ### Layer 3 — live integration
 
@@ -140,19 +147,19 @@ escalate any change to Claude when uncertainty remains.
 
 Codex provides Claude with a bounded packet so the review is reproducible:
 
-- repository path, base SHA, and head SHA;
+- detached-checkout identity, base SHA, and head SHA;
 - changed-file list and diff;
 - governing component specs and data contracts;
 - requested behavior and acceptance criteria;
 - Codex's risk classification and known limitations;
 - exact Layer 1 commands and results;
 - the original symptom and regression test for a bug fix;
-- explicit permission boundaries, including no primary-worktree edits and no
+- explicit permission boundaries, including no primary-worktree access and no
   external integration calls unless Layer 3 was requested. The Claude model
   call required by Layer 2 is not itself a Layer 3 test.
 
-The packet excludes `.env`, credentials, unrelated untracked files, generated
-runtime data, and prior model reasoning.
+The packet excludes primary-worktree paths, `.env`, credentials, unrelated
+untracked files, generated runtime data, and prior model reasoning.
 
 ## Claude Report Contract
 
@@ -194,11 +201,117 @@ The JSON report is authoritative for automation:
 Allowed verdicts are `pass`, `warn`, and `fail`; severities are `critical`,
 `high`, `medium`, and `low`; reviewer is `claude` or `user-waiver`. A user-waiver
 report always has verdict `warn`, a non-null waiver object, and no fabricated
-Claude tests or findings. A report is valid only when `head_sha` equals the
-revision being handed off. Re-reviewing a changed revision creates a new report.
-The Markdown companion is for humans and must not contradict the JSON verdict.
+Claude tests or findings. Claude report verdicts are deterministic: any failed
+test produces `fail`; otherwise any `not_run` test produces at least `warn`;
+passing tests are neutral; critical/high findings produce `fail`; other
+findings or limitations produce at least `warn`; only evidence with none of
+those conditions produces `pass`. Every Claude report must store exactly the
+verdict recomputed from its tests, findings, and limitations, so contradictory
+persisted JSON is schema-invalid. The user-waiver shape is the sole explicit
+exception: it stores `warn`, no tests or findings, and its waiver limitation.
+A report is valid only when `head_sha` equals the revision being handed off.
+Re-reviewing a changed revision creates a new report. The Markdown companion is
+for humans and must not contradict the JSON verdict.
 
 ## End-to-End Development Flow
+
+### 2026-09-05 efficiency revision (user-approved scope)
+
+The four approved improvements are evidence handoff, navigable review context,
+stage timing, and a concise finding-disposition handoff. They do not replace
+Claude with GPT, loosen Read-only permissions, or change `compute_verdict`.
+
+- Layer 1 remains mandatory in the detached exact-head checkout. The harness
+  supplies the three successful normalized commands in persisted `tests_run`;
+  their summaries explicitly identify harness execution. Only allowlisted pytest
+  counts are extracted from captured output, never arbitrary stdout/stderr.
+  Claude returns `tests_run: []`; an attempted model-authored test attestation is
+  rejected rather than silently trusted, removed, or converted to pass.
+  Normalized command attestations derive from the offline gate's step builder,
+  with regression coverage for gate argument and ordering changes.
+  Before running Layer 1, the isolated target's offline gate source must match
+  the invoking harness's definition byte-for-byte. A historical `--head` with a
+  different gate definition fails before subprocess/model execution; use that
+  revision's matching harness rather than falsely attesting current commands.
+  Packet summaries and failure-step attribution use the same authoritative
+  step names rather than maintaining a separate tests/lint/diff list.
+- Claude may return `review_notes` for informational scope/permission statements
+  and positive confirmations. These notes go to the per-run diagnostic archive,
+  not the v1 report's `limitations`. `limitations` continues to mean material
+  missing verification; every actual finding/limitation retains its old verdict
+  effect. Existing v1 reports and user-waiver behavior remain unchanged. Historical
+  reports are never normalized or rewritten to remove warnings.
+  Notes are bounded to 32 entries of 4000 characters each and must encode as
+  UTF-8; invalid notes fail schema validation before any report publication.
+  The UTF-8 requirement also covers every textual field of a new Claude
+  judgment, including findings and limitations. The staging layer validates
+  text before creating a temporary file as a second line of defense.
+- The packet contains an exact-head file/heading/function navigation index.
+  Explicit repeatable `--context-file` paths must be safe repository-relative,
+  non-secret source/spec/test files present in that detached checkout; symlinks,
+  hidden paths, traversal and missing files are rejected. Navigation is a reading
+  aid, not a substitute for independent source inspection. Findings must provide
+  structured file and positive line fields, or explain why location is unknown.
+  The packet distinguishes approved tradeoffs from defects and docs-only scope
+  from unimplemented requirements; it must not instruct the reviewer to pass.
+- Each authenticated review run has a random run ID and a diagnostic JSON under
+  `verification/runs/<head-sha>/<run-id>/`. It records exact identity, stage
+  start/end and monotonic durations, packet byte count/hash, safe failure category,
+  and informational notes. Stage transitions are emitted to stderr; stdout keeps
+  its existing final-result contract. Raw subprocess output, secrets, primary
+  paths and model reasoning are not diagnostic artifacts. An unfinished archive
+  means interrupted/unknown, not a successful review. Timings measure the whole
+  Claude CLI boundary, not unobserved provider reasoning time.
+  Stderr progress is best-effort: a closed progress channel cannot discard an
+  otherwise completed review. Required on-disk diagnostics remain fail-closed.
+- Completed per-run archives retain the validated JSON/Markdown report before
+  updating the existing `<head>.claude.*` convenience paths. Repeated reviews of
+  the same head therefore retain prior attempts. Before replacement, any existing
+  pair (including pre-upgrade evidence) is validated and preserved byte-for-byte
+  under the new run's `previous/` directory; invalid or symlinked prior evidence
+  blocks replacement. Diagnostic or archive write
+  failure blocks success; failure recording must not mask the original error.
+  Optional missing-auth behavior still runs Layer 1 without creating a report.
+  Claude Read-deny rules include the selected report root, configured default
+  and standard verification root as well as preexisting repository boundaries,
+  so prior reports and benchmark findings are not review context. These explicit
+  denials supplement the instruction to read only the isolated checkout; they
+  are not a claim of a complete host-filesystem sandbox.
+  Rollback backups use bytes, preserving CRLF and non-UTF-8 legacy Markdown.
+  Existing Markdown has no authoritative schema: it is preserved verbatim;
+  malformed authoritative JSON still blocks replacement. Replacing an orphan
+  non-UTF-8 Markdown artifact is permitted only after its bytes are archived.
+- The human report starts with a numbered findings index linking each item to its
+  structured location. Full evidence remains below; Codex dispositions are not
+  invented by the renderer. This supports targeted parallel checks and avoids
+  reading both JSON and Markdown to discover the same findings.
+
+The explicitly requested GPT comparison is a separate, bounded live experiment:
+use existing authenticated CLI subscriptions, identical frozen source material,
+no tools or external integration access, fixed parameters and reported limits.
+Archive results under `verification/benchmarks/`, never as a Claude gate report.
+Measure wall time and review quality separately; unsupported models, timeouts,
+single-sample uncertainty and unequal provider internals remain visible.
+If the Codex CLI cannot hide `apply_patch`, retain read-only sandboxing with all
+other external tools disabled; only samples with zero observed tool invocations
+qualify as packet-only. Record the tool-visibility difference, reject tool-using
+samples, and never loosen the sandbox to complete a benchmark.
+
+Example explicit reading navigation for a workflow review:
+
+```bash
+.venv/bin/python -m devtools.verification.claude_review run --base HEAD~1 --head HEAD \
+  --acceptance "Verify the committed workflow change and its regression tests" \
+  --risk "mandatory: verification interface and evidence integrity" \
+  --original-symptom "Reviewer test attribution and timing were ambiguous" \
+  --context-file devtools/verification/models.py \
+  --context-file tests/test_claude_review.py
+```
+
+Stage progress appears on stderr during the run. After completion, use the normal
+`check --head HEAD` command; inspect `runs/<head>/<run-id>/run.json` for timings and
+safe reason codes, and the Markdown finding index for targeted disposition. A
+diagnostic artifact is not an acceptance report and does not override `check`.
 
 1. Codex reads the contract and component spec before changing a shared interface.
 2. Feature work uses design and implementation planning; bug work uses systematic
@@ -251,7 +364,9 @@ review, and its output remains governed by the brief evaluation contracts.
 
 - Layer 1 failure: block immediately and report the failing command.
 - Required Layer 2 unavailable or invalid: block merge; do not silently downgrade.
-- Optional Layer 2 unavailable: record a warning and continue only after Layer 1.
+- Optional Layer 2 authentication unavailable: suppress only Layer 2 and
+  continue without a report only after tracked-clean/ref preflights and Layer 1
+  pass in a detached exact-head checkout; invalid refs and Layer 1 failures block.
 - Claude `fail`: block until corrected and re-reviewed, or explicitly waived.
 - Claude `warn`: Codex dispositions are mandatory; unresolved critical/high
   findings block completion.

@@ -10,6 +10,7 @@ one-JSON-line stdout discipline, and the crash exit code the parent maps to a
 from __future__ import annotations
 
 import json
+from enum import Enum
 from types import SimpleNamespace
 
 import pytest
@@ -157,6 +158,48 @@ def test_normalize_decision():
     assert run_one.normalize_decision(None, None) == "HOLD"
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("plan_action", ["BUY", "SELL", "HOLD", None])
+@pytest.mark.parametrize(
+    "rating,expected",
+    [("Buy", "BUY"), ("Overweight", "BUY"), ("Hold", "HOLD"),
+     ("Underweight", "HOLD"), ("Sell", "SELL")],
+)
+def test_five_tier_signal_never_falls_back_to_trader_action(rating, expected, plan_action):
+    """Known PM ratings must control direction, including unsupported partial trims."""
+    plan = {"action": plan_action} if plan_action is not None else None
+    assert run_one.normalize_decision("  " + rating.swapcase() + "  ", plan) == expected
+
+
+@pytest.mark.unit
+def test_rating_projection_covers_canonical_vocabulary():
+    # Keep this import local: the analysis child sets its environment before
+    # importing tradingagents. New tiers require an explicit execution policy.
+    from tradingagents.agents.schemas import PortfolioRating
+    from tradingagents.agents.utils.rating import RATINGS_5_TIER
+
+    assert tuple(r.value for r in PortfolioRating) == RATINGS_5_TIER
+    expected = {
+        "Buy": "BUY", "Overweight": "BUY", "Hold": "HOLD",
+        "Underweight": "HOLD", "Sell": "SELL",
+    }
+    assert set(RATINGS_5_TIER) == set(expected)
+    assert len(RATINGS_5_TIER) == len(expected)
+    for rating in RATINGS_5_TIER:
+        for action in ("BUY", "SELL", "HOLD"):
+            assert run_one.normalize_decision(rating, {"action": action}) == expected[rating]
+
+
+@pytest.mark.unit
+def test_five_tier_enum_is_normalized_by_its_value():
+    class Rating(str, Enum):
+        UNDERWEIGHT = "Underweight"
+        OVERWEIGHT = "Overweight"
+
+    assert run_one.normalize_decision(Rating.UNDERWEIGHT, {"action": "BUY"}) == "HOLD"
+    assert run_one.normalize_decision(Rating.OVERWEIGHT, {"action": "SELL"}) == "BUY"
+
+
 # ---------------------------------------------------------------------------
 # argv/env contract
 # ---------------------------------------------------------------------------
@@ -258,7 +301,7 @@ def test_main_emits_exactly_one_json_line(child_env, capsys):
     rc = run_one.main(
         [
             "--ticker", "NVDA", "--date", "2026-08-07", "--session", "us",
-            "--arm", "brief", "--position-context", "- qty: 12",
+            "--arm", "brief", "--position-context", "Position state: LONG\n- qty: 12",
         ],
         graph_factory=factory,
     )
@@ -276,8 +319,99 @@ def test_main_emits_exactly_one_json_line(child_env, capsys):
     assert result["repair_used"] is False
     assert result["report_dir"] == "/reports/NVDA"
     # The graph factory received the position context; propagate saw the run.
-    assert factories == [("- qty: 12", False)]
+    assert factories == [("Position state: LONG\n- qty: 12", False)]
     assert graph.calls == [("NVDA", "2026-08-07", "stock")]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("context", "signal", "decision", "held_back"), [
+    ("Position state: UNKNOWN\n- reason: stale", "Buy", "HOLD", True),
+    ("Position state: UNKNOWN\n- reason: stale", "Sell", "HOLD", True),
+    ("Position state: UNKNOWN\n- reason: stale", "Hold", "HOLD", False),
+    ("- qty: 12", "Buy", "HOLD", True),  # names no state: not a known position
+    ("Position state: FLAT", "Buy", "BUY", False),
+    ("Position state: LONG\n- qty: 12", "Sell", "SELL", False),
+    (None, "Buy", "BUY", False),  # no claim at all (CN/HK, a bare manual run)
+])
+def test_an_unknown_position_cannot_authorize_a_trade(
+    child_env, capsys, context, signal, decision, held_back,
+):
+    """specs/analysis-runner.md "Position state": enforced on the result, not
+    only asked of the agents; the raw rating and the plan stay visible."""
+    argv = ["--ticker", "NVDA", "--date", "2026-08-07", "--session", "us", "--arm", "brief"]
+    if context is not None:
+        argv += ["--position-context", context]
+    graph = FakeGraph(fenced(VALID_PLAN), signal=signal)
+    assert run_one.main(argv, graph_factory=lambda ctx, debug: graph) == 0
+    result = parse_result_line(capsys.readouterr().out.strip())
+    assert result["decision"] == decision
+    assert result["position_unknown_hold"] is held_back
+    assert result["pm_rating"] == signal
+    assert result["plan"] == VALID_PLAN
+
+
+class _Rating(Enum):
+    OVERWEIGHT = "Overweight"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("signal,expected", [
+    (_Rating.OVERWEIGHT, "Overweight"),  # Enum ⇒ its value
+    ("  **Strong\n   buy**  " + "x" * 60, ("**Strong buy** " + "x" * 60)[:40]),
+    (None, None),
+    ("   ", None),
+])
+def test_result_payload_carries_the_raw_pm_rating(child_env, capsys, signal, expected):
+    graph = FakeGraph(fenced(VALID_PLAN), signal=signal)
+    rc = run_one.main(
+        ["--ticker", "NVDA", "--date", "2026-08-07", "--session", "us", "--arm", "brief"],
+        graph_factory=lambda position_context, debug: graph,
+    )
+    assert rc == 0
+    (line,) = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+    result = parse_result_line(line)
+    assert result["pm_rating"] == expected
+    if expected is not None:
+        assert len(result["pm_rating"]) <= 40 and "\n" not in result["pm_rating"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("rating,trader_action,decision,eligible", [
+    ("Underweight", "BUY", "HOLD", False),
+    ("Underweight", "SELL", "HOLD", False),
+    ("Overweight", "BUY", "BUY", True),
+    ("Overweight", "SELL", "BUY", False),
+    ("Sell", "BUY", "SELL", False),
+    ("Sell", "SELL", "SELL", True),
+])
+def test_child_pm_rating_preserves_plan_and_requires_agreement(
+    child_env, capsys, rating, trader_action, decision, eligible,
+):
+    from pipeline.contracts.ledger import DecisionRecord
+    from pipeline.execution_adapter import is_execution_candidate
+    from tradingagents.graph.signal_processing import SignalProcessor
+
+    plan = {**VALID_PLAN, "action": trader_action}
+    signal = SignalProcessor().process_signal(
+        f"**Rating**: {rating}\nThe earlier Buy thesis was discussed before the final rating."
+    )
+    graph = FakeGraph(fenced(plan), signal=signal)
+    rc = run_one.main(
+        ["--ticker", "NVDA", "--date", "2026-08-07", "--session", "us", "--arm", "brief"],
+        graph_factory=lambda ctx, debug: graph,
+    )
+    result = parse_result_line(capsys.readouterr().out.strip())
+    assert rc == 0
+    assert result["decision"] == decision
+    assert result["plan"] == plan
+    record = DecisionRecord(
+        run_id="2026-08-07-us-NVDA-brief-1", date="2026-08-07", session="us", ticker="NVDA",
+        arm="brief", preset="test", trigger="core", macro_eval_verdict="pass",
+        ticker_eval_verdict="pass", decided_at="2026-08-07T13:00:00Z",
+        inputs={"macro_brief": None, "ticker_brief": None, "pool": None, "config_digest": "test"},
+        decision=result["decision"], plan=result["plan"], plan_valid=True,
+    )
+    assert is_execution_candidate(record) is eligible
 
 
 @pytest.mark.unit

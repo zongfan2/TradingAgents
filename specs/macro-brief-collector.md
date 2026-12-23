@@ -33,15 +33,63 @@ The robust version below replaces this one-liner.
   The prompt template gains a session block: the `cn` render emphasizes the
   Asia session setup (overnight US close, Asia calendars); the `us` render
   recaps the Asia session and US pre-market data (releases land 08:30 ET).
+  Coverage rules (2026-11-06, after the 11-05 review: Qualcomm's guide after
+  the 11-04 close went unmentioned before a −5.5% Nasdaq day, the midterm
+  result was read only as relief, and all six Impact lines were `mixed`):
+  Growth & Earnings always covers results and guidance released after the
+  previous close and before the open by mega-caps and sector bellwethers
+  (semiconductors / AI infrastructure first), naming each report found with
+  its date, the guidance versus consensus and the move it caused — or the
+  names searched when none was found; Geopolitics states an election or
+  policy outcome's second-order sector effects; the Watchlist adds the
+  session's latest tape — `us`: US index futures and the largest pre-market
+  movers; `cn`: the last US session's close and after-hours movers and the
+  Asian index futures — with reasons, or says it was not found. (A
+  "dominant direction instead of `mixed`" rule was tried and dropped: on a
+  re-collection of 11-05 it turned four sections `bullish` on a −4.4% day —
+  a forced call is worse than honest uncertainty; an all-`mixed` brief with
+  no reason given is a `minor` coverage flag for the evaluator,
+  specs/macro-brief-evaluator.md.)
+  Source-conflict rule (2026-11-28, after the us briefs of 11-25 and 11-27
+  failed eval for holding NVIDIA's board's ~11-17 "no plans to reinstate
+  Huang" against its confirmed 11-23 reinstatement and the +31 % day, and
+  11-27's dated a September Dell article as a 11-24 report): when sources
+  disagree the latest dated primary source wins; a past event dated to a
+  day needs a source published on or after it, and older context keeps its
+  own date; a statement a later event reversed is reported as superseded,
+  with both dates, never used to dismiss the later event; before calling a
+  market-moving report unreliable the writer checks the issuer's own
+  newsroom or filings and the price move. The ticker prompt carries the
+  same rule (specs/ticker-brief-collector.md R2).
+  Verification rule (2026-12-22, after the 2026-12-18 evaluation: four
+  `major` flags, among them a Dow/Nasdaq miscitation, and coverage 3.5 —
+  the evaluator fetches cited pages and flags `major` a URL that does not
+  contain its claim): before citing a figure the writer confirms the page
+  states that number for that same index or instrument and session date
+  (opening it when the search result does not show that); writes the
+  instrument's exact name, its session date and whether it is a close, an
+  intraday or a futures / pre-market level; never lets one source stand
+  for several indexes it does not quote; ends research with a sweep for
+  what moved the session's markets in the trailing 48 hours and works in
+  what it missed; states only what its citation supports — a cause needs a
+  source that gives it, interpretation stays in the Impact lines, anything
+  unconfirmed is `unverified` or left out. Sections, citations, Impact
+  lines and the search budget are unchanged.
 - **R2 — Generate**: invoke the deep-search backend. The primary backend is
   selectable via config `collect_backend` (env `TRADINGAGENTS_COLLECT_BACKEND`),
-  default `codex` per D19 — `codex exec` with web search enabled
-  (`--skip-git-repo-check`: components inherit an arbitrary cwd). The codex
-  invocation deliberately passes no `--model` (unlike the evaluator's pinned
-  `gpt-5.6-terra`): collection rides the codex CLI's user-configured default
-  model, and the stamped generator id stays the CLI-level `codex-deep-search`
-  per R1. The other
-  backend is `claude -p` with WebSearch/WebFetch allowed; an explicit
+  default `claude` per D20 — a hermetic web-only `claude -p` (`--safe-mode`,
+  `--tools WebSearch,WebFetch`, `--strict-mcp-config`, `--permission-mode
+  dontAsk`, `--no-session-persistence`) pinned to config
+  `claude_collect_model` / `claude_collect_effort` (default
+  `claude-sonnet-5-5` / `medium`) with `--output-format json`: the brief is
+  the envelope's `result`, an unusable envelope is a backend failure, and the
+  envelope's usage is appended to `claude_usage.jsonl` (best-effort; a failed
+  call that still printed an envelope is logged as `outcome: error`). The
+  stamped generator id stays the CLI-level `claude-deep-search` per R1. The
+  other backend is `codex exec` with web search enabled
+  (`--skip-git-repo-check`: components inherit an arbitrary cwd); it
+  deliberately passes no `--model` and rides the codex CLI's user-configured
+  default model, stamping `codex-deep-search`. An explicit
   `--backend claude|codex` overrides the config default per invocation so
   collector quality itself can be compared later.
 - **R3 — Validate before write** (all checks are hard failures unless marked
@@ -49,7 +97,10 @@ The robust version below replaces this one-liner.
   match the filename; `generator` matches the invoked backend; all 7 sections
   present in order; ≥ 8 distinct citation URLs **counted from the body** (and
   frontmatter `sources_count` equals that body count — never trust the
-  self-reported number); `**Impact**:` lines present in sections 1–6; word
+  self-reported number: before validating each attempt the collector
+  overwrites a single top-level `sources_count:` line with the body count,
+  so a model miscount never discards a brief; the floor still applies to the
+  body count); `**Impact**:` lines present in sections 1–6; word
   count within 500–2500 (hard bounds; additionally warn when outside the
   800–1500 target). On validation failure: retry once with the validator's
   error list appended to the prompt; then fail.
@@ -68,6 +119,13 @@ The robust version below replaces this one-liner.
   it once per session slot (see [orchestrator.md](orchestrator.md)); `--date`
   backfill remains available for catch-up.
 
+### Runtime deadline policy (P0)
+
+The first attempt receives the component budget minus headroom (the current
+headroom is 120 seconds). Retry does not receive a speculative half-budget:
+it may consume only the remaining time before the same absolute component
+deadline. A retry that has no positive remainder fails immediately.
+
 ## Non-goals
 
 - No reading of TradingAgents state, results, pools, or presets.
@@ -77,8 +135,8 @@ The robust version below replaces this one-liner.
 
 ## Acceptance criteria
 
-1. Fresh machine + logged-in `codex` CLI (the D19 default backend; a logged-in
-   `claude` CLI for `--backend claude`) → one command per session produces a
+1. Fresh machine + logged-in `claude` CLI (the D20 default backend; a logged-in
+   `codex` CLI for `--backend codex`) → one command per session produces a
    contract-valid `YYYY-MM-DD.<session>.md`; a second run for the same session
    and day exits 0 without rewriting.
 2. Killing the process mid-run leaves no partial file.

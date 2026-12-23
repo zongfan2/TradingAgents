@@ -120,6 +120,30 @@ def test_sell_is_schema_and_hygiene_only():
 
 
 @pytest.mark.unit
+def test_sell_targets_need_not_ascend():
+    # Bearish targets are written nearest-first (descending): valid for SELL.
+    sell = make_plan(action="SELL", entry_zone=[560.0, 615.0], stop=646.33,
+                     targets=[518.0, 500.39])
+    assert ledger.validate_trade_plan(sell, LAST_CLOSE, ATR14) == []
+    ascending = make_plan(action="SELL", targets=[500.39, 518.0])
+    assert ledger.validate_trade_plan(ascending, LAST_CLOSE, ATR14) == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("action", ["SELL", "HOLD"])
+def test_non_buy_targets_still_reject_duplicates_and_bad_prices(action):
+    dup = ledger.validate_trade_plan(make_plan(action=action, targets=[500.0, 500.0]),
+                                     LAST_CLOSE, ATR14)
+    assert any("contain duplicates" in v for v in dup), dup
+    bad = ledger.validate_trade_plan(make_plan(action=action, targets=[518.0, NAN]),
+                                     LAST_CLOSE, ATR14)
+    assert any("non-finite" in v for v in bad), bad
+    many = ledger.validate_trade_plan(make_plan(action=action, targets=[3.0, 2.0, 1.0]),
+                                      LAST_CLOSE, ATR14)
+    assert any("1-2 entries" in v for v in many), many
+
+
+@pytest.mark.unit
 def test_hold_is_trivially_valid_but_hygiene_still_applies():
     hold = ledger.TradePlan.model_validate({"action": "HOLD", "conviction": 0.5})
     assert ledger.validate_trade_plan(hold, LAST_CLOSE, ATR14) == []
@@ -280,6 +304,22 @@ def test_decision_record_lenient_parse_warns_on_unknown_field(caplog):
     assert "experimental_note" in caplog.text
 
 
+@pytest.mark.unit
+def test_position_unknown_is_written_only_when_true():
+    """An older row reads false and dumps unchanged (the funnel snapshot hashes
+    these dumps); a marked row keeps the bit through a write and a read."""
+    old = ledger.DecisionRecord.parse_lenient(decision_dict())
+    known = ledger.DecisionRecord.model_validate(decision_dict(position_unknown=False))
+    assert old.position_unknown is False and known == old
+    for record in (old, known):
+        assert "position_unknown" not in record.model_dump(mode="json", by_alias=True)
+        assert set(record.model_dump(mode="json")) == set(decision_dict())
+    marked = ledger.DecisionRecord.model_validate(decision_dict(position_unknown=True))
+    dumped = marked.model_dump(mode="json")
+    assert dumped == {**old.model_dump(mode="json"), "position_unknown": True}
+    assert ledger.DecisionRecord.model_validate(dumped) == marked
+
+
 def order_dict(**overrides):
     data = {
         "run_id": "2026-08-03-us-NVDA-brief-1",
@@ -364,6 +404,7 @@ def test_positions_snapshot_contract_example_parses():
     snapshot = ledger.PositionsSnapshot.model_validate(
         {
             "as_of": "2026-08-04T12:20:00Z",
+            "next_session": "2026-08-05",
             "equity": 99985.65,
             "positions": [
                 {
@@ -386,6 +427,36 @@ def test_positions_snapshot_contract_example_parses():
         }
     )
     assert snapshot.positions[0].open_orders[0].leg == "stop"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "next_session",
+    ["2026-11-25", "2026-11-24", "2026-12-10"],  # same day, before, > 14 days
+)
+def test_positions_snapshot_rejects_next_session_outside_window(next_session):
+    payload = {"as_of": "2026-11-25T20:00:00Z", "next_session": next_session, "equity": 1.0}
+    with pytest.raises(ValidationError, match="next_session"):
+        ledger.PositionsSnapshot.model_validate(payload)
+    with pytest.raises(ValidationError, match="next_session"):
+        ledger.PositionsSnapshot.parse_lenient(payload)  # readers reject it too
+
+
+@pytest.mark.unit
+def test_positions_snapshot_next_session_window_bounds():
+    as_of = "2026-11-25T20:00:00Z"
+    for ok in ("2026-11-26", "2026-12-09", None):
+        snapshot = ledger.PositionsSnapshot.model_validate(
+            {"as_of": as_of, "next_session": ok, "equity": 1.0}
+        )
+        assert str(snapshot.next_session) == str(ok)
+    # The window is anchored to as_of's UTC date, not its local date.
+    late_et = "2026-11-26T02:00:00Z"  # 21:00 New York on 11-25
+    with pytest.raises(ValidationError, match="next_session"):
+        ledger.PositionsSnapshot.model_validate(
+            {"as_of": late_et, "next_session": "2026-11-26", "equity": 1.0}
+        )
+
 
 
 # ---------------------------------------------------------------------------
@@ -436,6 +507,20 @@ def test_decision_record_rejects_impossible_run_id_date():
 # ---------------------------------------------------------------------------
 # Order-row kind rules
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_order_record_bracket_leg_ids_only_on_refresh_rows():
+    # Contract "Bracket legs": the broker mints them; only refresh records them.
+    leg = "2026-08-03-us-NVDA-entry-stop"
+    for kind, extra in (("submitted", {}), ("intent", {}), ("cancel", {}),
+                        ("skip", {"reason": "x", "order_kind": None})):
+        with pytest.raises(ValidationError, match="bracket leg id"):
+            ledger.OrderRecord.model_validate(order_dict(kind=kind, client_order_id=leg, **extra))
+    for name in ("stop", "target"):
+        record = ledger.OrderRecord.model_validate(
+            order_dict(kind="refresh", order_kind=None, client_order_id=f"2026-08-03-us-NVDA-entry-{name}"))
+        assert record.client_order_id.endswith(name)
 
 
 @pytest.mark.unit

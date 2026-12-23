@@ -5,6 +5,7 @@ and the aws CLI are exercised only through injected fakes or a monkeypatched
 ``subprocess.run``.
 """
 
+import json
 import subprocess
 import sys
 from datetime import date
@@ -16,6 +17,7 @@ from pipeline import macro_collector
 from pipeline.contracts import briefs
 from pipeline.macro_collector import CollectorError, collect, main
 from pipeline.prompts import SESSION_BLOCKS
+from tests.claude_envelopes import claude_envelope
 
 DATE = "2026-08-08"
 AS_OF = date(2026, 8, 8)
@@ -209,6 +211,15 @@ def test_retry_with_valid_brief_recovers(brief_dir):
 
 
 @pytest.mark.unit
+def test_miscounted_sources_count_is_reconciled_not_retried(brief_dir):
+    runner = FakeRunner([make_brief(n_urls=22, sources_count=21)])
+    result = collect("us", as_of=AS_OF, runner=runner)
+    assert result.outcome == "written"
+    assert result.attempts == 1 and result.sources_count == 22
+    assert result.path.read_text(encoding="utf-8") == make_brief(n_urls=22)
+
+
+@pytest.mark.unit
 def test_generator_mismatch_is_a_validation_error(brief_dir):
     wrong = make_brief(generator="codex-deep-search")  # backend is claude
     runner = FakeRunner([wrong, make_brief()])
@@ -342,11 +353,25 @@ def test_default_runner_claude_command(monkeypatch):
     def fake_run(cmd, **kwargs):
         seen["cmd"] = cmd
         seen["input"] = kwargs.get("input")
-        return subprocess.CompletedProcess(cmd, 0, stdout="BRIEF TEXT", stderr="")
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=claude_envelope("BRIEF TEXT"), stderr=""
+        )
 
     monkeypatch.setattr(macro_collector.subprocess, "run", fake_run)
     assert macro_collector.default_runner("claude", "PROMPT") == "BRIEF TEXT"
-    assert seen["cmd"] == ["claude", "-p", "--allowedTools", "WebSearch,WebFetch"]
+    # D20: hermetic web-only session, pinned collect model/effort, JSON
+    # envelope — never the CLI's interactive defaults.
+    assert seen["cmd"] == [
+        "claude", "-p",
+        "--safe-mode",
+        "--tools", "WebSearch,WebFetch",
+        "--allowedTools", "WebSearch,WebFetch",
+        "--strict-mcp-config",
+        "--permission-mode", "dontAsk",
+        "--no-session-persistence",
+        "--model", "claude-sonnet-5-5", "--effort", "medium",
+        "--output-format", "stream-json", "--verbose",
+    ]
     assert seen["input"] == "PROMPT"  # prompt goes over stdin
 
 
@@ -394,33 +419,22 @@ def test_default_runner_timeout_raises_collector_error(monkeypatch):
         raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout"))
 
     monkeypatch.setattr(macro_collector.subprocess, "run", fake_run)
-    with pytest.raises(CollectorError, match="timed out after 840s"):
+    with pytest.raises(CollectorError, match="timed out after 1680s"):
         macro_collector.default_runner("claude", "PROMPT")
 
 
 @pytest.mark.unit
-def test_backend_timeout_fits_inside_the_component_budget(monkeypatch):
+def test_backend_timeout_reserves_only_component_headroom(monkeypatch):
     monkeypatch.delenv("TRADINGAGENTS_TIMEOUT_MACRO_COLLECTOR", raising=False)
     timeout = macro_collector.backend_timeout_seconds()
-    assert timeout == 840.0  # (1800 - 120) / 2
-    # The R3 worst case (attempt + errors-appended retry) plus the
-    # render/validate/write headroom fits the orchestrator's 1800s
-    # macro_collector budget — a hung first backend can no longer eat the
-    # whole outer budget and get the process group SIGKILLed before the R6
-    # one-line stderr reason (or the retry) happens.
-    assert (
-        macro_collector.BACKEND_ATTEMPTS * timeout + macro_collector.HEADROOM_SECONDS
-        <= 1800.0
-    )
-    # The env override that resizes the outer budget resizes the inner share.
+    assert timeout == 1680.0  # 1800 - 120 headroom
+    # The component budget override changes the ceiling, while retries consume
+    # the shared absolute deadline's remainder.
     monkeypatch.setenv("TRADINGAGENTS_TIMEOUT_MACRO_COLLECTOR", "2520")
-    assert macro_collector.backend_timeout_seconds() == 1200.0  # (2520 - 120) / 2
-    # A pathologically small budget still leaves a usable attempt (floor).
+    assert macro_collector.backend_timeout_seconds() == 2400.0
+    # A pathologically small budget still leaves a positive subprocess timeout.
     monkeypatch.setenv("TRADINGAGENTS_TIMEOUT_MACRO_COLLECTOR", "120")
-    assert (
-        macro_collector.backend_timeout_seconds()
-        == macro_collector.MIN_BACKEND_TIMEOUT_SECONDS
-    )
+    assert macro_collector.backend_timeout_seconds() == 1.0
 
 
 @pytest.mark.unit
@@ -430,11 +444,65 @@ def test_default_runner_uses_the_budget_sized_timeout(monkeypatch):
 
     def fake_run(cmd, **kwargs):
         seen["timeout"] = kwargs.get("timeout")
-        return subprocess.CompletedProcess(cmd, 0, stdout="BRIEF", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout=claude_envelope("BRIEF"), stderr="")
 
     monkeypatch.setattr(macro_collector.subprocess, "run", fake_run)
     macro_collector.default_runner("claude", "PROMPT")
-    assert seen["timeout"] == 840.0  # budget-derived, not the outer 1800s
+    assert seen["timeout"] == 1680.0  # budget-derived, not the outer 1800s
+
+
+@pytest.mark.unit
+def test_default_runner_uses_shared_deadline_remainder_for_each_attempt(monkeypatch):
+    timeouts = []
+    clock = iter((100.0, 400.0))
+
+    def fake_run(cmd, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        return subprocess.CompletedProcess(cmd, 0, stdout=claude_envelope("BRIEF"), stderr="")
+
+    monkeypatch.setattr(macro_collector.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(macro_collector.subprocess, "run", fake_run)
+
+    macro_collector.default_runner("claude", "FIRST", deadline=700.0)
+    macro_collector.default_runner("claude", "RETRY", deadline=700.0)
+
+    assert timeouts == [600.0, 300.0]
+
+
+@pytest.mark.unit
+def test_collect_production_runner_shares_its_deadline_with_retry(brief_dir, monkeypatch):
+    timeouts = []
+    clock = iter((100.0, 100.0, 400.0))  # bind deadline, attempt, retry
+
+    def fake_run(cmd, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        text = missing_section_brief() if len(timeouts) == 1 else make_brief()
+        return subprocess.CompletedProcess(cmd, 0, stdout=claude_envelope(text), stderr="")
+
+    monkeypatch.setattr(macro_collector.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(macro_collector.subprocess, "run", fake_run)
+
+    result = collect("us", as_of=AS_OF)  # production runner path, not injected
+
+    assert result.attempts == 2
+    assert timeouts == [1680.0, 1380.0]
+
+
+@pytest.mark.unit
+def test_default_runner_rejects_an_exhausted_deadline_before_subprocess(monkeypatch):
+    called = False
+
+    def fake_run(cmd, **kwargs):
+        nonlocal called
+        called = True
+        return subprocess.CompletedProcess(cmd, 0, stdout="BRIEF", stderr="")
+
+    monkeypatch.setattr(macro_collector.time, "monotonic", lambda: 700.0)
+    monkeypatch.setattr(macro_collector.subprocess, "run", fake_run)
+
+    with pytest.raises(CollectorError, match="deadline exhausted"):
+        macro_collector.default_runner("claude", "PROMPT", deadline=700.0)
+    assert not called
 
 
 # ---------------------------------------------------------------------------
@@ -479,18 +547,67 @@ def test_cli_backend_flag_selects_generator(brief_dir):
 
 
 @pytest.mark.unit
-def test_default_backend_is_codex_when_env_unset(tmp_path, monkeypatch):
-    directory = tmp_path / "briefs-codex-default"
+def test_default_backend_is_claude_when_env_unset(tmp_path, monkeypatch):
+    directory = tmp_path / "briefs-claude-default"
     monkeypatch.setenv(macro_collector.MACRO_BRIEF_DIR_ENV, str(directory))
     monkeypatch.delenv(macro_collector.S3_URI_ENV, raising=False)
     monkeypatch.delenv("TRADINGAGENTS_COLLECT_BACKEND", raising=False)
-    runner = FakeRunner([make_brief(generator="codex-deep-search")])
+    runner = FakeRunner([make_brief(generator="claude-deep-search")])
     result = collect("us", as_of=AS_OF, runner=runner)
     assert result.outcome == "written"
     backend, prompt = runner.calls[0]
-    assert backend == "codex"  # D19 shipped default
-    assert "generator: codex-deep-search" in prompt
-    assert f"{DATE} | us | codex | 9 | written" in collector_log(directory)
+    assert backend == "claude"  # D20 shipped default
+    assert "generator: claude-deep-search" in prompt
+    assert f"{DATE} | us | claude | 9 | written" in collector_log(directory)
+
+
+@pytest.mark.unit
+def test_default_runner_unwraps_envelope_and_records_usage(tmp_path, monkeypatch):
+    log = tmp_path / "usage.jsonl"
+    monkeypatch.setenv("TRADINGAGENTS_CLAUDE_USAGE_LOG", str(log))
+    monkeypatch.setenv("TRADINGAGENTS_CLAUDE_COLLECT_EFFORT", "low")
+
+    def fake_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout=claude_envelope("BRIEF"), stderr="")
+
+    monkeypatch.setattr(macro_collector.subprocess, "run", fake_run)
+    assert macro_collector.default_runner("claude", "PROMPT") == "BRIEF"
+    record = json.loads(log.read_text())
+    assert record["component"] == "macro_collector"
+    assert record["model"] == "claude-sonnet-5-5"
+    assert record["effort"] == "low"
+    assert record["cache_read_input_tokens"] == 900
+    assert record["total_cost_usd"] == 0.12
+    assert record["outcome"] == "ok"
+
+
+@pytest.mark.unit
+def test_default_runner_rejects_an_unusable_claude_envelope(tmp_path, monkeypatch):
+    log = tmp_path / "usage.jsonl"
+    monkeypatch.setenv("TRADINGAGENTS_CLAUDE_USAGE_LOG", str(log))
+
+    def fake_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout="plain text, no envelope", stderr="")
+
+    monkeypatch.setattr(macro_collector.subprocess, "run", fake_run)
+    with pytest.raises(CollectorError, match="invalid JSON envelope"):
+        macro_collector.default_runner("claude", "PROMPT")
+    assert not log.exists()  # no envelope, no usage to report — never invented
+
+
+@pytest.mark.unit
+def test_default_runner_logs_usage_of_an_envelope_without_result_text(tmp_path, monkeypatch):
+    log = tmp_path / "usage.jsonl"
+    monkeypatch.setenv("TRADINGAGENTS_CLAUDE_USAGE_LOG", str(log))
+
+    def fake_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout=claude_envelope(result=None), stderr="")
+
+    monkeypatch.setattr(macro_collector.subprocess, "run", fake_run)
+    with pytest.raises(CollectorError, match="missing result text"):
+        macro_collector.default_runner("claude", "PROMPT")
+    record = json.loads(log.read_text())
+    assert (record["component"], record["outcome"]) == ("macro_collector", "error")
 
 
 @pytest.mark.unit
@@ -553,3 +670,71 @@ def test_module_invocable_via_python_dash_m():
     assert proc.returncode == 0
     assert "--session" in proc.stdout
     assert "--backend" in proc.stdout
+
+
+@pytest.mark.unit
+def test_the_coverage_rules_are_in_both_session_prompts(brief_dir):
+    for session in ("cn", "us"):
+        runner = FakeRunner([make_brief(session=session)])
+        collect(session, as_of=AS_OF, runner=runner)
+        prompt = " ".join(runner.calls[0][1].split())
+        for clause in ("after the previous session's close and before today's open",
+                       "if you found none, say which names you searched",
+                       "second-order effects on the sectors it touches",
+                       "for `us`, US index futures and the largest pre-market movers",
+                       "for `cn`, the last US session's close and after-hours movers and the Asian index "
+                       "futures before the open",
+                       "each with its stated reason, or say it was not found",
+                       "Name each report you found with its date, the guidance versus consensus and the move",
+                       "Sections 1–6 each end with `**Impact**: bullish|bearish|neutral|mixed"):
+            assert clause in prompt, (session, clause)
+        assert "{{" not in prompt
+
+
+#: The source-conflict rule both collectors carry (2026-11-28): on 11-25 and
+#: 11-27 the macro brief, and on 11-24..27 NVDA's, failed eval for using the
+#: board's ~11-17 "will not reinstate Huang" against the 11-23 reinstatement
+#: (NVDA +31 %), and briefs dated September articles as November news.
+SOURCE_CONFLICT_CLAUSES = (
+    "When sources disagree, the latest dated primary source wins.",
+    "a past event you date to a day needs a source published on or after that day",
+    "older context you still use carries its own date",
+    "is reported as superseded, with both dates — never used to dismiss the later event",
+    "check the issuer's own newsroom or filings for its latest release, and the price move itself",
+)
+
+
+@pytest.mark.unit
+def test_the_source_conflict_rule_is_in_both_session_prompts(brief_dir):
+    for session in ("cn", "us"):
+        runner = FakeRunner([make_brief(session=session)])
+        collect(session, as_of=AS_OF, runner=runner)
+        prompt = " ".join(runner.calls[0][1].split())
+        for clause in SOURCE_CONFLICT_CLAUSES:
+            assert clause in prompt, (session, clause)
+
+
+# ---------------------------------------------------------------------------
+# specs/llm-cost.md R14 — the macro brief's web-search cap
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_the_macro_cap_reaches_the_prompt(brief_dir, monkeypatch):
+    monkeypatch.setenv("TRADINGAGENTS_MACRO_MAX_SEARCHES", "14")
+    runner = FakeRunner([make_brief()])
+    collect("us", as_of=AS_OF, runner=runner)
+    (_backend, prompt), = runner.calls
+    assert "Work factor by factor. Run at most 14 web searches in total for this brief, at least one\nper section;" in prompt
+    assert "run at least two" not in prompt
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("raw", ["fourteen", "6"])
+def test_a_junk_macro_cap_fails_before_the_backend_call(brief_dir, monkeypatch, raw):
+    monkeypatch.setenv("TRADINGAGENTS_MACRO_MAX_SEARCHES", raw)
+    runner = FakeRunner([])
+    with pytest.raises(ValueError, match="TRADINGAGENTS_MACRO_MAX_SEARCHES"):
+        collect("us", as_of=AS_OF, runner=runner)
+    assert runner.calls == []
+    assert collector_log(brief_dir).rstrip().endswith("failed")

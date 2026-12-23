@@ -65,6 +65,26 @@ def _coerce_max_retries(value):
     return n
 
 
+def _coerce_max_tokens(value):
+    """Validate an ``anthropic_max_tokens`` value to a positive int.
+
+    Accepts an int or a numeric string (env vars arrive as strings). Rejects
+    booleans, junk and values below 1 loudly: a misconfigured output ceiling
+    must fail at startup, not truncate or reject every call of a run.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"anthropic_max_tokens must be an integer, not a boolean: {value!r}")
+    try:
+        n = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"anthropic_max_tokens must be an integer, got {value!r}") from exc
+    if isinstance(value, float) and value != n:
+        raise ValueError(f"anthropic_max_tokens must be an integer, got {value!r}")
+    if n < 1:
+        raise ValueError(f"anthropic_max_tokens must be >= 1, got {n}")
+    return n
+
+
 class TradingAgentsGraph:
     """Main class that orchestrates the trading agents framework."""
 
@@ -94,28 +114,57 @@ class TradingAgentsGraph:
         os.makedirs(self.config["data_cache_dir"], exist_ok=True)
         os.makedirs(self.config["results_dir"], exist_ok=True)
 
-        # Initialize LLMs with provider-specific thinking configuration
-        llm_kwargs = self._get_provider_kwargs()
+        # Initialize LLMs with provider- and role-specific thinking
+        # configuration (the deep role judges, the quick role writes reports).
+        deep_kwargs = self._get_provider_kwargs("deep")
+        quick_kwargs = self._get_provider_kwargs("quick")
 
         # Add callbacks to kwargs if provided (passed to LLM constructor)
         if self.callbacks:
-            llm_kwargs["callbacks"] = self.callbacks
+            deep_kwargs["callbacks"] = self.callbacks
+            quick_kwargs["callbacks"] = self.callbacks
 
         deep_client = create_llm_client(
             provider=self.config["llm_provider"],
             model=self.config["deep_think_llm"],
             base_url=self.config.get("backend_url"),
-            **llm_kwargs,
+            **deep_kwargs,
         )
         quick_client = create_llm_client(
             provider=self.config["llm_provider"],
             model=self.config["quick_think_llm"],
             base_url=self.config.get("backend_url"),
-            **llm_kwargs,
+            **quick_kwargs,
         )
 
         self.deep_thinking_llm = deep_client.get_llm()
         self.quick_thinking_llm = quick_client.get_llm()
+        # Only the analysts' tool loops resend a growing message list whose
+        # earlier blocks stay byte-identical; researchers, debaters and the
+        # trader send one fresh block per call, so a cache marker there would
+        # pay the write and never read it (specs/llm-cost.md R12).
+        self.analyst_llm = self.quick_thinking_llm
+        if (self.config.get("llm_provider", "").lower() == "anthropic"
+                and self.config.get("anthropic_quick_prompt_cache")):
+            self.analyst_llm = create_llm_client(
+                provider=self.config["llm_provider"],
+                model=self.config["quick_think_llm"],
+                base_url=self.config.get("backend_url"),
+                **quick_kwargs,
+                prompt_cache=True,
+            ).get_llm()
+        # The Research Manager may judge on its own (cheaper) model with the
+        # deep role's knobs; the Portfolio Manager keeps deep_think_llm.
+        research_manager_model = self.config.get("research_manager_llm")
+        if research_manager_model and research_manager_model != self.config["deep_think_llm"]:
+            self.research_manager_llm = create_llm_client(
+                provider=self.config["llm_provider"],
+                model=research_manager_model,
+                base_url=self.config.get("backend_url"),
+                **deep_kwargs,
+            ).get_llm()
+        else:
+            self.research_manager_llm = self.deep_thinking_llm
 
         self.memory_log = TradingMemoryLog(self.config)
 
@@ -132,6 +181,8 @@ class TradingAgentsGraph:
             self.deep_thinking_llm,
             self.tool_nodes,
             self.conditional_logic,
+            research_manager_llm=self.research_manager_llm,
+            analyst_llm=self.analyst_llm,
         )
 
         self.propagator = Propagator(
@@ -153,8 +204,11 @@ class TradingAgentsGraph:
         self.graph = self.workflow.compile()
         self._checkpointer_ctx = None
 
-    def _get_provider_kwargs(self) -> dict[str, Any]:
-        """Get provider-specific kwargs for LLM client creation."""
+    def _get_provider_kwargs(self, role: str = "deep") -> dict[str, Any]:
+        """Get provider-specific kwargs for LLM client creation.
+
+        ``role`` is ``"deep"`` (the judging managers) or ``"quick"`` (analysts,
+        debaters, trader) — per-role knobs override the shared ones."""
         kwargs = {}
         provider = self.config.get("llm_provider", "").lower()
 
@@ -164,14 +218,30 @@ class TradingAgentsGraph:
                 kwargs["thinking_level"] = thinking_level
 
         elif provider == "openai":
-            reasoning_effort = self.config.get("openai_reasoning_effort")
+            reasoning_effort = (
+                self.config.get(f"openai_{role}_reasoning_effort")
+                or self.config.get("openai_reasoning_effort")
+            )
             if reasoning_effort:
                 kwargs["reasoning_effort"] = reasoning_effort
 
         elif provider == "anthropic":
-            effort = self.config.get("anthropic_effort")
+            effort = self.config.get(f"anthropic_{role}_effort") or self.config.get("anthropic_effort")
             if effort:
                 kwargs["effort"] = effort
+            # One output ceiling for every role (specs/llm-cost.md R15):
+            # thinking counts against it, so the client's 4096 default can
+            # end a report mid-sentence.
+            max_tokens = self.config.get("anthropic_max_tokens")
+            if max_tokens is not None and max_tokens != "":
+                kwargs["max_tokens"] = _coerce_max_tokens(max_tokens)
+
+        elif (
+            provider == "deepseek"
+            and role == "quick"
+            and self.config.get("deepseek_quick_thinking") == "disabled"
+        ):
+            kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
 
         # Sampling temperature is cross-provider: forward it whenever set.
         # float() here so a value coming from a TRADINGAGENTS_TEMPERATURE env

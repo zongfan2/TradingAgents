@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import date
+from datetime import date, timedelta, timezone
 from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
@@ -57,6 +57,10 @@ Trigger = Literal["core", "catalyst", "manual"]
 GateVerdict = Literal["pass", "warn", "fail", "missing"]
 OrderRowKind = Literal["intent", "submitted", "skip", "cancel", "refresh"]
 OrderKind = Literal["bracket", "close"]
+#: An entry's protective legs: the broker mints them, the adapter's refresh
+#: records them under ``<entry id>-stop`` / ``<entry id>-target``.
+BRACKET_LEGS = ("stop", "target")
+BRACKET_LEG_CID_RE = re.compile(r"-entry-(?:stop|target)$")
 
 # ---------------------------------------------------------------------------
 # TradePlan
@@ -100,7 +104,7 @@ def validate_trade_plan(plan: TradePlan, last_close: float, atr14: float) -> lis
     """Deterministic contract checks; returns the complete violation list.
 
     Contract rules: numeric hygiene for all actions (finite positive prices,
-    ordered entry zone, strictly ascending unique targets, conviction in
+    ordered entry zone, unique targets — strictly ascending for BUY — conviction in
     [0, 1], NaN/Inf anywhere ⇒ invalid, ``add_rationale`` required non-empty
     when ``add_intent``); BUY level checks against ``last_close``/``ATR14``;
     SELL is schema + hygiene only (broker-state checks are the execution
@@ -125,8 +129,14 @@ def validate_trade_plan(plan: TradePlan, last_close: float, atr14: float) -> lis
             violations.append(f"targets must have 1-2 entries, got {len(plan.targets)}")
         if any(not _finite_price(price) for price in plan.targets):
             violations.append(f"targets {plan.targets} contain a non-finite/non-positive price")
-        elif any(a >= b for a, b in zip(plan.targets, plan.targets[1:], strict=False)):
-            violations.append(f"targets {plan.targets} not strictly ascending (no duplicates)")
+        elif plan.action == "BUY":
+            if any(a >= b for a, b in zip(plan.targets, plan.targets[1:], strict=False)):
+                violations.append(f"targets {plan.targets} not strictly ascending (no duplicates)")
+        elif len(set(plan.targets)) != len(plan.targets):
+            # SELL/HOLD: bearish targets are naturally written nearest-first
+            # (descending); no consumer reads non-BUY targets, so only
+            # duplicates are a hygiene violation.
+            violations.append(f"targets {plan.targets} contain duplicates")
     if plan.sizing is not None and not _finite(plan.sizing.risk_pct):
         violations.append(f"sizing.risk_pct {plan.sizing.risk_pct} is not finite")
     if plan.add_intent and not (plan.add_rationale or "").strip():
@@ -231,6 +241,13 @@ class DecisionRecord(ContractModel):
     decision: Decision
     plan: TradePlan | None = None
     plan_valid: bool
+    #: The run was given position state UNKNOWN, so its HOLD is no opinion on
+    #: the ticker (ledger contract; absent on older rows = false). Written only
+    #: when true: a row without the bit dumps as it did before the field existed,
+    #: because the funnel snapshot hashes these dumps, old slots' rows included.
+    #: Field-level on purpose: a wrap model serializer turns a nested NaN (an
+    #: invalid plan's conviction) into null, which no longer re-reads.
+    position_unknown: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @field_validator("run_id")
     @classmethod
@@ -314,6 +331,9 @@ class OrderRecord(ContractModel):
                 f"kind={self.kind!r} rows must carry order_kind=null, "
                 f"not {self.order_kind!r}"
             )
+        # Contract "Bracket legs": the broker mints them — only refresh records them.
+        if BRACKET_LEG_CID_RE.search(self.client_order_id) and self.kind != "refresh":
+            errors.append(f"bracket leg id {self.client_order_id!r} on a kind={self.kind!r} row")
         if errors:
             raise ValueError("; ".join(errors))
         return self
@@ -338,6 +358,50 @@ class PlanReplay(ContractModel):
     realized_rr: float | None = None
 
 
+class ExecutionReplay(ContractModel):
+    """The plan as the execution adapter would have placed it (ledger
+    contract): one session's day order at ``entry_zone[1]``, skipped by S8a
+    when the open is below the zone, filled at the lower of open and limit,
+    the bracket live from the fill. ``session_unread``: the ticker has no
+    bar for the order's session (a suspension, a delisting or a vendor hole)
+    — nothing is known; ``session_closed``: neither the ticker nor the
+    benchmark shows it (a holiday run) — the order placed nothing. Settle
+    re-reads either for a few weekdays before the row is final."""
+
+    # The order's session: every later recompute keeps it, except a stored
+    # ``session_closed``, whose session is derived afresh on each recheck
+    # (ledger contract, execution replay).
+    session_date: date
+    entry_filled: bool
+    below_entry_zone: bool
+    session_unread: bool = False
+    session_closed: bool = False
+    fill_price: float | None = None
+    stop_hit_first: bool
+    target_hit_first: bool
+    ambiguous: bool
+    realized_rr: float | None = None
+
+    @model_validator(mode="after")
+    def _consistent(self) -> ExecutionReplay:
+        exits = (self.stop_hit_first, self.target_hit_first, self.ambiguous)
+        if sum(exits) > 1:
+            raise ValueError("at most one exit outcome")
+        if not self.entry_filled and (self.fill_price is not None or any(exits) or self.realized_rr is not None):
+            raise ValueError("an unfilled entry has no fill, exit or R")
+        if self.below_entry_zone and self.entry_filled:
+            raise ValueError("an S8a skip never fills")
+        if (self.session_unread or self.session_closed) and (self.entry_filled or self.below_entry_zone):
+            raise ValueError("an unread or closed session has no fill and no S8a verdict")
+        if self.session_unread and self.session_closed:
+            raise ValueError("a session is unread or closed, not both")
+        if self.entry_filled and self.fill_price is None:
+            raise ValueError("a filled entry carries its fill price")
+        if (self.realized_rr is not None) != (self.stop_hit_first or self.target_hit_first):
+            raise ValueError("R exists exactly when a stop or target exit resolved")
+        return self
+
+
 class PaperOutcome(ContractModel):
     realized_pnl: float
     closed: bool
@@ -349,6 +413,7 @@ class OutcomeRecord(ContractModel):
     returns: HorizonReturns
     benchmark_returns: HorizonReturns
     plan_replay: PlanReplay | None = None
+    execution_replay: ExecutionReplay | None = None
     paper: PaperOutcome | None = None
 
     @field_validator("run_id")
@@ -381,7 +446,29 @@ class PositionEntry(ContractModel):
     open_orders: list[OpenOrderLeg] = Field(default_factory=list)
 
 
+#: ``positions.json`` ``next_session`` must fall within this many days after
+#: ``as_of``'s UTC date — the writer's broker-calendar lookahead window.
+NEXT_SESSION_MAX_DAYS = 14
+
+
 class PositionsSnapshot(ContractModel):
     as_of: UtcInstant
+    #: First US session strictly after ``as_of``'s UTC date (broker calendar);
+    #: None ⇒ unknown, the runner falls back to weekday counting.
+    next_session: date | None = None
     equity: float
     positions: list[PositionEntry] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _next_session_in_window(self) -> PositionsSnapshot:
+        """The runner trusts ``next_session`` outright, so a far-future value
+        would keep stale numbers looking fresh — reject anything outside
+        (as_of's UTC date, + NEXT_SESSION_MAX_DAYS]."""
+        if self.next_session is not None:
+            as_of_day = self.as_of.astimezone(timezone.utc).date()
+            latest = as_of_day + timedelta(days=NEXT_SESSION_MAX_DAYS)
+            if not as_of_day < self.next_session <= latest:
+                raise ValueError(
+                    f"next_session {self.next_session} not in ({as_of_day}, {latest}]"
+                )
+        return self

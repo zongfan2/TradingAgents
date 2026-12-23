@@ -99,6 +99,8 @@ class FakeRunner:
             module = argv[argv.index("-m") + 1]
             if module == "pipeline.evaluator" and "--batch-tickers" in argv:
                 return "ticker_evaluators"  # step 5 shares the module with step 2
+            if module == "pipeline.execution_adapter" and "refresh" in argv:
+                return "execution_refresh"  # the execute job's pre-submit refresh
             return {
                 "pipeline.settle": "settle",
                 "pipeline.macro_collector": "macro_collector",
@@ -129,6 +131,8 @@ class FakeRunner:
                 if name == "execution_adapter":
                     # Step 7 is real: same summary-line default again.
                     return orchestrator.RunResult(0, stdout=execution_summary() + "\n")
+                if name == "execution_refresh":
+                    return orchestrator.RunResult(0, stdout=refresh_summary() + "\n")
                 if name == "ticker_evaluators":
                     # Step 5 is real: same summary-line default again.
                     return orchestrator.RunResult(0, stdout=batch_eval_summary() + "\n")
@@ -157,7 +161,9 @@ def recording_notifier():
         sent.append(argv)
         return 0
 
-    return orchestrator.Notifier(enabled=True, runner=osascript), sent
+    # Pinned to macOS so message assertions read plain argv text on any host
+    # (under WSL the toast script travels base64-encoded).
+    return orchestrator.Notifier(enabled=True, runner=osascript, platform="macos"), sent
 
 
 def write_eval(config, session, slot_date, verdict="pass", flags=0):
@@ -301,33 +307,38 @@ def test_component_env_exports_resolved_data_dirs(tmp_path):
 
 @pytest.mark.unit
 def test_component_env_exports_backend_roles():
-    # D19 split-brain guard, backend edition: orchestrated subprocesses must
-    # see the orchestrator's *resolved* backend roles — codex collects,
-    # claude evaluates, out of the box.
+    # Split-brain guard, backend edition: orchestrated subprocesses must see
+    # the orchestrator's *resolved* backend roles and pinned claude
+    # models/efforts — D20: claude collects on Sonnet, evaluates on Opus.
     env = orchestrator.component_env(load_config({}))
-    assert env["TRADINGAGENTS_COLLECT_BACKEND"] == "codex"
+    assert env["TRADINGAGENTS_COLLECT_BACKEND"] == "claude"
     assert env["TRADINGAGENTS_EVAL_BACKEND"] == "claude"
+    assert env["TRADINGAGENTS_CLAUDE_COLLECT_MODEL"] == "claude-sonnet-5-5"
+    assert env["TRADINGAGENTS_CLAUDE_COLLECT_EFFORT"] == "medium"
+    assert env["TRADINGAGENTS_CLAUDE_EVAL_MODEL"] == "claude-opus-5-5"
+    assert env["TRADINGAGENTS_CLAUDE_EVAL_EFFORT"] == "medium"
 
     # Overrides propagate resolved, exactly like the data dirs.
     config = load_config(
         {
-            "TRADINGAGENTS_COLLECT_BACKEND": "claude",
-            "TRADINGAGENTS_EVAL_BACKEND": "codex",
+            "TRADINGAGENTS_COLLECT_BACKEND": "codex",
+            "TRADINGAGENTS_EVAL_BACKEND": "claude",
+            "TRADINGAGENTS_CLAUDE_EVAL_EFFORT": "high",
         }
     )
     env = orchestrator.component_env(config)
-    assert env["TRADINGAGENTS_COLLECT_BACKEND"] == "claude"
-    assert env["TRADINGAGENTS_EVAL_BACKEND"] == "codex"
+    assert env["TRADINGAGENTS_COLLECT_BACKEND"] == "codex"
+    assert env["TRADINGAGENTS_EVAL_BACKEND"] == "claude"
+    assert env["TRADINGAGENTS_CLAUDE_EVAL_EFFORT"] == "high"
 
 
 @pytest.mark.unit
-def test_default_runner_spawns_collectors_on_codex_and_evaluator_on_claude(
-    tmp_path, monkeypatch
-):
-    """Out of the box, the orchestrated subprocesses land on the D19 split:
+def test_default_runner_spawns_components_on_the_d20_claude_roles(tmp_path, monkeypatch):
+    """Out of the box, the orchestrated subprocesses land on the D20 roles:
     the argv carries no --backend (the CLIs defer to the env-aware config),
-    and the exported env resolves collect=codex / eval=claude — the exact
-    resolution each component's own load_config() performs."""
+    and the exported env resolves claude on both roles with distinct pinned
+    models — the exact resolution each component's own load_config()
+    performs."""
     config = make_config(tmp_path)
     calls = []
 
@@ -359,11 +370,13 @@ def test_default_runner_spawns_collectors_on_codex_and_evaluator_on_claude(
     for argv, kwargs in calls:
         assert "--backend" not in argv  # backend defers to the exported env
         env = kwargs["env"]
-        assert env["TRADINGAGENTS_COLLECT_BACKEND"] == "codex"
+        assert env["TRADINGAGENTS_COLLECT_BACKEND"] == "claude"
         assert env["TRADINGAGENTS_EVAL_BACKEND"] == "claude"
         resolved = load_config(env)  # what the subprocess itself will resolve
-        assert resolved.collect_backend == "codex"
+        assert resolved.collect_backend == "claude"
         assert resolved.eval_backend == "claude"
+        assert resolved.claude_collect_model == "claude-sonnet-5-5"
+        assert resolved.claude_eval_model == "claude-opus-5-5"
 
 
 @pytest.mark.unit
@@ -474,39 +487,40 @@ def test_steps_1_and_3_run_in_parallel(tmp_path):
 
 
 @pytest.mark.unit
-def test_evaluator_overlaps_3_to_5_and_joins_before_step_6(tmp_path):
+def test_evaluator_overlaps_3_to_4_and_joins_before_step_5(tmp_path):
+    """2026-11-29 (llm-cost R13): the join moved from before step 6 to before
+    step 5, so step 5 knows the macro verdict; 2 still overlaps 3–4."""
     config = make_config(tmp_path)
     write_eval(config, "us", SLOT_DATE)
     evaluator_started = threading.Event()
-    step5_started = threading.Event()
+    step4_started = threading.Event()
     barrier_check = {}
 
-    # Mirrored waits (see test_steps_1_and_3_run_in_parallel): genuine 2∥3–5
+    # Mirrored waits (see test_steps_1_and_3_run_in_parallel): genuine 2∥3–4
     # overlap in both directions, not just one launch order.
     def evaluator(argv):
         evaluator_started.set()
-        # Overlap: the evaluator finishes only after step 5 has started.
-        assert step5_started.wait(timeout=10), "step 5 never started while evaluator ran"
+        # Overlap: the evaluator finishes only after step 4 has started.
+        assert step4_started.wait(timeout=10), "step 4 never started while evaluator ran"
         return orchestrator.RunResult(0)
+
+    def ticker_collectors(argv):
+        step4_started.set()
+        assert evaluator_started.wait(timeout=10), "evaluator never started while step 4 ran"
+        return orchestrator.RunResult(0, stdout=json.dumps({"written": 0}) + "\n")
 
     def ticker_evals(argv):
-        step5_started.set()
-        assert evaluator_started.wait(timeout=10), "evaluator never started while step 5 ran"
-        return orchestrator.RunResult(0)
-
-    def analysis(argv):
-        # Barrier: by step 6 the evaluator outcome is already in the status file.
-        record = read_status(config, "us")["components"].get("macro_evaluator")
-        barrier_check["record"] = record
+        # Barrier: by step 5 the evaluator outcome is already in the status file.
+        barrier_check["record"] = read_status(config, "us")["components"].get("macro_evaluator")
         return orchestrator.RunResult(0)
 
     runner = FakeRunner(
-        {"macro_evaluator": evaluator, "ticker_evaluators": ticker_evals,
-         "analysis_runner": analysis}
+        {"macro_evaluator": evaluator, "ticker_collectors": ticker_collectors,
+         "ticker_evaluators": ticker_evals}
     )
     assert run_slot(config, "us", runner) == 0
     assert runner.order_index("macro_evaluator", "end") < runner.order_index(
-        "analysis_runner", "start"
+        "ticker_evaluators", "start"
     )
     assert barrier_check["record"]["status"] == "ok"
     assert barrier_check["record"]["finished_at"] is not None
@@ -758,7 +772,8 @@ def test_only_runs_a_single_component(tmp_path):
     runner = FakeRunner()
     assert run_slot(config, "us", runner, only="pool_builder") == 0
     status = read_status(config, "us")
-    assert list(status["components"]) == ["pool_builder"]
+    # The funnel snapshot (in-process, not a runner call) is rebuilt after any run.
+    assert list(status["components"]) == ["pool_builder", "funnel"]
     assert [name for name, _, _ in runner.calls] == ["pool_builder"]
 
 
@@ -769,7 +784,7 @@ def test_from_step_runs_only_later_steps(tmp_path):
     assert run_slot(config, "us", runner, from_step=4) == 0
     status = read_status(config, "us")
     assert sorted(status["components"]) == sorted(
-        ["ticker_collectors", "ticker_evaluators", "analysis_runner", "execution_adapter"]
+        ["ticker_collectors", "ticker_evaluators", "analysis_runner", "execution_adapter", "funnel"]
     )
     assert "macro_collector" not in status["components"]
 
@@ -916,6 +931,57 @@ def test_osascript_failure_degrades_to_log_only():
 
     notifier = orchestrator.Notifier(enabled=True, runner=lambda argv: 1)
     assert notifier.notify("t", "m") is False
+
+
+def decode_toast_script(argv):
+    import base64
+
+    assert argv[0] == orchestrator.WSL_POWERSHELL
+    assert argv[argv.index("-EncodedCommand") - 1] == "-NonInteractive"
+    return base64.b64decode(argv[argv.index("-EncodedCommand") + 1]).decode("utf-16-le")
+
+
+@pytest.mark.unit
+def test_wsl_notification_is_a_windows_toast_with_quoted_text():
+    sent = []
+    notifier = orchestrator.Notifier(
+        enabled=True, runner=lambda argv: sent.append(argv) or 0, platform="wsl"
+    )
+    assert notifier.notify("[TradingAgents pipeline] it's", "cn slot <b>&amp; \"late\"") is True
+    script = decode_toast_script(sent[0])
+    # Text goes in as single-quoted PowerShell literals ('' escapes ') and
+    # becomes XML text nodes, so markup in a message is shown, not parsed.
+    assert "CreateTextNode('[TradingAgents pipeline] it''s')" in script
+    assert "CreateTextNode('cn slot <b>&amp; \"late\"')" in script
+    assert "ToastNotificationManager]::CreateToastNotifier(" in script
+    assert notifier.delivered == [("[TradingAgents pipeline] it's", "cn slot <b>&amp; \"late\"")]
+
+
+@pytest.mark.unit
+def test_watchdog_alert_reaches_the_windows_toast_under_wsl(tmp_path, monkeypatch):
+    # The missed-slot alert must not be log-only on the WSL server, where
+    # there is no osascript (review of 4fcff6a).
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Ubuntu-24.04")
+    sent = []
+    monkeypatch.setattr(
+        orchestrator, "default_osascript_runner", lambda argv: sent.append(argv) or 0
+    )
+    config = make_config(tmp_path)
+    # Monday 18:00 UTC: only the us slot is past its deadline and missing.
+    now = datetime(2026, 1, 5, 18, 0, tzinfo=timezone.utc)
+    orchestrator.run_watchdog(config, clock=lambda: now)
+    assert len(sent) == 1
+    assert "us slot for 2026-01-05 has not started" in decode_toast_script(sent[0])
+
+
+@pytest.mark.unit
+def test_notification_platform_follows_the_host(monkeypatch):
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Ubuntu-24.04")
+    assert orchestrator.Notifier().platform == "wsl"
+    monkeypatch.delenv("WSL_DISTRO_NAME")
+    assert orchestrator.Notifier().platform == "macos"
+    with pytest.raises(ValueError):
+        orchestrator.notification_argv("plan9", "t", "m")
 
 
 @pytest.mark.unit
@@ -1192,6 +1258,26 @@ def settle_summary(settled=0, skipped=0, refresh_ok=True, refresh_error=None, se
             "skipped": skipped,
             "refresh_ok": refresh_ok,
             "refresh_error": refresh_error,
+        }
+    )
+
+
+def refresh_summary(close_resubmitted=0, errors=0, rejected=0, canceled=0, alerts=()):
+    """An execution-adapter refresh stdout JSON summary line (adapter R3)."""
+    return json.dumps(
+        {
+            "entrypoint": "refresh",
+            "date": SLOT_DATE.isoformat(),
+            "session": "us",
+            "close_resubmit": True,
+            "refreshed": 0,
+            "canceled_stale": 0,
+            "close_resubmitted": close_resubmitted,
+            "rejected": rejected,
+            "canceled": canceled,
+            "skipped": 0,
+            "errors": errors,
+            "alerts": list(alerts),
         }
     )
 
@@ -1545,7 +1631,8 @@ def test_analysis_runner_outcome_mapper():
     counts = orchestrator._analysis_summary_counts(
         R(0, stdout=analysis_summary(planned=6, completed=4, errors=2, invalid_plans=1) + "\n")
     )
-    assert counts == {"planned": 6, "completed": 4, "errors": 2, "invalid_plans": 1, "pairs": 0}
+    assert counts == {"planned": 6, "completed": 4, "errors": 2, "invalid_plans": 1, "pairs": 0,
+                      "truncated_runs": 0, "truncated_outputs": 0, "error_kinds": {}}
     assert orchestrator._analysis_summary_counts(R(0, stdout="not json\n")) is None
 
 
@@ -1913,3 +2000,504 @@ def test_ticker_evaluators_outcome_missing_summary_warns():
     status, error = orchestrator._ticker_evaluators_outcome(orchestrator.RunResult(0, stdout=""))
     assert status == "warn"
     assert "no parseable JSON summary" in error
+
+
+# ---------------------------------------------------------------------------
+# Component output archive (specs/decision-funnel.md R2)
+# ---------------------------------------------------------------------------
+
+
+def read_archive(config, session, name):
+    path = config.state_dir / "funnel" / session / SLOT_DATE.isoformat() / f"{name}.out.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+@pytest.mark.unit
+def test_every_component_output_is_archived_with_its_summary(tmp_path):
+    config = make_config(tmp_path, component_timeouts={"macro_collector": 7})
+    write_eval(config, "us", SLOT_DATE)
+    summary = {"date": SLOT_DATE.isoformat(), "dropped": [{"ticker": "HOT", "reason": "budget"}]}
+    runner = FakeRunner(
+        {
+            "analysis_runner": orchestrator.RunResult(
+                0, stdout='{"run_id": "x"}\n' + json.dumps(summary) + "\n", stderr="warn: y\n"
+            ),
+            "macro_collector": subprocess.TimeoutExpired(cmd="fake-cli", timeout=7),
+        }
+    )
+    run_slot(config, "us", runner)
+    archive = read_archive(config, "us", "analysis_runner")
+    assert archive["summary"] == summary
+    assert archive["stderr_tail"] == "warn: y\n"
+    assert archive["status"] == read_status(config, "us")["components"]["analysis_runner"]["status"]
+    timed_out = read_archive(config, "us", "macro_collector")
+    assert (timed_out["status"], timed_out["returncode"]) == ("timeout", None)
+    assert timed_out["error"] == "timeout after 7s"
+
+
+@pytest.mark.unit
+def test_archive_keeps_only_the_tail_and_never_fails_the_slot(tmp_path):
+    config = make_config(tmp_path)
+    write_eval(config, "us", SLOT_DATE)
+    big = "x" * (orchestrator.ARCHIVE_TAIL_BYTES + 100) + "END"
+    runner = FakeRunner({"pool_builder": orchestrator.RunResult(0, stdout="", stderr=big)})
+    run_slot(config, "us", runner)
+    tail = read_archive(config, "us", "pool_builder")["stderr_tail"]
+    assert tail.endswith("END") and len(tail.encode()) == orchestrator.ARCHIVE_TAIL_BYTES
+
+    # An unwritable archive is log-only: status and outcome are unchanged.
+    plain, blocked = make_config(tmp_path / "plain"), make_config(tmp_path / "blocked")
+    for config in (plain, blocked):
+        write_eval(config, "us", SLOT_DATE)
+    archive_dir = blocked.state_dir / "funnel" / "us" / SLOT_DATE.isoformat()
+    archive_dir.parent.mkdir(parents=True)
+    archive_dir.write_text("not a directory", encoding="utf-8")
+    assert run_slot(plain, "us", FakeRunner()) == run_slot(blocked, "us", FakeRunner())
+
+    def statuses(config):
+        return {n: c["status"] for n, c in read_status(config, "us")["components"].items()}
+
+    assert statuses(plain) == statuses(blocked)
+
+
+# ---------------------------------------------------------------------------
+# Decision funnel snapshot (specs/decision-funnel.md R3)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_slot_end_builds_the_funnel_snapshot(tmp_path):
+    config = make_config(tmp_path)
+    assert run_slot(config, "cn", FakeRunner()) == 0
+    funnel = read_status(config, "cn")["components"]["funnel"]
+    assert (funnel["status"], funnel["error"]) == ("ok", None)
+    snapshot = config.state_dir / "funnel" / "cn" / f"{SLOT_DATE.isoformat()}.json"
+    assert json.loads(snapshot.read_text(encoding="utf-8"))["session"] == "cn"
+
+
+@pytest.mark.unit
+def test_funnel_failure_is_a_warn_never_a_slot_failure(tmp_path, monkeypatch):
+    from pipeline import funnel
+
+    def boom(*_args):
+        raise RuntimeError("disk\nfull")
+
+    monkeypatch.setattr(funnel, "write_snapshot", boom)
+    config = make_config(tmp_path)
+    notifier, sent = recording_notifier()
+    assert run_slot(config, "cn", FakeRunner(), notifier=notifier) == 0
+    record = read_status(config, "cn")["components"]["funnel"]
+    assert (record["status"], record["error"]) == ("warn", "funnel snapshot failed: disk full")
+    summary = " ".join(sent[-1])
+    assert "failures" not in summary
+    log = orchestrator.orchestrator_log_path(config).read_text(encoding="utf-8")
+    assert "| funnel | warn |" in log
+
+
+@pytest.mark.unit
+def test_the_slot_end_sends_the_research_digest_and_its_failure_changes_nothing(tmp_path, monkeypatch):
+    from pipeline import research_digest
+
+    config = make_config(tmp_path)
+    write_eval(config, "us", SLOT_DATE)
+    calls = []
+    monkeypatch.setattr(research_digest, "send_digest", lambda cfg, session, day: calls.append((session, day)))
+    assert run_slot(config, "us", FakeRunner({})) == 0
+    assert calls == [("us", SLOT_DATE)]
+
+    def boom(*a):
+        raise RuntimeError("digest broke")
+
+    monkeypatch.setattr(research_digest, "send_digest", boom)
+    config = make_config(tmp_path / "again")
+    write_eval(config, "cn", SLOT_DATE)
+    assert run_slot(config, "cn", FakeRunner({})) == 0  # the slot's outcome is unchanged
+    assert read_status(config, "cn")["slot"]["finished_at"]
+
+
+@pytest.mark.unit
+def test_an_only_run_does_not_take_the_days_digest(tmp_path, monkeypatch):
+    from pipeline import research_digest
+
+    config = make_config(tmp_path)
+    write_eval(config, "us", SLOT_DATE)
+    calls = []
+    monkeypatch.setattr(research_digest, "send_digest", lambda cfg, session, day: calls.append(session))
+    run_slot(config, "us", FakeRunner({}), only="pool_builder")
+    assert calls == []
+    run_slot(config, "us", FakeRunner({}))
+    assert calls == ["us"]
+
+
+@pytest.mark.unit
+def test_a_stuck_digest_never_holds_the_slot_end(tmp_path, monkeypatch):
+    import threading as _threading
+
+    from pipeline import research_digest
+
+    release = _threading.Event()
+    monkeypatch.setattr(orchestrator, "DIGEST_DEADLINE_S", 0.2)
+    config = make_config(tmp_path, lark_trades_webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/abc")
+    write_eval(config, "us", SLOT_DATE)
+    lock_free = []
+
+    def blocked(*a):
+        # The slot lock is already released while the digest waits.
+        lock_free.append(not orchestrator.slot_lock_path(config, "us", SLOT_DATE).exists())
+        release.wait(5)
+
+    monkeypatch.setattr(research_digest, "send_digest", blocked)
+    try:
+        assert run_slot(config, "us", FakeRunner({})) == 0
+        assert lock_free == [True]
+        assert read_status(config, "us")["slot"]["finished_at"]  # recorded before the digest
+        # Not queued in time: marked pending for the hourly watchdog.
+        assert (config.state_dir / "trade_notify" / "research_pending" / f"us_{SLOT_DATE.isoformat()}").exists()
+    finally:
+        release.set()
+
+
+@pytest.mark.unit
+def test_the_hourly_watchdog_retries_pending_digests(tmp_path, monkeypatch):
+    from pipeline import research_digest, trade_notify
+
+    calls = []
+    monkeypatch.setattr(trade_notify, "run_hourly", lambda **k: None)
+    monkeypatch.setattr(research_digest, "retry_pending", lambda cfg, today: calls.append(today))
+    monkeypatch.setattr(trade_notify, "flush_outbox", lambda state_dir, send: calls.append("flush"))
+    config = make_config(tmp_path, lark_trades_webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/abc")
+    orchestrator._hourly_trade_notifications(config, NOW)
+    assert calls == [NOW.date(), "flush"]
+
+
+
+@pytest.mark.unit
+def test_a_digest_thread_that_cannot_start_changes_nothing(tmp_path, monkeypatch):
+    real_thread = orchestrator.threading.Thread
+
+    def thread(*a, **k):
+        if k.get("name") == "research-digest":
+            raise RuntimeError("can't start new thread")
+        return real_thread(*a, **k)
+
+    monkeypatch.setattr(orchestrator.threading, "Thread", thread)
+    config = make_config(tmp_path, lark_trades_webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/abc")
+    write_eval(config, "us", SLOT_DATE)
+    assert run_slot(config, "us", FakeRunner({})) == 0
+    assert read_status(config, "us")["slot"]["finished_at"]
+    assert (config.state_dir / "trade_notify" / "research_pending" / f"us_{SLOT_DATE.isoformat()}").exists()
+
+
+@pytest.mark.unit
+def test_a_pending_mark_that_cannot_be_written_still_sends(tmp_path, monkeypatch):
+    from pipeline import research_digest
+
+    def no_disk(*a):
+        raise OSError("read-only")
+
+    calls = []
+    monkeypatch.setattr(research_digest, "mark_pending", no_disk)
+    monkeypatch.setattr(research_digest, "send_digest", lambda cfg, session, day: calls.append(session))
+    config = make_config(tmp_path, lark_trades_webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/abc")
+    write_eval(config, "us", SLOT_DATE)
+    assert run_slot(config, "us", FakeRunner({})) == 0
+    assert calls == ["us"]
+
+
+@pytest.mark.unit
+def test_a_refused_digest_is_resent_hourly_without_the_broker(tmp_path, monkeypatch):
+    from pipeline import trade_monitor, trade_notify
+    from pipeline.orchestrator import LarkError
+
+    def refuse(title, text):
+        raise LarkError("code 9499")
+
+    config = make_config(tmp_path, lark_trades_webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/abc")
+    trade_notify.enqueue(config.state_dir, "research:us:2026-01-05", "digest", refuse)
+    sent = []
+    monkeypatch.setattr(trade_monitor, "make_trades_sender", lambda cfg: lambda title, text: sent.append(text))
+    monkeypatch.setattr(trade_notify, "alpaca_keys", lambda: (_ for _ in ()).throw(RuntimeError("no keys")))
+    orchestrator._hourly_trade_notifications(config, NOW)
+    assert sent == ["digest"] and trade_notify.SentStore(config.state_dir).outbox() == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("planned", "errors", "alerted"), [(17, 17, True), (6, 3, True), (7, 3, False), (2, 2, False)])
+def test_a_slot_whose_analysis_mostly_failed_gets_its_own_alert(tmp_path, planned, errors, alerted):
+    config = make_config(tmp_path)
+    write_eval(config, "us", SLOT_DATE)
+    summary = json.loads(analysis_summary(planned=planned, completed=planned - errors, errors=errors))
+    summary["error_kinds"] = {"auth": errors}
+    runner = FakeRunner({
+        "ticker_collectors": orchestrator.RunResult(0, stdout=ticker_summary() + "\n"),
+        "analysis_runner": orchestrator.RunResult(0, stdout=json.dumps(summary) + "\n"),
+    })
+    notifier, sent = recording_notifier()
+    run_default_slot(config, "us", runner, notifier=notifier)
+    alerts = [m for m in (" ".join(argv) for argv in sent) if "runs failed" in m]
+    assert bool(alerts) is alerted
+    if alerted:
+        assert f"{errors}/{planned} runs failed (API key refused {errors}) — check the API keys in .env" in alerts[0]
+
+
+# ---------------------------------------------------------------------------
+# specs/orchestrator.md "Repeated analysis errors"
+# ---------------------------------------------------------------------------
+
+
+def _ledger_row(day, ticker, decision, *, arm="brief", attempt=1, trigger="core", session="us"):
+    ref = {"path": "x", "generated_at": f"{day}T12:00:00Z", "sha256": "aa"}
+    return {
+        "run_id": f"{day}-{session}-{ticker}-{arm}-{attempt}", "pair_id": None, "date": day,
+        "session": session, "ticker": ticker, "arm": arm, "preset": "claude", "trigger": trigger,
+        "macro_eval_verdict": "pass", "ticker_eval_verdict": "pass",
+        "inputs": {"macro_brief": ref, "ticker_brief": ref, "pool": ref, "config_digest": "d"},
+        "decided_at": f"{day}T13:00:00Z", "decision": decision, "plan_valid": decision != "ERROR",
+    }
+
+
+def _record(day, ticker, decision, **kw):
+    from pipeline.contracts.ledger import DecisionRecord
+
+    return DecisionRecord.parse_lenient(_ledger_row(day, ticker, decision, **kw))
+
+
+@pytest.mark.unit
+def test_a_streak_counts_consecutive_failed_analysed_slots_only():
+    records = [
+        _record("2025-12-29", "SNDK", "HOLD"),
+        _record("2025-12-31", "SNDK", "ERROR"),
+        _record("2026-01-02", "SNDK", "ERROR"),
+        _record("2026-01-05", "SNDK", "ERROR"),
+        _record("2026-01-02", "MU", "HOLD"),
+        _record("2026-01-05", "MU", "ERROR"),  # first failure: no streak yet
+        _record("2026-01-02", "AMD", "ERROR"),  # not analysed today: no alert
+    ]
+    assert orchestrator.repeated_error_streaks(records, "us", SLOT_DATE) == {"SNDK": (3, date(2025, 12, 31))}
+
+
+@pytest.mark.unit
+def test_a_streak_reads_the_latest_attempt_of_every_arm_and_skips_manual_and_old_rows():
+    records = [
+        _record("2026-01-02", "SNDK", "ERROR", attempt=1),
+        _record("2026-01-02", "SNDK", "HOLD", attempt=2),  # the recovery rerun succeeded
+        _record("2026-01-05", "SNDK", "ERROR"),
+        _record("2026-01-02", "NVDA", "ERROR"),
+        _record("2026-01-02", "NVDA", "HOLD", arm="feeds"),  # one arm worked: the slot did not fail
+        _record("2026-01-05", "NVDA", "ERROR"),
+        _record("2026-01-02", "TSLA", "ERROR", trigger="manual"),  # not the pipeline's own view
+        _record("2026-01-05", "TSLA", "ERROR"),
+        _record("2025-11-20", "AAPL", "ERROR"),  # beyond the look-back
+        _record("2026-01-05", "AAPL", "ERROR"),
+        _record("2026-01-02", "MSFT", "ERROR", session="cn"),
+        _record("2026-01-05", "MSFT", "ERROR"),
+    ]
+    assert orchestrator.repeated_error_streaks(records, "us", SLOT_DATE) == {}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("error", "phrase"), [
+    ("run-one: No market data for 'SNDK': latest row is 2025-12-19 (stale)", "no usable market data"),
+    ("Error code: 401 - invalid x-api-key sk-ant-SECRET", "API key refused"),
+    (None, "cause not reported"),
+    ("ValueError: something odd", "other errors"),
+])
+def test_the_alert_names_a_cause_class_never_the_raw_error(error, phrase):
+    assert orchestrator.repeat_error_cause(error) == phrase
+
+
+def _write_ledger(config, rows):
+    config.ledger_dir.mkdir(parents=True, exist_ok=True)
+    (config.ledger_dir / "decisions.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+
+
+@pytest.mark.unit
+def test_a_ticker_failing_in_consecutive_slots_gets_one_alert(tmp_path):
+    config = make_config(tmp_path)
+    write_eval(config, "us", SLOT_DATE)
+    _write_ledger(config, [
+        _ledger_row("2026-01-02", "SNDK", "ERROR"),
+        _ledger_row("2026-01-05", "SNDK", "ERROR"),
+        _ledger_row("2026-01-05", "MU", "HOLD"),
+    ])
+    run_line = json.dumps({"run_id": "2026-01-05-us-SNDK-brief-1", "ticker": "SNDK", "decision": "ERROR",
+                           "error": "run-one: No market data for 'SNDK': latest row is 2025-12-19 (stale)"})
+    runner = FakeRunner({
+        "ticker_collectors": orchestrator.RunResult(0, stdout=ticker_summary() + "\n"),
+        "analysis_runner": orchestrator.RunResult(
+            0, stdout=run_line + "\n" + analysis_summary(planned=2, completed=1, errors=1) + "\n"),
+    })
+    notifier, sent = recording_notifier()
+    run_default_slot(config, "us", runner, notifier=notifier)
+    alerts = [m for m in (" ".join(argv) for argv in sent) if "repeated failures" in m]
+    assert len(alerts) == 1
+    assert "SNDK 2 analysed slots in a row since 2026-01-02 (no usable market data)" in alerts[0]
+    assert "latest row" not in alerts[0]  # the raw error text is never sent
+
+
+@pytest.mark.unit
+def test_a_runner_that_printed_nothing_is_still_judged_from_the_ledger(tmp_path):
+    config = make_config(tmp_path)
+    write_eval(config, "us", SLOT_DATE)
+    _write_ledger(config, [_ledger_row("2026-01-02", "SNDK", "ERROR"), _ledger_row("2026-01-05", "SNDK", "ERROR")])
+    runner = FakeRunner({
+        "ticker_collectors": orchestrator.RunResult(0, stdout=ticker_summary() + "\n"),
+        "analysis_runner": orchestrator.RunResult(1, stdout="", stderr="killed"),
+    })
+    notifier, sent = recording_notifier()
+    run_default_slot(config, "us", runner, notifier=notifier)
+    alerts = [m for m in (" ".join(argv) for argv in sent) if "repeated failures" in m]
+    assert len(alerts) == 1 and "SNDK 2 analysed slots in a row since 2026-01-02 (cause not reported)" in alerts[0]
+
+
+@pytest.mark.unit
+def test_a_first_failure_sends_no_repeated_failures_alert(tmp_path):
+    config = make_config(tmp_path)
+    write_eval(config, "us", SLOT_DATE)
+    _write_ledger(config, [_ledger_row("2026-01-02", "SNDK", "HOLD"), _ledger_row("2026-01-05", "SNDK", "ERROR")])
+    runner = FakeRunner({
+        "ticker_collectors": orchestrator.RunResult(0, stdout=ticker_summary() + "\n"),
+        "analysis_runner": orchestrator.RunResult(0, stdout=analysis_summary(planned=1, completed=0, errors=1) + "\n"),
+    })
+    notifier, sent = recording_notifier()
+    run_default_slot(config, "us", runner, notifier=notifier)
+    assert not [m for m in (" ".join(argv) for argv in sent) if "repeated failures" in m]
+
+
+# ---------------------------------------------------------------------------
+# specs/llm-cost.md R13 — no ticker evaluations on a macro-fail slot
+# ---------------------------------------------------------------------------
+
+
+def write_bound_macro_eval(config, verdict, *, bound=True):
+    """Today's macro brief plus an eval bound (or not) to its revision."""
+    from pipeline.common import sha256_text
+
+    brief = orchestrator.macro_brief_path(config, "us", SLOT_DATE)
+    brief.parent.mkdir(parents=True, exist_ok=True)
+    text = "---\nas_of_date: 2026-01-05\nsession: us\n---\n# brief\n"
+    brief.write_text(text, encoding="utf-8")
+    orchestrator.macro_eval_path(config, "us", SLOT_DATE).write_text(json.dumps({
+        "verdict": verdict, "flagged_claims": [],
+        "brief_sha256": sha256_text(text) if bound else "0" * 64,
+    }), encoding="utf-8")
+
+
+def macro_fail_batch_summary():
+    return json.dumps({"entrypoint": "batch_tickers", "requested": 3, "ok": 0, "macro_eval_fail": True,
+                       "verdicts": {}}) + "\n"
+
+
+@pytest.mark.unit
+def test_macro_fail_slot_passes_the_flag_and_records_skipped(tmp_path):
+    """The slot's own step 2 wrote a revision-bound fail: step 5 gets
+    --macro-eval-fail and is recorded skipped with the reason and count."""
+    config = make_config(tmp_path)
+    write_bound_macro_eval(config, "fail")
+    runner = FakeRunner({"ticker_evaluators": orchestrator.RunResult(0, stdout=macro_fail_batch_summary())})
+    run_slot(config, "us", runner)
+    (argv,) = [argv for name, argv, _ in runner.calls if name == "ticker_evaluators"]
+    assert argv[-1] == "--macro-eval-fail"
+    record = read_status(config, "us")["components"]["ticker_evaluators"]
+    assert record["status"] == "skipped"
+    assert record["error"] == "macro-eval-fail: 3 brief(s) not evaluated — step 6 runs feeds-only"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("case", ["pass", "warn", "unbound-fail", "only", "from-step-3"])
+def test_step_5_evaluates_as_before_without_this_runs_bound_macro_fail(tmp_path, case):
+    """Any other verdict, a fail bound to another revision, and the manual
+    recovery paths (step 2 not run here) never short-circuit step 5."""
+    config = make_config(tmp_path)
+    verdict = case if case in ("pass", "warn") else "fail"
+    write_bound_macro_eval(config, verdict, bound=case != "unbound-fail")
+    runner = FakeRunner()
+    kwargs = {"only": "ticker_evaluators"} if case == "only" else {"from_step": 3} if case == "from-step-3" else {}
+    run_slot(config, "us", runner, **kwargs)
+    (argv,) = [argv for name, argv, _ in runner.calls if name == "ticker_evaluators"]
+    assert "--macro-eval-fail" not in argv
+
+
+@pytest.mark.unit
+def test_ticker_evaluators_mapper_reads_the_macro_fail_summary():
+    result = orchestrator.RunResult(0, stdout=macro_fail_batch_summary())
+    assert orchestrator._ticker_evaluators_outcome(result) == (
+        "skipped", "macro-eval-fail: 3 brief(s) not evaluated — step 6 runs feeds-only")
+
+
+@pytest.mark.unit
+def test_the_shortcut_reads_the_verdict_exactly_as_step_6_does(tmp_path):
+    """Review f4a1282: the evaluator stamps the newline-normalised text's
+    hash, step 6 hashes the raw bytes; a CRLF brief reads ``missing`` there,
+    so the shortcut must read it ``missing`` too — never skip step 5 while
+    step 6 plans brief-arm runs."""
+    import hashlib
+
+    from pipeline.common import sha256_text
+    from tradingagents.dataflows.brief_evals import get_eval_verdict
+
+    def case(name, raw: bytes, payload):
+        brief = tmp_path / name / "2026-01-05.us.md"
+        brief.parent.mkdir(parents=True)
+        brief.write_bytes(raw)
+        if payload is not None:
+            brief.with_name("2026-01-05.us.eval.json").write_text(
+                payload if isinstance(payload, str) else json.dumps(payload), encoding="utf-8")
+        return brief
+
+    lf, crlf = b"---\nx: 1\n---\nbody\n", b"---\r\nx: 1\r\n---\r\nbody\r\n"
+    cases = [
+        case("bound-fail", lf, {"verdict": "fail", "brief_sha256": hashlib.sha256(lf).hexdigest()}),
+        case("upper-fail", lf, {"verdict": " FAIL ", "brief_sha256": hashlib.sha256(lf).hexdigest()}),
+        case("bound-pass", lf, {"verdict": "pass", "brief_sha256": hashlib.sha256(lf).hexdigest()}),
+        case("crlf-text-hash", crlf, {"verdict": "fail", "brief_sha256": sha256_text(crlf.decode().replace("\r\n", "\n"))}),
+        case("unbound", lf, {"verdict": "fail", "brief_sha256": "0" * 64}),
+        case("bogus", lf, {"verdict": "bogus", "brief_sha256": hashlib.sha256(lf).hexdigest()}),
+        case("corrupt", lf, "{not json"),
+        case("no-eval", lf, None),
+    ]
+    for brief in cases:
+        assert orchestrator.runner_eval_verdict(brief) == get_eval_verdict(str(brief)), brief.parent.name
+    assert orchestrator.runner_eval_verdict(cases[3]) == "missing"
+
+
+@pytest.mark.unit
+def test_a_crlf_macro_brief_never_short_circuits_step_5(tmp_path):
+    from pipeline.common import sha256_text
+
+    config = make_config(tmp_path)
+    brief = orchestrator.macro_brief_path(config, "us", SLOT_DATE)
+    brief.parent.mkdir(parents=True, exist_ok=True)
+    brief.write_bytes(b"---\r\nsession: us\r\n---\r\nbody\r\n")
+    orchestrator.macro_eval_path(config, "us", SLOT_DATE).write_text(json.dumps({
+        "verdict": "fail", "flagged_claims": [],
+        "brief_sha256": sha256_text("---\nsession: us\n---\nbody\n"),  # the evaluator's stamp
+    }), encoding="utf-8")
+    runner = FakeRunner()
+    run_slot(config, "us", runner)
+    (argv,) = [argv for name, argv, _ in runner.calls if name == "ticker_evaluators"]
+    assert "--macro-eval-fail" not in argv
+
+
+@pytest.mark.unit
+def test_an_unreadable_verdict_evaluates_as_before(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    write_bound_macro_eval(config, "fail")
+    monkeypatch.setattr(orchestrator, "runner_eval_verdict",
+                        lambda brief: (_ for _ in ()).throw(RuntimeError("disk gone")))
+    runner = FakeRunner()
+    assert run_slot(config, "us", runner) == 0
+    (argv,) = [argv for name, argv, _ in runner.calls if name == "ticker_evaluators"]
+    assert "--macro-eval-fail" not in argv
+
+
+@pytest.mark.unit
+def test_from_step_2_runs_the_macro_evaluator_and_may_short_circuit(tmp_path):
+    config = make_config(tmp_path)
+    write_bound_macro_eval(config, "fail")
+    runner = FakeRunner({"ticker_evaluators": orchestrator.RunResult(0, stdout=macro_fail_batch_summary())})
+    run_slot(config, "us", runner, from_step=2)
+    (argv,) = [argv for name, argv, _ in runner.calls if name == "ticker_evaluators"]
+    assert argv[-1] == "--macro-eval-fail"

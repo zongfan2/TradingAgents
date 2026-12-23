@@ -11,6 +11,9 @@ _ENV_OVERRIDES = {
     "TRADINGAGENTS_LLM_PROVIDER":         "llm_provider",
     "TRADINGAGENTS_DEEP_THINK_LLM":       "deep_think_llm",
     "TRADINGAGENTS_QUICK_THINK_LLM":      "quick_think_llm",
+    # Model for the Research Manager only (specs/llm-cost.md R9); unset =
+    # deep_think_llm. The Portfolio Manager always uses deep_think_llm.
+    "TRADINGAGENTS_RESEARCH_MANAGER_LLM": "research_manager_llm",
     "TRADINGAGENTS_LLM_BACKEND_URL":      "backend_url",
     "TRADINGAGENTS_OUTPUT_LANGUAGE":      "output_language",
     "TRADINGAGENTS_MAX_DEBATE_ROUNDS":    "max_debate_rounds",
@@ -28,6 +31,27 @@ _ENV_OVERRIDES = {
     "TRADINGAGENTS_GOOGLE_THINKING_LEVEL":   "google_thinking_level",
     "TRADINGAGENTS_OPENAI_REASONING_EFFORT": "openai_reasoning_effort",
     "TRADINGAGENTS_ANTHROPIC_EFFORT":        "anthropic_effort",
+    # Per-role overrides (specs/llm-cost.md R3): the two judging roles and
+    # the report/debate roles need different depths. Unset falls back to
+    # anthropic_effort.
+    "TRADINGAGENTS_ANTHROPIC_DEEP_EFFORT":   "anthropic_deep_effort",
+    "TRADINGAGENTS_ANTHROPIC_QUICK_EFFORT":  "anthropic_quick_effort",
+    # Automatic prompt caching for the analysts' tool loops on Anthropic
+    # (specs/llm-cost.md R12): each turn resends a growing prefix. Off by default.
+    "TRADINGAGENTS_ANTHROPIC_QUICK_PROMPT_CACHE": "anthropic_quick_prompt_cache",
+    # Output ceiling (max_tokens) for every Anthropic chat client of the graph
+    # (specs/llm-cost.md R15). Unset = the client's own default (4096 in
+    # langchain-anthropic 1.5), which adaptive thinking can use up mid-report.
+    "TRADINGAGENTS_ANTHROPIC_MAX_TOKENS": "anthropic_max_tokens",
+    "TRADINGAGENTS_OPENAI_DEEP_REASONING_EFFORT":  "openai_deep_reasoning_effort",
+    "TRADINGAGENTS_OPENAI_QUICK_REASONING_EFFORT": "openai_quick_reasoning_effort",
+    # DeepSeek V4 thinks by default (effort high); "disabled" turns it off
+    # for the quick role only (specs/llm-cost.md R4).
+    "TRADINGAGENTS_DEEPSEEK_QUICK_THINKING": "deepseek_quick_thinking",
+    # Opt-in source for an incomplete Yahoo OHLCV frame (specs/ohlcv-fallback.md).
+    "TRADINGAGENTS_OHLCV_FALLBACK": "ohlcv_fallback",
+    # JSON-lines file each fallback decision is appended to; unset = no log.
+    "TRADINGAGENTS_OHLCV_FALLBACK_LOG": "ohlcv_fallback_log",
 }
 
 
@@ -40,6 +64,8 @@ _BOOL_FALSE = ("false", "0", "no", "off")
 _ENV_CHOICES = {
     "macro_source": ("feeds", "brief"),
     "ticker_source": ("feeds", "brief"),
+    "deepseek_quick_thinking": ("enabled", "disabled"),
+    "ohlcv_fallback": ("off", "alpaca"),
 }
 
 
@@ -66,10 +92,15 @@ def _coerce(value: str, reference):
     return value
 
 
-def _apply_env_overrides(config: dict) -> dict:
-    """Apply TRADINGAGENTS_* env vars to the config dict in-place."""
+def _apply_env_overrides(config: dict, env=None) -> dict:
+    """Apply TRADINGAGENTS_* env vars to the config dict in-place.
+
+    ``env`` defaults to the process environment; callers that need the config
+    another environment would produce (the analysis runner's per-profile
+    config digest) pass that mapping instead."""
+    env = os.environ if env is None else env
     for env_var, key in _ENV_OVERRIDES.items():
-        raw = os.environ.get(env_var)
+        raw = env.get(env_var)
         if raw is None or raw == "":
             continue
         try:
@@ -99,6 +130,7 @@ DEFAULT_CONFIG = _apply_env_overrides({
     "llm_provider": "openai",
     "deep_think_llm": "gpt-5.5",
     "quick_think_llm": "gpt-5.4-mini",
+    "research_manager_llm": None,       # None = deep_think_llm (R9)
     # When None, each provider's client falls back to its own default endpoint
     # (api.openai.com for OpenAI, generativelanguage.googleapis.com for Gemini, ...).
     # The CLI overrides this per provider when the user picks one. Keeping a
@@ -109,6 +141,13 @@ DEFAULT_CONFIG = _apply_env_overrides({
     "google_thinking_level": None,      # "high", "minimal", etc.
     "openai_reasoning_effort": None,    # "medium", "high", "low"
     "anthropic_effort": None,           # "high", "medium", "low"
+    "anthropic_deep_effort": None,      # per-role override of anthropic_effort
+    "anthropic_quick_effort": None,
+    "anthropic_quick_prompt_cache": False,  # top-level cache_control on the analysts' calls
+    "anthropic_max_tokens": None,       # None = the Anthropic client's own default (R15)
+    "openai_deep_reasoning_effort": None,   # per-role override of openai_reasoning_effort
+    "openai_quick_reasoning_effort": None,
+    "deepseek_quick_thinking": None,    # None = provider default (on); "disabled"
     # Sampling temperature, forwarded to every provider when set. None leaves
     # each provider at its own default. Lower values reduce run-to-run
     # variation on models that honor it; reasoning models largely ignore it
@@ -143,6 +182,14 @@ DEFAULT_CONFIG = _apply_env_overrides({
         "ECB Bank of England BOJ central bank policy",
         "oil commodities supply chain energy",
     ],
+    # Where an incomplete Yahoo OHLCV frame (sessions without prices, or
+    # ending 2+ weekdays before the requested date) is re-read from:
+    # "off" keeps upstream's Yahoo-only behavior; "alpaca" uses Alpaca SIP
+    # daily bars when they are newer (specs/ohlcv-fallback.md).
+    "ohlcv_fallback": "off",
+    # Where each incomplete-frame decision (served, failed, not newer, off,
+    # ineligible) is appended as one JSON line; "" writes nothing.
+    "ohlcv_fallback_log": "",
     # Data vendor configuration
     # Category-level configuration (default for all tools in category).
     # The configured value is the exact vendor chain — requests are NOT silently

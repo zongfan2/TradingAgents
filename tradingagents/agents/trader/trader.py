@@ -5,7 +5,8 @@ config carries a truthy ``trade_plan_emit`` key, the prompt additionally asks
 for a fenced JSON block matching the TradePlan schema from
 specs/trade-plan-ledger-contract.md, with levels anchored to the market
 analyst's technical report, and optionally injects a position-context block
-(``position_context`` config key) carrying the contract's maintain semantics.
+(``position_context`` config key) with the LONG/FLAT/UNKNOWN position state and
+its instructions (``agents/utils/position_context.py``).
 Plan mode invokes the LLM as free text on purpose — structured output would
 replace the prose+fenced-block shape the analysis runner extracts from.
 
@@ -25,6 +26,7 @@ from tradingagents.agents.utils.agent_utils import (
     get_instrument_context_from_state,
     get_language_instruction,
 )
+from tradingagents.agents.utils.position_context import trader_position_block
 from tradingagents.agents.utils.structured import (
     NO_EXTERNAL_TOOLS,
     bind_structured,
@@ -74,26 +76,6 @@ Rules:
   technical report above, and name the levels you used in "source_levels".
 """
 
-#: Contract maintain semantics (specs/trade-plan-ledger-contract.md): a daily
-#: re-analysis loop must not compound "still bullish" into an uncapped position.
-POSITION_MAINTAIN_INSTRUCTIONS = (
-    'Maintain semantics: a BUY on a held ticker without "add_intent": true is a '
-    "maintain and produces NO order. Emit \"add_intent\": true with a non-empty "
-    '"add_rationale" naming the genuinely NEW information ONLY when new '
-    "information justifies an add-on tranche — persistence of an existing "
-    "bullish view is not new information."
-)
-
-
-def render_position_block(position_context: str) -> str:
-    """Position-context block injected in TradePlan mode for a held ticker."""
-    return (
-        "\n\n## Current position (execution ledger snapshot)\n"
-        + position_context.strip()
-        + "\n\n"
-        + POSITION_MAINTAIN_INSTRUCTIONS
-    )
-
 
 def _trade_plan_user_suffix(state: dict, position_context: str | None) -> str:
     """Additive prompt tail for TradePlan mode.
@@ -107,8 +89,7 @@ def _trade_plan_user_suffix(state: dict, position_context: str | None) -> str:
         "\n\n## Market analyst technical report (anchor your plan levels here)\n"
         + market_report
     )
-    if position_context and position_context.strip():
-        suffix += render_position_block(position_context)
+    suffix += trader_position_block(position_context)
     suffix += TRADE_PLAN_INSTRUCTIONS
     return suffix
 

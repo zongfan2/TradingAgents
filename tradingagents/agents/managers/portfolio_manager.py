@@ -6,6 +6,11 @@ back to markdown for storage in ``final_trade_decision`` so memory log,
 CLI display, and saved reports continue to consume the same shape they do
 today.  When a provider does not expose structured output, the agent falls
 back gracefully to free-text generation.
+
+In the pipeline's TradePlan mode (``trade_plan_emit`` + ``position_context``
+config keys, set only by the analysis runner) the prompt also carries the
+position facts the Trader was given and asks for an approve/decline ruling
+(specs/analysis-runner.md "Position state"). Without them it is unchanged.
 """
 
 from __future__ import annotations
@@ -15,11 +20,13 @@ from tradingagents.agents.utils.agent_utils import (
     get_instrument_context_from_state,
     get_language_instruction,
 )
+from tradingagents.agents.utils.position_context import portfolio_manager_position_block
 from tradingagents.agents.utils.structured import (
     NO_EXTERNAL_TOOLS,
     bind_structured,
     invoke_structured_or_freetext,
 )
+from tradingagents.dataflows.config import get_config
 
 
 def create_portfolio_manager(llm):
@@ -37,6 +44,12 @@ def create_portfolio_manager(llm):
         lessons_line = (
             f"- Lessons from prior decisions and outcomes:\n{past_context}\n"
             if past_context
+            else ""
+        )
+        config = get_config()
+        position_block = (
+            portfolio_manager_position_block(config.get("position_context"))
+            if config.get("trade_plan_emit")
             else ""
         )
 
@@ -62,7 +75,7 @@ def create_portfolio_manager(llm):
 
 ---
 
-Be decisive and ground every conclusion in specific evidence from the analysts.
+Be decisive and ground every conclusion in specific evidence from the analysts.{position_block}
 
 {NO_EXTERNAL_TOOLS}{get_language_instruction()}"""
 

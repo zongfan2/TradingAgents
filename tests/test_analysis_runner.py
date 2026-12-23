@@ -15,8 +15,8 @@ appends, contract validation of every emitted row, consumption-time inputs
 hashing (spawn-time re-resolution + mid-run drift flags), the config-digest
 snapshot (analysis-side effective config), TradePlan validator wiring, ERROR
 rows on child crash, the guarded ledger append, the sentinel result-line
-protocol + child group-kill, and the positions.json trader context (fresh vs
-stale).
+protocol + child group-kill, and the positions.json position state (LONG /
+FLAT / UNKNOWN).
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ import json
 import math
 import signal
 import subprocess
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -35,7 +36,7 @@ import pytest
 from pipeline import analysis_runner as ar
 from pipeline.common import sha256_file, sha256_text
 from pipeline.config import PipelineConfig
-from pipeline.contracts.ledger import DecisionRecord
+from pipeline.contracts.ledger import DecisionRecord, OpenOrderLeg, PositionEntry, PositionsSnapshot
 
 SLOT = date(2026, 8, 7)  # a Friday
 NOW = datetime(2026, 8, 7, 13, 0, tzinfo=timezone.utc)
@@ -206,14 +207,109 @@ def test_core_all_every_member_runs(tmp_path):
     child = FakeChild()
     outcome, emitted = run(config, make_resolvers(macro), child)
 
-    records = read_records(config)
-    assert sorted(r.ticker for r in records) == ["AAA", "BBB", "CCC"]
-    assert all(r.trigger == "core" and r.arm == "brief" for r in records)
-    assert [r.run_id for r in records] == [f"2026-08-07-us-{t}-brief-1" for t in ("AAA", "BBB", "CCC")]
+    ledger_records = read_records(config)
+    assert sorted(r.ticker for r in ledger_records) == ["AAA", "BBB", "CCC"]
+    assert all(r.trigger == "core" and r.arm == "brief" for r in ledger_records)
+    assert [r.run_id for r in outcome.records] == [
+        f"2026-08-07-us-{ticker}-brief-1" for ticker in ("AAA", "BBB", "CCC")
+    ]
     assert outcome.summary["planned"] == 3
     assert outcome.summary["completed"] == 3
     assert outcome.summary["errors"] == 0
     assert len(emitted) == 3
+
+
+@pytest.mark.unit
+def test_job_concurrency_overlaps_tickers_preserves_pairs_and_summary_order(tmp_path):
+    config = make_config(tmp_path)
+    write_pool(config, "us", SLOT, core=("AAA", "BBB"))
+    settings = ar.RunnerSettings(
+        analysis_job_concurrency=2,
+        ab_pairing="paired",
+        ab_core_pairs_per_slot=2,
+    )
+    first_arms = threading.Barrier(2)
+    bbb_emitted = threading.Event()
+    activity_lock = threading.Lock()
+    active = 0
+    peak = 0
+    arms_by_ticker: dict[str, list[str]] = {}
+    synchronization_errors: list[str] = []
+
+    class ConcurrentChild(FakeChild):
+        def __call__(self, spec, timeout):
+            nonlocal active, peak
+            with activity_lock:
+                active += 1
+                peak = max(peak, active)
+                arms_by_ticker.setdefault(spec.ticker, []).append(spec.arm)
+            try:
+                if spec.arm == "brief":
+                    try:
+                        first_arms.wait(timeout=2)
+                    except threading.BrokenBarrierError:
+                        with activity_lock:
+                            synchronization_errors.append("first-arm barrier failed")
+                        raise
+                    if spec.ticker == "AAA" and not bbb_emitted.wait(timeout=2):
+                        with activity_lock:
+                            synchronization_errors.append("BBB was not emitted")
+                        raise AssertionError("BBB was not emitted before AAA resumed")
+                return super().__call__(spec, timeout)
+            finally:
+                with activity_lock:
+                    active -= 1
+
+    parent_thread = threading.get_ident()
+    emitted: list[dict] = []
+    emit_threads: list[int] = []
+
+    def emit(line):
+        emit_threads.append(threading.get_ident())
+        emitted.append(line)
+        if line["ticker"] == "BBB":
+            bbb_emitted.set()
+
+    outcome = ar.run_slot(
+        "us",
+        SLOT,
+        config=config,
+        settings=settings,
+        resolvers=make_resolvers(None),
+        child_runner=ConcurrentChild(),
+        ohlcv_fetcher=lambda ticker, on_date: (100.0, 2.0),
+        clock=lambda: NOW,
+        emit=emit,
+    )
+
+    assert synchronization_errors == []
+    assert peak == 2
+    assert arms_by_ticker == {
+        "AAA": ["brief", "feeds"],
+        "BBB": ["brief", "feeds"],
+    }
+    expected_emitted = [
+        ("BBB", "brief", "2026-08-07-us-BBB-brief-1"),
+        ("BBB", "feeds", "2026-08-07-us-BBB-feeds-1"),
+        ("AAA", "brief", "2026-08-07-us-AAA-brief-1"),
+        ("AAA", "feeds", "2026-08-07-us-AAA-feeds-1"),
+    ]
+    assert [
+        (line["ticker"], line["arm"], line["run_id"]) for line in emitted
+    ] == expected_emitted
+    assert len({line["run_id"] for line in emitted}) == 4
+    assert emit_threads == [parent_thread] * 4
+    expected_ids = [
+        "2026-08-07-us-AAA-brief-1",
+        "2026-08-07-us-AAA-feeds-1",
+        "2026-08-07-us-BBB-brief-1",
+        "2026-08-07-us-BBB-feeds-1",
+    ]
+    assert outcome.summary["planned"] == 4
+    assert outcome.summary["completed"] == 4
+    assert outcome.summary["errors"] == 0
+    assert outcome.summary["run_ids"] == expected_ids
+    assert [record.run_id for record in outcome.records] == expected_ids
 
 
 @pytest.mark.unit
@@ -535,9 +631,11 @@ def test_paired_core_rotation_and_catalyst_pairing(tmp_path):
     # The other core ticker is a solo brief run.
     assert records[(solo, "brief")].pair_id is None
     assert (solo, "feeds") not in records
-    # Pairs execute back-to-back: brief immediately followed by feeds.
+    # Each pair keeps its own brief → feeds order even when other ticker jobs
+    # run concurrently between those child calls.
     order = [(s.ticker, s.arm) for s in child.specs]
-    assert (rotated, "feeds") == order[order.index((rotated, "brief")) + 1]
+    for ticker in (rotated, "HOT"):
+        assert [arm for symbol, arm in order if symbol == ticker] == ["brief", "feeds"]
 
 
 @pytest.mark.unit
@@ -858,7 +956,13 @@ def test_brief_re_resolved_at_spawn_time_not_planning_time(tmp_path):
                 write_eval(brief_b, "warn")
             return super().__call__(spec, timeout)
 
-    run(config, make_resolvers(macro, {"BBB": brief_b}), RecollectingChild())
+    settings = ar.RunnerSettings(ab_pairing="off", analysis_job_concurrency=1)
+    run(
+        config,
+        make_resolvers(macro, {"BBB": brief_b}),
+        RecollectingChild(),
+        settings=settings,
+    )
     record = by_ticker_arm(read_records(config))[("BBB", "brief")]
     assert record.inputs.ticker_brief.sha256 == sha256_file(brief_b)  # NEW revision
     assert record.inputs.ticker_brief.sha256 != planning_sha
@@ -903,6 +1007,7 @@ def test_config_digest_snapshot_written_once_and_resolvable(tmp_path):
     # Content-addressed: the digest re-derives from the snapshot content.
     assert sha256_text(json.dumps(snapshot, sort_keys=True, ensure_ascii=False)) == digest
     assert snapshot["ab_pairing"] == "off"
+    assert snapshot["analysis_job_concurrency"] == 2
     # The snapshot covers the ANALYSIS-side effective configuration: the
     # graph's resolved LLM backend/models and the trader-prompt hashes — not
     # the offline collectors' templates.
@@ -914,7 +1019,7 @@ def test_config_digest_snapshot_written_once_and_resolvable(tmp_path):
     assert snapshot["graph"]["quick_think_llm"] == DEFAULT_CONFIG["quick_think_llm"]
     assert set(snapshot["prompt_templates"]) == {
         "trader.trade_plan_instructions",
-        "trader.position_maintain_instructions",
+        "position_context.instructions",
         "run_one.repair_prompt",
     }
     assert snapshot["prompt_templates"]["trader.trade_plan_instructions"] == sha256_text(
@@ -1064,8 +1169,141 @@ def test_ledger_append_failure_never_aborts_the_slot(tmp_path, monkeypatch):
     assert outcome.summary["run_ids"] == [records[0].run_id]
 
 
+@pytest.mark.unit
+def test_later_arm_runner_log_failure_preserves_committed_progress(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    write_pool(config, "us", SLOT, core=("AAA", "BBB"))
+    settings = ar.RunnerSettings(
+        analysis_job_concurrency=2,
+        ab_pairing="paired",
+        ab_core_pairs_per_slot=2,
+    )
+    real_locked_append = ar.locked_append
+
+    def flaky_locked_append(path, line):
+        fields = line.split(ar.LOG_FIELD_SEPARATOR)
+        if fields[2:4] == ["AAA", "feeds"]:
+            raise RuntimeError("runner log disk full")
+        return real_locked_append(path, line)
+
+    monkeypatch.setattr(ar, "locked_append", flaky_locked_append)
+    outcome, emitted = run(
+        config,
+        make_resolvers(None),
+        FakeChild(),
+        settings=settings,
+    )
+
+    expected_ids = [
+        "2026-08-07-us-AAA-brief-1",
+        "2026-08-07-us-AAA-feeds-1",
+        "2026-08-07-us-BBB-brief-1",
+        "2026-08-07-us-BBB-feeds-1",
+    ]
+    assert [record.run_id for record in outcome.records] == expected_ids
+    assert outcome.summary["run_ids"] == expected_ids
+    assert outcome.summary["planned"] == 4
+    assert outcome.summary["completed"] == 3
+    assert outcome.summary["errors"] == 1
+    lines = {(line["ticker"], line["arm"]): line for line in emitted}
+    assert len(lines) == 4
+    assert lines[("AAA", "brief")]["error"] is None
+    assert lines[("AAA", "feeds")]["run_id"] == expected_ids[1]
+    assert "runner log append failed" in lines[("AAA", "feeds")]["error"]
+    assert lines[("BBB", "brief")]["error"] is None
+    assert lines[("BBB", "feeds")]["error"] is None
+
+
+@pytest.mark.unit
+def test_parent_contains_unexpected_worker_exception_and_continues_jobs(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    write_pool(config, "us", SLOT, core=("AAA", "BBB"))
+    settings = ar.RunnerSettings(
+        analysis_job_concurrency=2,
+        ab_pairing="paired",
+        ab_core_pairs_per_slot=2,
+    )
+    real_run_job = ar._run_job
+
+    def exploding_run_job(job, **kwargs):
+        if job.ticker == "AAA":
+            raise RuntimeError("worker seam exploded")
+        return real_run_job(job, **kwargs)
+
+    monkeypatch.setattr(ar, "_run_job", exploding_run_job)
+    outcome, emitted = run(
+        config,
+        make_resolvers(None),
+        FakeChild(),
+        settings=settings,
+    )
+
+    assert outcome.summary["planned"] == 4
+    assert outcome.summary["completed"] == 2
+    assert outcome.summary["errors"] == 2
+    assert [record.run_id for record in outcome.records] == [
+        "2026-08-07-us-BBB-brief-1",
+        "2026-08-07-us-BBB-feeds-1",
+    ]
+    lines = {(line["ticker"], line["arm"]): line for line in emitted}
+    assert len(lines) == 4
+    for arm in ("brief", "feeds"):
+        assert lines[("AAA", arm)]["decision"] == "ERROR"
+        assert lines[("AAA", arm)]["run_id"] is None
+        assert "worker raised" in lines[("AAA", arm)]["error"]
+        assert lines[("BBB", arm)]["error"] is None
+
+
+@pytest.mark.unit
+def test_first_pair_ledger_failure_aborts_pair_without_orphan_row(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    write_pool(config, "us", SLOT, core=("AAA", "BBB"))
+    settings = ar.RunnerSettings(
+        analysis_job_concurrency=2,
+        ab_pairing="paired",
+        ab_core_pairs_per_slot=2,
+    )
+    real_mint = ar.mint_and_append_decision
+
+    def flaky_mint(ledger_dir, fields, **kwargs):
+        if fields["ticker"] == "AAA" and fields["arm"] == "brief":
+            raise RuntimeError("first pair append failed")
+        return real_mint(ledger_dir, fields, **kwargs)
+
+    child = FakeChild()
+    monkeypatch.setattr(ar, "mint_and_append_decision", flaky_mint)
+    outcome, emitted = run(
+        config,
+        make_resolvers(None),
+        child,
+        settings=settings,
+    )
+
+    assert [spec.arm for spec in child.specs if spec.ticker == "AAA"] == ["brief"]
+    assert {(record.ticker, record.arm) for record in read_records(config)} == {
+        ("BBB", "brief"),
+        ("BBB", "feeds"),
+    }
+    assert [record.run_id for record in outcome.records] == [
+        "2026-08-07-us-BBB-brief-1",
+        "2026-08-07-us-BBB-feeds-1",
+    ]
+    assert outcome.summary["planned"] == 4
+    assert outcome.summary["completed"] == 2
+    assert outcome.summary["errors"] == 2
+    lines = {(line["ticker"], line["arm"]): line for line in emitted}
+    assert len(lines) == 4
+    assert lines[("AAA", "brief")]["run_id"] is None
+    assert lines[("AAA", "brief")]["pair_id"] is None
+    assert "ledger append failed" in lines[("AAA", "brief")]["error"]
+    assert lines[("AAA", "feeds")]["decision"] == "ERROR"
+    assert lines[("AAA", "feeds")]["run_id"] is None
+    assert lines[("AAA", "feeds")]["pair_id"] is None
+    assert "pair aborted" in lines[("AAA", "feeds")]["error"]
+
+
 # ---------------------------------------------------------------------------
-# positions.json → trader context (contract staleness rule)
+# positions.json → position state (specs/analysis-runner.md "Position state")
 # ---------------------------------------------------------------------------
 
 
@@ -1100,21 +1338,325 @@ def test_fresh_position_snapshot_reaches_the_child(tmp_path):
     child = FakeChild()
     run(config, make_resolvers(None), child)
     contexts = {spec.ticker: spec.position_context for spec in child.specs}
+    assert contexts["AAA"].startswith("Position state: LONG\n")
+    assert "- positions as_of: 2026-08-07T05:00:00Z" in contexts["AAA"]
     assert "- qty: 12" in contexts["AAA"]
     assert "- avg_entry: 283.6" in contexts["AAA"]
     assert "- unrealized_pl: 114.7" in contexts["AAA"]
     assert "268 (2026-08-06-us-AAA-entry)" in contexts["AAA"]
-    assert contexts["BBB"] is None  # flat ticker: no position block
+    # A ticker the fresh snapshot does not list is stated flat, not passed over.
+    assert contexts["BBB"] == (
+        "Position state: FLAT\n- positions as_of: 2026-08-07T05:00:00Z\n"
+        "- qty: 0 (no BBB shares are held)"
+    )
 
 
 @pytest.mark.unit
-def test_stale_position_snapshot_injects_unavailable(tmp_path):
+def test_both_arms_of_a_pair_get_the_same_position_facts(tmp_path):
     config = make_config(tmp_path)
     write_pool(config, "us", SLOT, core=("AAA",))
-    _write_positions(config, "2026-08-05T12:00:00Z")  # Wednesday; Thursday missed
+    _write_positions(config, "2026-08-07T05:00:00Z")
+    child = FakeChild()
+    run(config, make_resolvers(None), child,
+        settings=ar.RunnerSettings(ab_pairing="paired", ab_core_pairs_per_slot=1))
+    assert [spec.arm for spec in child.specs] == ["brief", "feeds"]
+    assert len({spec.position_context for spec in child.specs}) == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("as_of", "reason"), [
+    ("2026-08-05T12:00:00Z", "older than 1 trading day"),  # Wednesday; Thursday missed
+    ("2026-08-06T10:00:00Z", "taken before the 2026-08-06 close"),  # Thursday 06:00 New York
+])
+def test_stale_position_snapshot_is_unknown_for_held_and_unlisted_tickers(tmp_path, as_of, reason):
+    config = make_config(tmp_path)
+    write_pool(config, "us", SLOT, core=("AAA", "BBB"))
+    _write_positions(config, as_of)
     child = FakeChild()
     run(config, make_resolvers(None), child)
-    assert child.specs[0].position_context.startswith("position data unavailable")
+    contexts = {spec.ticker: spec.position_context for spec in child.specs}
+    for ticker in ("AAA", "BBB"):
+        assert contexts[ticker].startswith("Position state: UNKNOWN\n")
+        assert as_of in contexts[ticker] and reason in contexts[ticker]
+        assert "qty" not in contexts[ticker]  # no stale numbers
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("content", [
+    None,  # no snapshot at all
+    "{broken",
+    '{"as_of": "2026-08-07T05:00:00", "equity": 1.0, "positions": []}',  # naive as_of
+    '{"as_of": "2026-08-07T05:00:00Z", "equity": 1.0}',  # no positions list: not "none held"
+])
+def test_an_absent_or_invalid_snapshot_is_unknown_never_flat(tmp_path, content):
+    config = make_config(tmp_path)
+    write_pool(config, "us", SLOT, core=("AAA",))
+    if content is not None:
+        config.ledger_dir.mkdir(parents=True, exist_ok=True)
+        (config.ledger_dir / ar.POSITIONS_NAME).write_text(content, encoding="utf-8")
+    child = FakeChild()
+    run(config, make_resolvers(None), child)
+    assert child.specs[0].position_context.startswith("Position state: UNKNOWN\n")
+
+
+def _snapshot(*held: tuple[str, float], orders: tuple[OpenOrderLeg, ...] = ()) -> PositionsSnapshot:
+    """An explicit ``positions`` list: without ``held`` it verifies none held."""
+    return PositionsSnapshot(
+        as_of=datetime(2026, 8, 7, 5, 0, tzinfo=timezone.utc),
+        equity=100_000.0,
+        positions=[
+            PositionEntry(
+                ticker=ticker, qty=qty, avg_entry=100.0,
+                last_fill_at=datetime(2026, 8, 6, 15, 0, tzinfo=timezone.utc),
+                market_value=1050.0, unrealized_pl=50.0, tranches=1, open_orders=list(orders),
+            )
+            for ticker, qty in held
+        ],
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("held", "ticker", "state"), [
+    ((), "MSFT", "FLAT"),
+    ((("MSFT", 0.0),), "MSFT", "FLAT"),
+    ((("BRK.B", 5.0),), "BRK-B", "LONG"),  # the broker's spelling of a class share
+    ((("MSFT", -5.0),), "MSFT", "UNKNOWN"),
+    ((("MSFT", float("nan")),), "MSFT", "UNKNOWN"),
+    ((("MSFT", 5.0), ("MSFT", 7.0)), "MSFT", "UNKNOWN"),
+])
+def test_position_state_matrix(held, ticker, state):
+    text = ar.position_context_for(_snapshot(*held), ticker, SLOT)
+    assert text.splitlines()[0] == f"Position state: {state}"
+
+
+@pytest.mark.unit
+def test_a_snapshot_taken_after_the_slot_is_unknown_for_held_and_unlisted_tickers(tmp_path):
+    """A backfill reads today's positions.json: it proves neither a position
+    nor its absence on the earlier day."""
+    config = make_config(tmp_path)
+    write_pool(config, "us", SLOT, core=("AAA", "BBB"))
+    _write_positions(config, "2026-08-10T12:00:00Z")  # the Monday after the Friday slot
+    child = FakeChild()
+    run(config, make_resolvers(None), child)
+    contexts = {spec.ticker: spec.position_context for spec in child.specs}
+    for ticker in ("AAA", "BBB"):
+        assert contexts[ticker].startswith("Position state: UNKNOWN\n")
+        assert "taken after the 2026-08-07 slot" in contexts[ticker]
+        assert "qty" not in contexts[ticker]
+    # The shared staleness rule still only asks whether a snapshot is too old.
+    assert ar.position_snapshot_stale(datetime(2026, 8, 10, 12, 0, tzinfo=timezone.utc), SLOT) is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("as_of", "state"), [
+    (datetime(2026, 8, 8, 1, 0, tzinfo=timezone.utc), "FLAT"),     # 21:00 New York on the slot's own day
+    (datetime(2026, 8, 8, 5, 0, tzinfo=timezone.utc), "UNKNOWN"),  # 01:00 New York the next day
+])
+def test_a_later_snapshot_is_judged_by_its_new_york_day(as_of, state):
+    snapshot = _snapshot().model_copy(update={"as_of": as_of})
+    assert ar.position_context_for(snapshot, "MSFT", SLOT).startswith(f"Position state: {state}\n")
+
+
+def _core_runs(positions: PositionsSnapshot, ticker: str = "AAA", slot: date = SLOT) -> list[str]:
+    """The core runs of a ticker that only its position can keep from being
+    skipped: a HOLD yesterday, a quiet brief today, no price move."""
+    day = (slot - timedelta(days=1)).isoformat()
+    hold = {"run_id": f"{day}-us-{ticker}-brief-1", "ticker": ticker, "date": day,
+            "session": "us", "arm": "brief", "trigger": "core", "decision": "HOLD"}
+    run_, skipped = ar.select_core_runs(
+        [ticker], session="us", slot_date=slot, settings=ar.RunnerSettings(core_skip_unchanged=True),
+        decision_rows=[hold], positions=positions,
+        inspect_ticker=lambda t: ar.BriefInfo("pass", catalyst_score=3.0, brief_date=slot),
+        price_move=lambda *_: (0.0, 0.0),
+    )
+    assert run_ + [entry[0] for entry in skipped] == [ticker]
+    return run_
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("as_of", "runs"), [
+    (datetime(2026, 8, 7, 5, 0, tzinfo=timezone.utc), []),
+    (datetime(2026, 8, 10, 12, 0, tzinfo=timezone.utc), ["AAA"]),
+])
+def test_a_snapshot_taken_after_the_slot_never_skips_a_core_run_as_flat(as_of, runs):
+    assert _core_runs(_snapshot().model_copy(update={"as_of": as_of})) == runs
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("as_of", "next_session", "slot", "usable"), [
+    # Taken before the previous session's close: its fills are missing.
+    ("2026-08-06T10:00:00Z", None, "2026-08-07", False),
+    ("2026-08-06T10:00:00Z", "2026-08-07", "2026-08-07", False),
+    ("2026-08-06T19:59:00Z", "2026-08-07", "2026-08-07", False),
+    ("2026-08-06T20:00:00Z", "2026-08-07", "2026-08-07", True),
+    ("2026-08-07T12:20:00Z", "2026-08-10", "2026-08-10", False),  # Friday pre-market, Monday slot
+    # The slot's own New York day, as it is; after Friday's close for Monday.
+    ("2026-08-07T12:20:00Z", "2026-08-10", "2026-08-07", True),
+    ("2026-08-07T21:00:00Z", None, "2026-08-10", True),
+    ("2026-08-08T00:30:00Z", "2026-08-10", "2026-08-10", True),   # Friday evening, Saturday in UTC
+    # Wednesday 19:30 New York: next_session skips Thursday, its UTC date.
+    ("2026-12-17T00:30:04Z", "2026-12-18", "2026-12-17", True),
+    ("2026-12-17T00:30:04Z", "2026-12-18", "2026-12-18", False),
+    ("2026-12-17T00:30:04Z", None, "2026-12-18", False),
+    # Holidays after the snapshot's day: Labor Day, Thanksgiving.
+    ("2026-09-04T21:00:00Z", "2026-09-08", "2026-09-08", True),
+    ("2026-09-04T21:00:00Z", None, "2026-09-08", False),
+    ("2026-11-25T22:00:00Z", "2026-11-27", "2026-11-27", True),
+    ("2026-11-25T20:00:00Z", "2026-11-27", "2026-11-27", False),  # 15:00 New York
+    # Doubt is UNKNOWN: a holiday that is the UTC date, an early (13:00) close.
+    ("2026-11-26T01:00:00Z", "2026-11-27", "2026-11-27", False),
+    ("2026-11-27T19:00:00Z", "2026-11-30", "2026-11-30", False),
+    # 20:30Z is after the close in summer time and before it in winter time.
+    ("2026-03-05T20:30:00Z", "2026-03-06", "2026-03-06", False),
+    ("2026-03-12T20:30:00Z", "2026-03-13", "2026-03-13", True),
+    ("2026-10-30T20:30:00Z", "2026-11-02", "2026-11-02", True),
+    ("2026-11-05T20:30:00Z", "2026-11-06", "2026-11-06", False),
+    ("2026-11-05T21:00:00Z", "2026-11-06", "2026-11-06", True),
+])
+def test_an_earlier_days_snapshot_must_follow_every_close_before_the_slot(
+    as_of, next_session, slot, usable
+):
+    """One check for the prompts (held and unlisted tickers) and the core skip."""
+    payload = _snapshot(("MSFT", 5.0)).model_dump(mode="json")
+    snapshot = PositionsSnapshot.model_validate(
+        {**payload, "as_of": as_of, "next_session": next_session}
+    )
+    day = date.fromisoformat(slot)
+    for ticker, state in (("MSFT", "LONG"), ("AAA", "FLAT")):
+        text = ar.position_context_for(snapshot, ticker, day)
+        assert text.startswith(f"Position state: {state if usable else 'UNKNOWN'}\n")
+        assert ("- qty: " in text) is usable
+    assert _core_runs(snapshot, slot=day) == ([] if usable else ["AAA"])
+
+
+@pytest.mark.unit
+def test_the_missed_close_check_leaves_the_shared_stale_rule_alone():
+    thursday = datetime(2026, 8, 6, 10, 0, tzinfo=timezone.utc)
+    assert ar.position_snapshot_stale(thursday, SLOT) is False
+    assert ar.position_snapshot_stale(thursday, SLOT, next_session=SLOT) is False
+
+
+@pytest.mark.unit
+def test_only_an_explicit_positions_list_skips_a_core_run_as_flat():
+    payload = {"as_of": "2026-08-07T05:00:00Z", "equity": 100_000.0}
+    assert _core_runs(PositionsSnapshot.parse_lenient({**payload, "positions": []})) == []
+    assert _core_runs(PositionsSnapshot.parse_lenient(payload)) == ["AAA"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("broker", "core"), [("BRK.B", "BRK-B"), ("BRK-B", "BRK.B"), ("brk.b", "BRK-B")])
+def test_a_held_or_ordered_class_share_is_never_skipped_for_its_spelling(broker, core):
+    order = OpenOrderLeg(client_order_id="2026-08-06-us-BRK-B-entry", leg="entry", price=400.0)
+    assert _core_runs(_snapshot((broker, 5.0)), core) == [core]
+    assert _core_runs(_snapshot((broker, 0.0), orders=(order,)), core) == [core]
+    assert _core_runs(_snapshot((broker, 0.0)), core) == []       # neither shares nor orders
+    assert _core_runs(_snapshot(("BRK.A", 5.0)), core) == []      # another class is another share
+
+
+@pytest.mark.unit
+def test_a_cn_ticker_gets_no_position_claim():
+    """The snapshot is the US broker's: it cannot say a CN/HK name is flat."""
+    assert ar.position_context_for(_snapshot(), "0700.HK", SLOT) is None
+    assert ar.position_context_for(None, "600519.SS", SLOT) is None
+
+
+@pytest.mark.unit
+def test_a_trade_held_back_for_an_unknown_position_is_flagged(tmp_path):
+    config = make_config(tmp_path)
+    write_pool(config, "us", SLOT, core=("AAA", "BBB"))
+
+    class HeldBackChild(FakeChild):
+        def __call__(self, spec, timeout):
+            result = super().__call__(spec, timeout)
+            result.payload["position_unknown_hold"] = spec.ticker == "AAA"
+            return result
+
+    _, emitted = run(
+        config, make_resolvers(None), HeldBackChild(decisions={"AAA": "HOLD"})
+    )
+    lines = {line["ticker"]: line for line in emitted}
+    assert "position-unknown-hold" in lines["AAA"]["flags"]
+    assert lines["AAA"]["execute_eligible"] is False
+    assert "position-unknown-hold" not in (lines["BBB"]["flags"] or [])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("as_of", "held_back", "unknown"), [
+    (None, True, True),                      # no snapshot: a BUY held back
+    (None, False, True),                     # ...and the agents' own HOLD
+    ("2026-08-05T12:00:00Z", True, True),    # stale
+    ("2026-08-05T12:00:00Z", False, True),
+    ("2026-08-07T05:00:00Z", False, False),  # a HOLD on a known FLAT position
+])
+def test_a_hold_on_an_unknown_position_never_skips_the_next_slots_core_run(tmp_path, as_of, held_back, unknown):
+    config = make_config(tmp_path)
+    write_pool(config, "us", SLOT, core=("AAA",))
+    if as_of is not None:
+        config.ledger_dir.mkdir(parents=True, exist_ok=True)
+        (config.ledger_dir / ar.POSITIONS_NAME).write_text(
+            json.dumps({"as_of": as_of, "equity": 100_000.0, "positions": []}), encoding="utf-8")
+
+    class HoldChild(FakeChild):
+        def __call__(self, spec, timeout):
+            result = super().__call__(spec, timeout)
+            result.payload["position_unknown_hold"] = held_back
+            return result
+
+    child = HoldChild(plans={"AAA": VALID_PLAN if held_back else None}, decisions={"AAA": "HOLD"})
+    _, (line,) = run(config, make_resolvers(None), child)
+    (row,) = ar.read_decision_rows(config.ledger_dir)
+    assert row["decision"] == "HOLD" and row.get("position_unknown", False) is unknown
+    assert ("position-unknown-hold" in (line["flags"] or [])) is held_back  # the child's flag is unchanged
+    # The marked row is still the slot's completed run.
+    outcome, _ = run(config, make_resolvers(None), child)
+    assert outcome.summary["skipped"] == ["AAA"] and len(child.specs) == 1
+
+    monday = date(2026, 8, 10)  # a valid empty snapshot, a quiet brief, no price move
+
+    def core_runs(rows):
+        return ar.select_core_runs(
+            ["AAA"], session="us", slot_date=monday, settings=ar.RunnerSettings(core_skip_unchanged=True),
+            decision_rows=rows,
+            positions=_snapshot().model_copy(update={"as_of": datetime(2026, 8, 10, 5, 0, tzinfo=timezone.utc)}),
+            inspect_ticker=lambda t: ar.BriefInfo("pass", catalyst_score=3.0, brief_date=monday),
+            price_move=lambda *_: (0.0, 0.0),
+        )[0]
+
+    older = {key: value for key, value in row.items() if key != "position_unknown"}
+    older.update(run_id="2026-08-06-us-AAA-brief-1", date="2026-08-06")
+    assert core_runs([older]) == []  # an unmarked HOLD skips, as before
+    assert core_runs([older, row]) == (["AAA"] if unknown else [])
+
+
+@pytest.mark.unit
+def test_every_run_given_an_unknown_position_is_marked_and_no_other(tmp_path):
+    config = make_config(tmp_path)  # no snapshot
+    write_pool(config, "us", SLOT, core=("AAA", "BAD"))
+    run(config, make_resolvers(None), FakeChild(fail=("BAD",)),
+        settings=ar.RunnerSettings(ab_pairing="paired", ab_core_pairs_per_slot=2))
+    records = read_records(config)
+    assert len(records) == 4 and all(r.position_unknown for r in records)  # both arms, BUY and ERROR too
+    write_pool(config, "cn", SLOT, core=("0700.HK",))
+    run(config, make_resolvers(None), FakeChild(), session="cn")  # no position claim for CN/HK
+    assert [r.position_unknown for r in read_records(config) if r.session == "cn"] == [False]
+
+
+@pytest.mark.unit
+def test_a_buy_without_price_reference_is_invalid(tmp_path):
+    """The default fetcher answers (None, None) on any doubt: fail closed."""
+    config = make_config(tmp_path)
+    write_pool(config, "us", SLOT, core=("AAA",))
+    emitted = []
+    ar.run_slot(
+        "us", SLOT, config=config, settings=ar.RunnerSettings(ab_pairing="off"),
+        resolvers=make_resolvers(None), child_runner=FakeChild(),
+        ohlcv_fetcher=lambda ticker, on_date: (None, None),
+        clock=lambda: NOW, emit=emitted.append,
+    )
+    (record,) = read_records(config)
+    assert (record.decision, record.plan_valid) == ("BUY", False)
+    assert emitted[0]["execute_eligible"] is False
+    assert any("reference data unusable" in v for v in emitted[0]["violations"])
 
 
 @pytest.mark.unit
@@ -1128,6 +1670,51 @@ def test_position_snapshot_staleness_uses_trading_days():
     assert ar.position_snapshot_stale(friday, date(2026, 8, 7)) is False  # same day
 
 
+@pytest.mark.unit
+def test_position_snapshot_staleness_uses_next_session_across_holidays():
+    wednesday = datetime(2026, 11, 25, 20, 0, tzinfo=timezone.utc)
+    friday = date(2026, 11, 27)  # Thursday 11-26 is Thanksgiving
+    # Weekday fallback reads the holiday as a missed refresh…
+    assert ar.position_snapshot_stale(wednesday, friday) is True
+    # …the broker calendar knows Friday is the very next session.
+    assert ar.position_snapshot_stale(wednesday, friday, next_session=friday) is False
+    # A missed session is still stale: next session Fri, slot Mon.
+    assert ar.position_snapshot_stale(wednesday, date(2026, 11, 30), next_session=friday) is True
+    # next_session never makes a same-day or older slot stale.
+    assert ar.position_snapshot_stale(wednesday, date(2026, 11, 25), next_session=friday) is False
+
+
+@pytest.mark.unit
+def test_load_positions_rejects_out_of_window_next_session(tmp_path):
+    """A far-future next_session would keep stale numbers looking fresh —
+    the snapshot is dropped instead (no position numbers reach the trader)."""
+    (tmp_path / "positions.json").write_text(
+        json.dumps(
+            {"as_of": "2026-11-25T20:00:00Z", "next_session": "2027-01-04", "equity": 1.0}
+        ),
+        encoding="utf-8",
+    )
+    assert ar.load_positions(tmp_path) is None
+
+
+@pytest.mark.unit
+def test_position_context_honors_snapshot_next_session():
+    snapshot = PositionsSnapshot(
+        as_of=datetime(2026, 11, 25, 22, 0, tzinfo=timezone.utc),  # after Wednesday's close
+        next_session=date(2026, 11, 27),
+        equity=100_000.0,
+        positions=[
+            PositionEntry(
+                ticker="NVDA", qty=10, avg_entry=100.0,
+                last_fill_at=datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc),
+                market_value=1050.0, unrealized_pl=50.0, tranches=1,
+            )
+        ],
+    )
+    text = ar.position_context_for(snapshot, "NVDA", date(2026, 11, 27))
+    assert text.startswith("Position state: LONG\n") and "- qty: 10" in text
+
+
 # ---------------------------------------------------------------------------
 # Settings, child argv/env, CLI seams
 # ---------------------------------------------------------------------------
@@ -1137,6 +1724,7 @@ def test_position_snapshot_staleness_uses_trading_days():
 def test_load_settings_env_overrides_and_defaults():
     defaults = ar.load_settings(env={})
     assert defaults == ar.RunnerSettings()
+    assert defaults.analysis_job_concurrency == 2
     assert defaults.analysis_trigger_threshold == 7.0
     assert defaults.ab_pairing == "paired"
     assert defaults.ab_core_pairs_per_slot == 3
@@ -1145,6 +1733,7 @@ def test_load_settings_env_overrides_and_defaults():
 
     overridden = ar.load_settings(
         env={
+            ar.ANALYSIS_JOB_CONCURRENCY_ENV: "3",
             ar.TRIGGER_THRESHOLD_ENV: "6.5",
             ar.AB_PAIRING_ENV: "off",
             ar.AB_CORE_PAIRS_ENV: "2",
@@ -1153,6 +1742,7 @@ def test_load_settings_env_overrides_and_defaults():
             ar.PRESET_ENV: "claude-sub",
         }
     )
+    assert overridden.analysis_job_concurrency == 3
     assert overridden.analysis_trigger_threshold == 6.5
     assert overridden.ab_pairing == "off"
     assert overridden.ab_core_pairs_per_slot == 2
@@ -1163,6 +1753,8 @@ def test_load_settings_env_overrides_and_defaults():
     assert ar.load_settings(env={ar.PRESET_ENV: "x"}, preset_override="y").preset == "y"
     with pytest.raises(ValueError, match="ab_pairing"):
         ar.load_settings(env={ar.AB_PAIRING_ENV: "sometimes"})
+    with pytest.raises(ValueError, match="analysis_job_concurrency"):
+        ar.load_settings(env={ar.ANALYSIS_JOB_CONCURRENCY_ENV: "0"})
 
 
 @pytest.mark.unit
@@ -1299,3 +1891,122 @@ def test_main_emits_per_run_lines_and_final_summary(tmp_path, monkeypatch, capsy
     assert summary["completed"] == 1
     assert summary["errors"] == 0
     assert summary["invalid_plans"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Decision-funnel events (specs/decision-funnel.md R1)
+# ---------------------------------------------------------------------------
+
+
+class RatedChild(FakeChild):
+    """FakeChild whose payload also carries the raw PM rating."""
+
+    def __init__(self, ratings, **kwargs):
+        super().__init__(**kwargs)
+        self.ratings = ratings
+
+    def __call__(self, spec, timeout):
+        result = super().__call__(spec, timeout)
+        if result.payload is not None:
+            result.payload["pm_rating"] = self.ratings.get(spec.ticker)
+        return result
+
+
+def funnel_by(events, stage):
+    return {e["ticker"]: e for e in events.emitted if e["stage"] == stage}
+
+
+@pytest.mark.unit
+def test_trigger_and_decide_events_cover_every_ticker(tmp_path):
+    from pipeline.funnel_events import FunnelEvents
+
+    config = make_config(tmp_path)
+    write_pool(
+        config, "us", SLOT, core=("AAA", "HLD"),
+        opportunity=(("HOT", 6.0), ("COLD", 9.0), ("BAD", 9.0), ("NOBRIEF", 9.0)),
+    )
+    macro = write_brief(config.macro_brief_dir / "2026-08-07.us.md")
+    write_eval(macro, "pass")
+    briefs = {}
+    for ticker, score, verdict in (("HOT", 7.5, "pass"), ("COLD", 6.9, "pass"), ("BAD", 9.5, "fail")):
+        briefs[ticker] = write_brief(
+            config.ticker_brief_dir / ticker / "2026-08-07.md", catalyst_score=score
+        )
+        write_eval(briefs[ticker], verdict)
+    child = RatedChild(
+        {"AAA": "Overweight", "HLD": "Underweight", "HOT": "Buy"},
+        plans={"HLD": None},
+        decisions={"HLD": "HOLD"},
+    )
+    events = FunnelEvents(config.state_dir, "us", SLOT, "analysis_runner")
+    run(config, make_resolvers(macro, briefs), child, funnel=events)
+
+    trigger = funnel_by(events, "trigger")
+    assert {t: (e["outcome"], e["code"]) for t, e in trigger.items()} == {
+        "AAA": ("passed", "core"),
+        "HLD": ("passed", "core"),
+        "HOT": ("passed", "catalyst"),
+        "COLD": ("excluded", "below-threshold"),
+        "BAD": ("excluded", "eval-fail"),
+        "NOBRIEF": ("excluded", "no-score"),
+    }
+    assert trigger["COLD"]["reason"] == "brief catalyst_score 6.9 < trigger 7"
+    assert trigger["COLD"]["details"] == {"score": 6.9, "threshold": 7.0}
+    decide = funnel_by(events, "decide")
+    assert {t: (e["outcome"], e["code"]) for t, e in decide.items()} == {
+        "AAA": ("passed", "BUY"),
+        "HLD": ("excluded", "HOLD"),
+        "HOT": ("passed", "BUY"),
+    }
+    assert decide["HLD"]["reason"] == "HOLD (PM: Underweight)"
+    assert decide["AAA"]["details"]["pm_rating"] == "Overweight"
+    assert decide["AAA"]["details"]["run_id"] == "2026-08-07-us-AAA-brief-1"
+
+
+@pytest.mark.unit
+def test_decide_event_carries_plan_violations_and_errors(tmp_path):
+    from pipeline.funnel_events import FunnelEvents
+
+    config = make_config(tmp_path)
+    write_pool(config, "us", SLOT, core=("NOPLAN", "BOOM"))
+    child = FakeChild(plans={"NOPLAN": None}, decisions={"NOPLAN": "BUY"}, fail=("BOOM",))
+    events = FunnelEvents(config.state_dir, "us", SLOT, "analysis_runner")
+    run(config, make_resolvers(), child, funnel=events)
+    decide = funnel_by(events, "decide")
+    assert decide["NOPLAN"]["outcome"] == "excluded"
+    assert decide["NOPLAN"]["reason"] == "plan invalid: no TradePlan block extracted"
+    assert decide["NOPLAN"]["details"]["violations"] == ["no TradePlan block extracted"]
+    assert (decide["BOOM"]["code"], decide["BOOM"]["reason"]) == ("ERROR", "child boom")
+
+
+@pytest.mark.unit
+def test_budget_drop_and_rerun_skip_are_recorded(tmp_path):
+    from pipeline.funnel_events import FunnelEvents
+
+    config = make_config(tmp_path)
+    write_pool(config, "us", SLOT, core=("AAA", "BBB"), opportunity=(("HOT", 8.0),))
+    macro = write_brief(config.macro_brief_dir / "2026-08-07.us.md")
+    write_eval(macro, "pass")
+    hot = write_brief(config.ticker_brief_dir / "HOT" / "2026-08-07.md", catalyst_score=8.5)
+    write_eval(hot, "pass")
+    settings = ar.RunnerSettings(ab_pairing="paired", ab_core_pairs_per_slot=2, max_runs_per_slot=3)
+    events = FunnelEvents(config.state_dir, "us", SLOT, "analysis_runner")
+    run(config, make_resolvers(macro, {"HOT": hot}), FakeChild(), settings=settings, funnel=events)
+    trigger = funnel_by(events, "trigger")
+    assert (trigger["HOT"]["outcome"], trigger["HOT"]["code"]) == ("excluded", "budget-dropped")
+    assert {trigger[t]["code"] for t in ("AAA", "BBB")} <= {"core", "core-pair"}
+
+    again = FunnelEvents(config.state_dir, "us", SLOT, "analysis_runner")
+    run(config, make_resolvers(macro, {"HOT": hot}), FakeChild(), settings=settings, funnel=again)
+    skipped = {e["ticker"] for e in again.emitted if e["code"] == "already-done"}
+    # AAA's pair completed; BBB was demoted to solo, so its pair re-runs.
+    assert skipped == {"AAA"}
+
+
+@pytest.mark.unit
+def test_manual_runs_stay_out_of_the_funnel(tmp_path):
+    from pipeline.funnel_events import read_events
+
+    config = make_config(tmp_path)
+    run(config, make_resolvers(), FakeChild(), manual_ticker="TSLA")
+    assert read_events(config.state_dir, "us", SLOT) == []

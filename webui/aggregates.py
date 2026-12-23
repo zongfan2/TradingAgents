@@ -29,6 +29,8 @@ Row semantics implemented here, straight from the contract:
 from __future__ import annotations
 
 import json
+import re
+import statistics
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
@@ -37,6 +39,10 @@ ARMS = ("brief", "feeds")
 
 #: Broker states that make a submitted order count as a fill (contract join rule).
 FILL_STATUSES = frozenset({"filled", "partially_filled"})
+
+#: Contract "Bracket legs" ids (``<entry id>-stop`` / ``-target``) — the
+#: contract module's pattern, kept local so this module stays stdlib-only.
+BRACKET_LEG_CID_RE = re.compile(r"-entry-(?:stop|target)$")
 
 #: Contract "Statistical caveats" — rendered WITH the numbers, never buried.
 CAVEATS = (
@@ -48,10 +54,12 @@ CAVEATS = (
     "also shown clustered per ticker and stratified per date.",
     "“≥ 100 pairs” counts deduplicated (date, session, ticker) "
     "pairs — one per latest complete pairing attempt.",
-    "Returns are close-to-close on the decision date's series (plan replay uses "
-    "OHLC); realized paper P&L is its own column, never mixed into the "
-    "close-to-close metrics. Benchmarks come from the existing benchmark_map "
-    "(SPY for US, ^HSI for .HK, index per suffix otherwise).",
+    "Returns are close-to-close on the decision date's series (plan and execution "
+    "replays use daily OHLC — the execution replay models the adapter's order, "
+    "not a broker fill); realized paper P&L — the broker's own fills — is its "
+    "own column, never mixed into the close-to-close metrics. Benchmarks come "
+    "from the existing benchmark_map (SPY for US, ^HSI for .HK, index per "
+    "suffix otherwise).",
 )
 
 
@@ -102,6 +110,10 @@ def _mean(values: Sequence[float]) -> float | None:
 
 def _share(hits: int, total: int) -> float | None:
     return hits / total if total else None
+
+
+def _median(values: Sequence[float]) -> float | None:
+    return statistics.median(values) if values else None
 
 
 # ---------------------------------------------------------------------------
@@ -172,8 +184,11 @@ def derive_execution_states(order_rows: Iterable[Mapping]) -> dict[str, dict]:
         else:
             state = "none"
 
+        # The run's own orders: an entry's bracket-leg rows carry its run_id
+        # but describe the exit, never the entry's fill.
         refreshes = sorted(
-            (r for r in rows if r.get("kind") == "refresh"),
+            (r for r in rows if r.get("kind") == "refresh"
+             and not BRACKET_LEG_CID_RE.search(str(r.get("client_order_id") or ""))),
             key=lambda r: _instant_key(r.get("written_at")),
         )
         latest_refresh = refreshes[-1] if refreshes else {}
@@ -290,8 +305,14 @@ def compute_metrics(
       (ambiguous = both levels touched in one bar — excluded from R:R);
       target-first share over non-ambiguous entry-hit replays (first-touch
       ordering is undefined for the others);
+    - execution quality (the same rows' ``execution_replay`` — the order the
+      adapter places, never merged into plan quality): ``session_closed``
+      and ``session_unread`` replays counted and left out of the rates; fill
+      rate over the rest; S8a blocks (``below_entry_zone``); mean and median
+      ``realized_rr`` over filled non-ambiguous replays carrying one;
     - paper P&L: its own column, summed over rows whose derived execution
-      state is *filled* (fills matter, not submissions).
+      state is *filled* (fills matter, not submissions), with closed/open
+      block counts.
     """
     decisions = [str(r.get("decision")) for r in rows]
     hit_rate: dict[str, float | None] = {}
@@ -321,6 +342,7 @@ def compute_metrics(
         excess[horizon] = _mean(excesses)
 
     replays: list[Mapping] = []
+    executions: list[Mapping] = []
     for row in rows:
         if row.get("decision") != "BUY" or not row.get("plan_valid"):
             continue
@@ -328,13 +350,28 @@ def compute_metrics(
         replay = outcome.get("plan_replay")
         if isinstance(replay, Mapping):
             replays.append(replay)
+        execution = outcome.get("execution_replay")
+        if isinstance(execution, Mapping):
+            executions.append(execution)
     non_ambiguous = [r for r in replays if not r.get("ambiguous")]
     rr_values = [
         rr for r in non_ambiguous if (rr := _number(r.get("realized_rr"))) is not None
     ]
     resolved = [r for r in non_ambiguous if r.get("entry_hit")]
 
+    # Execution replay: a closed market placed nothing and an unread session
+    # is unknown — both counted, neither a fill nor a miss.
+    closed_days = [e for e in executions if e.get("session_closed")]
+    unread = [e for e in executions if e.get("session_unread") and not e.get("session_closed")]
+    known = [e for e in executions if not e.get("session_closed") and not e.get("session_unread")]
+    exec_filled = [e for e in known if e.get("entry_filled")]
+    exec_rr = [
+        rr for e in exec_filled
+        if not e.get("ambiguous") and (rr := _number(e.get("realized_rr"))) is not None
+    ]
+
     paper_pnl: list[float] = []
+    paper_closed = 0
     for row in rows:
         state = exec_states.get(str(row.get("run_id"))) or {}
         if state.get("state") != "filled":
@@ -343,6 +380,7 @@ def compute_metrics(
         paper = outcome.get("paper")
         if isinstance(paper, Mapping) and (pnl := _number(paper.get("realized_pnl"))) is not None:
             paper_pnl.append(pnl)
+            paper_closed += 1 if paper.get("closed") is True else 0
 
     return {
         "n_rows": len(rows),
@@ -362,8 +400,23 @@ def compute_metrics(
                 sum(1 for r in resolved if r.get("target_hit_first")), len(resolved)
             ),
         },
+        "execution_quality": {
+            "n_replays": len(executions),
+            "n_session_closed": len(closed_days),
+            "n_session_unread": len(unread),
+            "n_known": len(known),
+            "n_filled": len(exec_filled),
+            "fill_rate": _share(len(exec_filled), len(known)),
+            "n_below_entry_zone": sum(1 for e in known if e.get("below_entry_zone")),
+            "n_ambiguous": sum(1 for e in exec_filled if e.get("ambiguous")),
+            "n_rr": len(exec_rr),
+            "mean_realized_rr": _mean(exec_rr),
+            "median_realized_rr": _median(exec_rr),
+        },
         "paper": {
             "n_filled_with_pnl": len(paper_pnl),
+            "n_closed": paper_closed,
+            "n_open": len(paper_pnl) - paper_closed,
             "realized_pnl_total": sum(paper_pnl) if paper_pnl else None,
             "realized_pnl_mean": _mean(paper_pnl),
         },
