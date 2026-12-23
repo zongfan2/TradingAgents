@@ -21,6 +21,7 @@ import os
 import platform
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -92,6 +93,13 @@ def _reset_route_for_tests() -> None:
     _ROLLOUT_CACHE.clear()
 
 
+def subscription_exit_active() -> bool:
+    """specs/llm-subscription-exit.md E1, read from the env on every call."""
+    from pipeline.llm_routing import subscription_exit_active as active
+
+    return active()
+
+
 def _state_dir() -> Path:
     from pipeline.config import load_config  # config imports this module
 
@@ -118,8 +126,11 @@ def cli_route() -> str:
     """This process's CLI route, decided once (R7, ladder L1): ``anthropic``,
     ``openai`` (codex, ``ladder`` routing only) or ``deepseek``, from the
     month's spend, budgets, markers and the OpenAI balance confirmation
-    under TRADINGAGENTS_LLM_ROUTING."""
+    under TRADINGAGENTS_LLM_ROUTING. Under ``subscription-exit`` (E3) the
+    answer is that route on every call: never cached, never a fallback."""
     global _ROUTE
+    if subscription_exit_active():
+        return SUBSCRIPTION_EXIT_ROUTE
     with _ROUTE_LOCK:
         if _ROUTE is None:
             _ROUTE = "anthropic"
@@ -152,8 +163,11 @@ def cli_route() -> str:
 def _switch_to_deepseek_after_exhaustion(detail: str, provider: str = "anthropic") -> None:
     """Mark ``provider``'s month exhausted and move this process to DeepSeek
     (one-way; from OpenAI the next rung is DeepSeek, from Anthropic the
-    process skips OpenAI too — a mid-run switch never re-decides)."""
+    process skips OpenAI too — a mid-run switch never re-decides). Never
+    under subscription-exit (E5: no automatic fallback)."""
     global _ROUTE
+    if subscription_exit_active():
+        return
     try:
         from pipeline.llm_usage import mark_exhausted
 
@@ -218,6 +232,157 @@ _CODEX_ENV_KEEP = (
     "PATH", "LANG", "LC_ALL", "TZ", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR",
     "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
 )
+
+#: specs/llm-subscription-exit.md (TRADINGAGENTS_LLM_ROUTING=subscription-exit):
+#: every CLI step is a hermetic native ``codex exec`` on the user's existing
+#: ChatGPT login — one pinned model/effort for every role (E3), billed as the
+#: subscription (E6), never an API key and never a fallback.
+SUBSCRIPTION_EXIT_ROUTE = "subscription-exit"
+SUBSCRIPTION_EXIT_MODEL = "gpt-6.1-terra"
+SUBSCRIPTION_EXIT_EFFORT = "medium"
+SUBSCRIPTION_EXIT_BILLING = "chatgpt-subscription"
+#: E7 provenance: the brief/pool ``generator`` and the eval ``evaluator``.
+SUBSCRIPTION_EXIT_GENERATOR = "codex-chatgpt-deep-search"
+SUBSCRIPTION_EXIT_EVALUATOR = f"codex-chatgpt:{SUBSCRIPTION_EXIT_MODEL}"
+#: E4: the exact ``codex login status`` line a ChatGPT login prints.
+SUBSCRIPTION_EXIT_LOGIN_LINE = "Logged in using ChatGPT"
+SUBSCRIPTION_EXIT_LOGIN_TIMEOUT_SECONDS = 30.0
+#: The ladder's hermetic flags plus ``--ephemeral`` (no session files are
+#: written into the user's own CODEX_HOME) and the live web search config.
+SUBSCRIPTION_EXIT_CODEX_FLAGS = (
+    "--ignore-user-config",
+    "--ephemeral",
+    "--sandbox",
+    "read-only",
+    "--skip-git-repo-check",
+    "--json",
+    "-c",
+    'web_search="live"',
+    *(arg for feature in CODEX_DISABLED_FEATURES for arg in ("--disable", feature)),
+)
+#: The parent env a subscription call inherits: the ladder's list plus what
+#: locates the user's own codex login (HOME / CODEX_HOME). No API key —
+#: OPENAI_API_KEY / CODEX_API_KEY and every other secret are left out.
+_SUBSCRIPTION_ENV_KEEP = (*_CODEX_ENV_KEEP, "HOME", "CODEX_HOME", "USER", "LOGNAME")
+#: Any ``codex login status`` line naming a login method starts with this.
+_LOGIN_METHOD_PREFIX = "Logged in using"
+
+
+def _unambiguous_absolute(value: str) -> bool:
+    """An already-absolute path the instruction guard, ``codex login status``
+    and ``codex exec`` all resolve identically, whatever their cwd: no
+    padding/whitespace, no ``~`` (never expanded by codex), no relative path."""
+    return bool(value) and value == value.strip() and not value.startswith("~") and os.path.isabs(value)
+
+
+def subscription_env() -> dict[str, str]:
+    """E4: the sanitized env of a subscription call (no inherited API keys).
+
+    The codex home must be unambiguous before any process starts: an empty
+    ``CODEX_HOME`` is dropped (codex's default ``$HOME/.codex`` applies); a
+    non-empty one, or ``HOME`` when that default is used, must be an absolute
+    path as-is — relative, ``~``-prefixed, padded or whitespace values raise
+    :class:`SubscriptionExitError` (no path echoed). No path is transformed."""
+    from pipeline.llm_routing import SubscriptionExitError
+
+    env = {name: os.environ[name] for name in _SUBSCRIPTION_ENV_KEEP if name in os.environ}
+    if env.get("CODEX_HOME") == "":
+        del env["CODEX_HOME"]
+    if "CODEX_HOME" in env:
+        if not _unambiguous_absolute(env["CODEX_HOME"]):
+            raise SubscriptionExitError(
+                "CODEX_HOME must be an absolute path (no ~, relative path or surrounding "
+                "whitespace) or unset — subscription-exit refuses an ambiguous codex home")
+    elif "HOME" in env and not _unambiguous_absolute(env["HOME"]):
+        raise SubscriptionExitError(
+            "HOME must be an absolute path (no ~, relative path or surrounding whitespace) "
+            "for the default codex home — subscription-exit refuses; or set CODEX_HOME to "
+            "an absolute path")
+    return env
+
+
+#: Global personal-instruction files codex may load from its home even with
+#: ``--ignore-user-config --ephemeral`` (specs/llm-subscription-exit.md E4).
+GLOBAL_CODEX_INSTRUCTION_FILES = ("AGENTS.md", "AGENTS.override.md")
+
+
+def refuse_global_codex_instructions(env: dict[str, str]) -> None:
+    """E4: the subscription call runs on the user's own codex home, so it
+    refuses (before any login check or exec) when that home — ``CODEX_HOME``,
+    or ``$HOME/.codex`` when unset — holds a global AGENTS.md or
+    AGENTS.override.md, symlinks (even dangling) included. Presence only:
+    ``lstat``, never read, copied or removed. Any inspection error other
+    than "absent" fails closed. Messages carry no path or content. ``env`` is
+    :func:`subscription_env`'s (already validated absolute, used verbatim so
+    this check, the login check and the exec see the same path)."""
+    from pipeline.llm_routing import SubscriptionExitError
+
+    configured = env.get("CODEX_HOME")
+    label = "$CODEX_HOME" if configured else "~/.codex"
+    try:
+        home = Path(configured) if configured else (
+            Path(env["HOME"]) if "HOME" in env else Path.home()) / ".codex"
+    except (KeyError, RuntimeError, OSError) as exc:
+        raise SubscriptionExitError(
+            f"cannot locate the codex home to check for global instructions ({type(exc).__name__})") from None
+    for name in GLOBAL_CODEX_INSTRUCTION_FILES:
+        try:
+            os.lstat(home / name)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise SubscriptionExitError(
+                f"cannot check {label}/{name} for global codex instructions ({type(exc).__name__}) "
+                "— subscription-exit fails closed") from None
+        raise SubscriptionExitError(
+            f"{label}/{name} exists: global codex instructions may reach the call despite "
+            "--ignore-user-config — subscription-exit refuses; move it out of the codex home "
+            "or point CODEX_HOME at a home without it")
+
+
+def verify_chatgpt_login(binary: str, env: dict[str, str]) -> None:
+    """E4: ``codex login status`` must print exactly
+    :data:`SUBSCRIPTION_EXIT_LOGIN_LINE` and no other login-method line (an
+    API-key login, a contradictory status, no login, a failure or a timeout
+    all raise; unrelated warning lines are ignored). Run on every call with
+    that call's env — never cached, the login/HOME/CODEX_HOME may change
+    during a long slot. The output is never echoed (it may quote a key)."""
+    from pipeline.llm_routing import SubscriptionExitError
+
+    try:
+        proc = subprocess.run(
+            [binary, "login", "status"],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=SUBSCRIPTION_EXIT_LOGIN_TIMEOUT_SECONDS,
+            env=env,
+            cwd=str(_codex_home()),  # never the repo
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SubscriptionExitError(
+            f"codex login status could not run ({type(exc).__name__})") from None
+    lines = {line.strip() for line in f"{proc.stdout or ''}\n{proc.stderr or ''}".splitlines()}
+    methods = {line for line in lines if line.startswith(_LOGIN_METHOD_PREFIX)}
+    if proc.returncode != 0 or methods != {SUBSCRIPTION_EXIT_LOGIN_LINE}:
+        raise SubscriptionExitError(
+            "codex is not logged in using ChatGPT only — subscription-exit refuses an API-key, "
+            "contradictory or missing login (run `codex login` interactively)")
+
+
+def subscription_exit_backend_error(backend: str) -> str | None:
+    """E5: under subscription-exit only the routed CLI (``claude`` backend
+    name) may run — the legacy bare ``codex exec`` backends would ride the
+    user's config and any API key. The refusal reason, or ``None``."""
+    if backend != "claude" and subscription_exit_active():
+        return (f"backend {backend!r} bypasses TRADINGAGENTS_LLM_ROUTING=subscription-exit "
+                "— unset --backend / TRADINGAGENTS_*_BACKEND in this mode")
+    return None
+
+
+def collect_generator(backend: str, generators: dict[str, str]) -> str:
+    """The ``generator`` a collector stamps for ``backend`` (E7)."""
+    return SUBSCRIPTION_EXIT_GENERATOR if subscription_exit_active() else generators[backend]
 
 
 #: The npm launcher's target triple → platform package (codex.js 0.164.0).
@@ -425,20 +590,37 @@ def strict_output_schema(node: object) -> object:
 
 
 def _codex_command(
-    role: str, effort: str, extra: tuple[str, ...]
+    role: str, effort: str, extra: tuple[str, ...], *, subscription: bool = False
 ) -> tuple[list[str], str, dict[str, str], Path]:
-    """``(argv, model, env)`` for one hermetic ``codex exec`` call. The API
-    key goes in the env only (``CODEX_API_KEY``), never on argv."""
-    model = (os.environ.get(OPENAI_CLI_MODEL_ENV[role]) or "").strip() or OPENAI_CLI_MODELS[role]
-    resolved = codex_executable()
-    if resolved is None:
-        raise RuntimeError("no native codex binary found")
+    """``(argv, model, env, call home)`` for one hermetic ``codex exec`` call.
+    The API key goes in the env only (``CODEX_API_KEY``), never on argv.
+
+    ``subscription`` (specs/llm-subscription-exit.md E3/E4): the pinned
+    model/effort, ``--ephemeral``, no API key at all and the user's own
+    codex login (HOME/CODEX_HOME untouched — no token is copied), verified
+    as a ChatGPT login first; the call home is only its empty working dir."""
+    if subscription:
+        from pipeline.llm_routing import SubscriptionExitError
+
+        model, effort_value, flags = SUBSCRIPTION_EXIT_MODEL, SUBSCRIPTION_EXIT_EFFORT, SUBSCRIPTION_EXIT_CODEX_FLAGS
+        env = subscription_env()  # validates CODEX_HOME/HOME before anything runs
+        resolved = codex_executable()
+        if resolved is None:
+            raise SubscriptionExitError("no native codex binary found")
+        refuse_global_codex_instructions(env)  # before the login check and the exec
+        verify_chatgpt_login(resolved[0], env)
+    else:
+        model = (os.environ.get(OPENAI_CLI_MODEL_ENV[role]) or "").strip() or OPENAI_CLI_MODELS[role]
+        effort_value, flags = _CODEX_EFFORT.get(effort, "medium"), CODEX_FLAGS
+        resolved = codex_executable()
+        if resolved is None:
+            raise RuntimeError("no native codex binary found")
     binary, package_root = resolved
     home = _codex_home()
     call_home = _new_call_home()
     work = call_home / "work"  # an empty cwd, never the repo
-    argv = [binary, "exec", *CODEX_FLAGS, "--cd", str(work), "-m", model,
-            "-c", f"model_reasoning_effort={_CODEX_EFFORT.get(effort, 'medium')}"]
+    argv = [binary, "exec", *flags, "--cd", str(work), "-m", model,
+            "-c", f"model_reasoning_effort={effort_value}"]
     rest = list(extra)
     while rest:
         flag = rest.pop(0)
@@ -452,10 +634,11 @@ def _codex_command(
             _remove_call_home(call_home)
             raise ValueError(f"claude flag {flag!r} has no codex equivalent")
     argv.append("-")  # prompt on stdin
-    env = {name: os.environ[name] for name in _CODEX_ENV_KEEP if name in os.environ}
-    env["CODEX_API_KEY"] = os.environ.get("OPENAI_API_KEY", "")
-    env["CODEX_HOME"] = str(call_home)
-    env["HOME"] = str(call_home)
+    if not subscription:
+        env = {name: os.environ[name] for name in _CODEX_ENV_KEEP if name in os.environ}
+        env["CODEX_API_KEY"] = os.environ.get("OPENAI_API_KEY", "")
+        env["CODEX_HOME"] = str(call_home)
+        env["HOME"] = str(call_home)
     if package_root is not None:  # what the npm launcher sets for its child
         env["CODEX_MANAGED_BY_NPM"] = "1"
         env["CODEX_MANAGED_PACKAGE_ROOT"] = str(package_root)
@@ -469,6 +652,15 @@ def claude_command(model: str, effort: str, *extra: str, role: str = "collect") 
     ``codex exec`` on the ``role``'s GPT model (``collect`` or ``eval``)."""
     if role not in OPENAI_CLI_MODELS:
         raise ValueError(f"unknown CLI role {role!r}")
+    if subscription_exit_active():
+        # E3: decided per call from the env, before (and instead of) the
+        # process route — no cached Claude decision, no claude executable.
+        _prune_leftover_call_homes()
+        _CALL.route, _CALL.env, _CALL.model, _CALL.codex_home, _CALL.built = (
+            SUBSCRIPTION_EXIT_ROUTE, None, None, None, None)
+        argv, cli_model, env, call_home = _codex_command(role, effort, extra, subscription=True)
+        _CALL.env, _CALL.model, _CALL.built, _CALL.codex_home = env, cli_model, argv, call_home
+        return argv
     cli_route()
     _prune_leftover_call_homes()
     with _ROUTE_LOCK:
@@ -728,7 +920,13 @@ def result_text(envelope: dict) -> str:
 
 def collect_command(backend: str, other_commands: dict[str, tuple[str, ...]]) -> list[str]:
     """Collector argv: claude on the pinned collect model/effort, any other
-    backend from the collector's own command table."""
+    backend from the collector's own command table (refused under
+    subscription-exit, E5)."""
+    refusal = subscription_exit_backend_error(backend)
+    if refusal is not None:
+        from pipeline.llm_routing import SubscriptionExitError
+
+        raise SubscriptionExitError(refusal)
     if backend != "claude":
         return list(other_commands[backend])
     return claude_command(*_collect_model_effort())
@@ -785,7 +983,7 @@ def record_failed_call(component: str, model: str, effort: str, stdout: str) -> 
     call that printed no envelope (timeout, crash) has no usage to report."""
     try:
         envelope, calls = _result_event(stdout)
-        if envelope is None and getattr(_CALL, "route", None) == "openai":
+        if envelope is None and getattr(_CALL, "route", None) in ("openai", SUBSCRIPTION_EXIT_ROUTE):
             # A codex call that printed no event yet (killed while starting)
             # may still have spent: bill the estimate (ladder L3).
             envelope, calls = _codex_envelope(_events(stdout))
@@ -848,6 +1046,8 @@ def _billing(usage: dict, total_cost: object) -> tuple[str, float]:
     Flash rate (the CLI's figure is Anthropic-priced); an Anthropic key in
     the env bills the API; otherwise the subscription pays."""
     route = getattr(_CALL, "route", None) or _ROUTE
+    if route == SUBSCRIPTION_EXIT_ROUTE:  # E6: the ChatGPT plan pays — $0 API spend
+        return SUBSCRIPTION_EXIT_BILLING, 0.0
     if route == "openai":  # the codex envelope carries its own priced cost
         cost = _spend_value(total_cost)
         return "openai-api", cost
@@ -904,8 +1104,9 @@ def record_usage(
         "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "component": component,
         # The model that served the call (codex runs its role's GPT model).
-        "model": (getattr(_CALL, "model", None) if billing == "openai-api" else None) or model,
-        "effort": effort,
+        "model": (getattr(_CALL, "model", None)
+                  if billing in ("openai-api", SUBSCRIPTION_EXIT_BILLING) else None) or model,
+        "effort": SUBSCRIPTION_EXIT_EFFORT if billing == SUBSCRIPTION_EXIT_BILLING else effort,
         "outcome": outcome,
         **{name: usage.get(name) for name in _USAGE_FIELDS},
         "total_cost_usd": envelope.get("total_cost_usd"),

@@ -110,6 +110,41 @@ Citation severity (ticker evaluations only): a cited URL that does not contain t
 contradicts the claim stays major. Measured on 23 briefs, many Opus "major"
 flags were right facts behind the wrong page.
 
+### P4 — Deterministic tape-claim check (subscription-exit only, 2026-12-23)
+
+Under `TRADINGAGENTS_LLM_ROUTING=subscription-exit`
+([llm-subscription-exit.md](llm-subscription-exit.md)) the writer is asked
+to give every close or daily move it takes from the tape in one
+machine-checkable form, `(YYYY-MM-DD close 123.45, +1.23%) [price tape]`
+(the change is optional). The whole prompt states only that form: the
+writer tape block's own citation sentence is rendered in the strict form
+too (`render_tape(..., strict_claims=True)`, replacing the default
+"Cite a close or move … as [price tape]" sentence; the table, the ⚠ moves
+and the big-move search duty are unchanged; the evaluator's block has no
+citation sentence and is unaffected). The collector checks each attempt
+against the **rendered tape the writer saw** (no second market-data read):
+
+- every `[price tape]` citation (any case or spacing) must close a claim in
+  that form; any other use is a validation error (the prompt says the
+  citation goes only right after such a claim, never on other commentary);
+- an impossible calendar date (`2026-02-30`) or a malformed close
+  (comma groups other than exactly three digits, e.g. `9,2.32`) is a
+  validation error — never a crash, never a match;
+- the claim's session must be a tape row (a stale period, the `as_of` day or
+  later is an error); its close, and its change when given, must equal the
+  row's shown figures to the claim's own precision (at least 2 decimals) —
+  `192.32` for a tape close of `92.32` is an error; a change claimed for a
+  row that shows none is an error;
+- prose figures without the citation are not parsed: other tickers, other
+  periods and ambiguous wording are never guessed at;
+- with no tape (unavailable) nothing is verified and nothing is claimed as
+  verified; a `[price tape]` citation is then itself the error.
+
+Errors join the attempt's validation errors (normal retry, then fail). The
+contract is unchanged (the form is still a `[price tape]` citation), and
+with the mode off neither the prompt nor the validation changes. Macro
+facts are not cross-checked: no comparable verified data exists for them.
+
 ## Measured (2026-11-04/05, live, scratch dir; Haiku collector, cap 10, Opus eval)
 
 | brief (11-03) | before: verdict / factual / majors | after |
@@ -129,3 +164,8 @@ Collector cost per brief ≈ $0.13 with 10 searches (from ≈ $0.25).
    tape when both reads agree (each reads at its own run time); macro evaluation prompts carry none.
 3. The evaluator prompt states the tape and citation severity rules.
 4. No test reaches the network.
+5. P4 (offline tests): a `192.32` claim against a `92.32` tape close, a wrong
+   change, a stale session, an impossible date, a malformed comma grouping
+   and a free-form `[price tape]` citation are
+   rejected and retried under subscription-exit; matching claims and
+   uncited prose about other tickers pass; mode off adds no gate.

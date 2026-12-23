@@ -47,6 +47,11 @@ evaluator (reader + `*.eval.json` writer), and the TradingAgents pipeline
 - Atomic writes; one brief per ticker per day; a same-day rerun replaces the
   file after moving the existing one to `archive/<name>.<generated_at>.md`
   (immutable revisions, same as the macro contract).
+- **Timestamp provenance**: the macro contract's rule applies identically —
+  `generated_at` is stamped from the collector's clock once the brief is
+  accepted (an attempt that passes validation, its retry included), never
+  taken from the model; earlier files (107/163 US ticker briefs in December
+  2026 were model-dated after their evaluation) are not rewritten.
 - **Session uniqueness invariant**: a ticker belongs to exactly one session,
   derived from its symbol suffix (`.SS`/`.SZ`/`.HK` ⇒ `cn`, else `us`), and
   only that session's slot ever collects it — so `YYYY-MM-DD.md` is unique per

@@ -66,8 +66,11 @@ from pipeline.claude_cli import (
     call_env,
     collect_command,
     collect_failed,
+    collect_generator,
     collect_output,
     failure_stdout,
+    subscription_exit_active,
+    subscription_exit_backend_error,
     timeout_stdout,
 )
 from pipeline.common import (
@@ -102,6 +105,7 @@ from pipeline.contracts.pool import (
     read_pool,
 )
 from pipeline.funnel_events import FunnelEvents, best_effort
+from pipeline.llm_routing import dotenv_only_refusal
 from pipeline.prompts import PROMPTS_DIR
 
 logger = logging.getLogger("pipeline.pool_builder")
@@ -407,10 +411,12 @@ def render_nomination_prompt(
     prior_watch: Iterable[WatchEntry],
     template_path: str | Path | None = None,
     max_searches: int | None = None,
+    require_coverage: bool = False,
 ) -> str:
     """Render the nomination prompt; refuses partial renders (shared
     ``render_template`` rule). ``max_searches`` adds the R14 cap sentence
-    (``None``: the original prompt, byte for byte)."""
+    (``None``: the original prompt, byte for byte); ``require_coverage``
+    (subscription-exit, R6) states that every current member must appear."""
     path = Path(template_path) if template_path is not None else NOMINATION_PROMPT_TEMPLATE
     core_rows = [
         {"ticker": entry.ticker, **({"note": entry.note} if entry.note else {})}
@@ -434,8 +440,63 @@ def render_nomination_prompt(
             "CURRENT_WATCH": _render_layer(watch_rows),
             "CAPS": f"opportunity <= {OPPORTUNITY_CAP}, watch <= {WATCH_CAP}",
             "SEARCH_BUDGET": render_pool_search_budget(max_searches),
+            "COVERAGE_RULE": COVERAGE_RULE if require_coverage and (member_rows or watch_rows) else "",
+            # R6: under coverage an omitted member is rejected, never "decaying".
+            "MEMBER_OMISSION": "" if require_coverage else DEFAULT_MEMBER_OMISSION,
         },
     )
+
+
+#: The default prompt's omission clause (renders the original text byte for byte).
+DEFAULT_MEMBER_OMISSION = "; a member you\nomit is treated as decaying"
+
+
+#: R6 (subscription-exit): the prompt sentence and the deterministic check.
+COVERAGE_RULE = (
+    "\n\nEvery ticker listed under the current opportunity members and the current\n"
+    "watch list above MUST appear in your array with a fresh score — an array that\n"
+    "omits any of them (an empty array included) is rejected. Spell each one\n"
+    "exactly as listed (same case, no extra spaces); a variant spelling is\n"
+    "rejected. Core holdings need not be listed."
+)
+
+
+def _ticker_key(ticker: str) -> str:
+    return ticker.strip().upper()
+
+
+def coverage_errors(entries: Iterable[NominationEntry], required: Iterable[str]) -> list[str]:
+    """R6: the current non-core members the nomination left out, matched by
+    the verbatim ticker the lifecycle keys on (one error naming them all, so
+    the retry prompt sees the complete list), plus any case/whitespace
+    variant of a required ticker — even alongside the exact spelling — since
+    the lifecycle would treat it as a different ticker (the real member
+    silently decays and a duplicate candidate appears)."""
+    required = list(dict.fromkeys(required))
+    if not required:
+        return []
+    entries = list(entries)
+    nominated = {entry.ticker for entry in entries}
+    exact = set(required)
+    required_keys = {_ticker_key(ticker) for ticker in required}
+    errors: list[str] = []
+    missing = [ticker for ticker in required if ticker not in nominated]
+    if missing:
+        errors.append(
+            f"omitted current pool members {', '.join(missing)} — re-score every current "
+            "opportunity and watch member (an empty or partial array is rejected)"
+        )
+    variants = [
+        ticker
+        for ticker in dict.fromkeys(entry.ticker for entry in entries)
+        if ticker not in exact and _ticker_key(ticker) in required_keys
+    ]
+    if variants:
+        errors.append(
+            f"variant spellings {', '.join(repr(t) for t in variants)} of current pool members "
+            "— use each member's ticker exactly as listed (same case, no extra spaces)"
+        )
+    return errors
 
 
 def _first_line(text: str) -> str:
@@ -549,16 +610,30 @@ def nomination_cache_path(pool_dir: Path, session: str, run_date: date) -> Path:
     return pool_dir / session / f".nomination-cache-{run_date.isoformat()}.json"
 
 
+#: Cache payload key marking a nomination searched under subscription-exit:
+#: a cache is reused only under the route it was searched on, so the pool's
+#: ``generator`` never misattributes it (specs/llm-subscription-exit.md E7).
+CACHE_ROUTE_KEY = "route"
+SUBSCRIPTION_EXIT_CACHE_ROUTE = "subscription-exit"
+
+
+def _current_cache_route() -> str | None:
+    return SUBSCRIPTION_EXIT_CACHE_ROUTE if subscription_exit_active() else None
+
+
 def _read_cached_nominations(path: Path) -> tuple[list[NominationEntry], str] | None:
     """``(entries, originating_backend)`` from the cache, or ``None`` when the
     cache is absent or corrupt (a bare-list legacy payload counts as corrupt —
-    it carries no provenance)."""
+    it carries no provenance) or was searched under another route."""
     if not path.exists():
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("cache is not a JSON object with backend + nominations")
+        if data.get(CACHE_ROUTE_KEY) != _current_cache_route():
+            logger.info("nomination cache %s was searched on another route — not reused", path.name)
+            return None
         cached_backend = data.get("backend")
         if cached_backend not in GENERATORS:
             raise ValueError(f"cache has unknown backend {cached_backend!r}")
@@ -578,6 +653,7 @@ def nominate(
     cache: Path,
     *,
     force: bool = False,
+    required: Sequence[str] = (),
 ) -> tuple[list[NominationEntry], str]:
     """Produce the day's validated nomination list, as ``(entries, backend)``
     where ``backend`` is the one that actually produced the entries (the
@@ -586,9 +662,22 @@ def nominate(
     Cache hit (and not ``--force``) ⇒ no backend call. Otherwise one deep
     search, structural validation, and a single errors-appended retry; any
     failure raises :class:`NominationError` (the caller degrades per R4).
+    ``required`` (R6, subscription-exit only) are the current non-core
+    members every accepted list — cached or fresh — must re-score.
     """
+
+    def parse(raw: str) -> list[NominationEntry]:
+        entries = parse_nominations(raw)
+        missing = coverage_errors(entries, required)
+        if missing:
+            raise ContractError(missing)
+        return entries
+
     if not force:
         cached = _read_cached_nominations(cache)
+        if cached is not None and coverage_errors(cached[0], required):
+            logger.warning("nomination cache %s fails member coverage — searching again", cache.name)
+            cached = None
         if cached is not None:
             entries, cached_backend = cached
             logger.info(
@@ -606,7 +695,7 @@ def nominate(
     except Exception as exc:
         raise NominationError(f"nomination backend failed: {exc}") from exc
     try:
-        entries = parse_nominations(raw)
+        entries = parse(raw)
     except ContractError as first:
         logger.warning(
             "nomination attempt 1 failed validation (%d errors); retrying once",
@@ -619,7 +708,7 @@ def nominate(
         except Exception as exc:
             raise NominationError(f"nomination backend failed on retry: {exc}") from exc
         try:
-            entries = parse_nominations(raw)
+            entries = parse(raw)
         except ContractError as second:
             raise NominationError(
                 "nomination validation failed after retry: " + "; ".join(second.errors)
@@ -629,6 +718,7 @@ def nominate(
         json.dumps(
             {
                 "backend": backend,
+                **({CACHE_ROUTE_KEY: route} if (route := _current_cache_route()) else {}),
                 "nominations": [entry.model_dump(mode="json") for entry in entries],
             },
             indent=2,
@@ -1317,6 +1407,9 @@ def build_pool(
         backend = load_config().collect_backend
     if backend not in GENERATORS:
         raise BuilderError(f"unknown backend '{backend}' — expected one of {sorted(GENERATORS)}")
+    refusal = subscription_exit_backend_error(backend)
+    if refusal is not None:
+        raise BuilderError(refusal)
     try:
         max_searches = pool_max_searches()  # R14: junk fails before the nomination
     except ValueError as exc:
@@ -1347,8 +1440,16 @@ def build_pool(
     prior_watch = list(prior.watch) if prior else []
 
     # Stage 2 — nomination (R4: failure degrades to a carried-forward pool).
+    # R6 (subscription-exit only): every current non-core member must be
+    # re-scored — an omission is a validation error, never silent decay.
+    exit_route = subscription_exit_active()
+    required = list(dict.fromkeys(
+        entry.ticker for entry in (*prior_opportunity, *prior_watch)
+        if entry.ticker.upper() not in core_upper
+    )) if exit_route else []
     prompt = render_nomination_prompt(
-        as_of, session, core, prior_opportunity, prior_watch, max_searches=max_searches
+        as_of, session, core, prior_opportunity, prior_watch, max_searches=max_searches,
+        require_coverage=exit_route,
     )
     carried_forward = False
     nominations: list[NominationEntry] = []
@@ -1364,6 +1465,7 @@ def build_pool(
             prompt,
             nomination_cache_path(directory, session, as_of),
             force=force,
+            required=required,
         )
     except NominationError as exc:
         carried_forward = True
@@ -1417,7 +1519,7 @@ def build_pool(
             as_of_date=as_of,
             session=session,  # type: ignore[arg-type]
             generated_at=datetime.now(timezone.utc),
-            generator=GENERATORS[nomination_backend],
+            generator=collect_generator(nomination_backend, GENERATORS),
             carried_forward=carried_forward,
             core=core_entries,
             opportunity=lifecycle.opportunity,
@@ -1618,6 +1720,10 @@ def main(
 ) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    refusal = dotenv_only_refusal("pool-builder")  # llm-subscription-exit E1
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 2
     try:
         result = build_pool(
             args.session,

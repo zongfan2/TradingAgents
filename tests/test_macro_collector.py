@@ -8,7 +8,7 @@ and the aws CLI are exercised only through injected fakes or a monkeypatched
 import json
 import subprocess
 import sys
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -21,6 +21,8 @@ from tests.claude_envelopes import claude_envelope
 
 DATE = "2026-08-08"
 AS_OF = date(2026, 8, 8)
+#: The collector clock the fixture pins (= make_brief's default generated_at).
+FIXED_NOW = datetime(2026, 8, 8, 12, 30, tzinfo=timezone.utc)
 
 # ---------------------------------------------------------------------------
 # Fixtures & fakes
@@ -91,6 +93,9 @@ def brief_dir(tmp_path, monkeypatch):
     # is codex per D19, so pin the config env (the resolution itself is
     # covered by the dedicated default-backend tests below).
     monkeypatch.setenv("TRADINGAGENTS_COLLECT_BACKEND", "claude")
+    # generated_at is stamped from the collector's clock: pin it to the
+    # fixtures' default so byte-for-byte comparisons stay meaningful.
+    monkeypatch.setattr(macro_collector, "utc_now", lambda: FIXED_NOW)
     return directory
 
 
@@ -134,11 +139,14 @@ def test_second_run_skips_without_invoking_backend(brief_dir):
 
 @pytest.mark.unit
 def test_force_rewrites_and_archives_previous_revision(brief_dir):
+    # The model's own times (09:00) never reach disk: the collector stamps.
     first = make_brief(generated_at="2026-08-08T11:00:00Z")
     second = make_brief(generated_at="2026-08-08T12:30:00Z")
-    collect("us", as_of=AS_OF, runner=FakeRunner([first]))
+    collect("us", as_of=AS_OF, runner=FakeRunner([make_brief(generated_at="2026-08-08T09:00:00Z")]),
+            clock=lambda: datetime(2026, 8, 8, 11, 0, tzinfo=timezone.utc))
 
-    result = collect("us", as_of=AS_OF, force=True, runner=FakeRunner([second]))
+    result = collect("us", as_of=AS_OF, force=True,
+                     runner=FakeRunner([make_brief(generated_at="2026-08-08T09:00:00Z")]))
     assert result.outcome == "written"
     assert result.path.read_text(encoding="utf-8") == second
     archived = brief_dir / "archive" / f"{DATE}.us.2026-08-08T11:00:00Z.md"

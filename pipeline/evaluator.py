@@ -46,6 +46,8 @@ from pydantic import Field, ValidationError
 
 from pipeline import price_tape as price_tape_module
 from pipeline.claude_cli import (
+    SUBSCRIPTION_EXIT_EVALUATOR,
+    SUBSCRIPTION_EXIT_MODEL,
     EnvelopeError,
     call_env,
     claude_command,
@@ -53,6 +55,8 @@ from pipeline.claude_cli import (
     parse_envelope,
     record_failed_call,
     record_usage,
+    subscription_exit_active,
+    subscription_exit_backend_error,
     timeout_stdout,
 )
 from pipeline.common import append_log_line, archive_existing, atomic_write, sha256_text, to_utc_iso
@@ -78,6 +82,7 @@ from pipeline.contracts.evals import (
     compute_verdict,
 )
 from pipeline.funnel_events import FunnelEvents
+from pipeline.llm_routing import dotenv_only_refusal
 
 EVALUATOR_MODEL = "gpt-5.6-terra"
 #: Evaluator identity written into the eval json for the claude backend (the
@@ -151,8 +156,12 @@ def codex_runner(prompt: str) -> str:
 
     A new subprocess per evaluation guarantees independence from the
     collector's backend session/context. The prompt goes over stdin so brief
-    content never hits the process argument list.
+    content never hits the process argument list. Refused under
+    subscription-exit (the bare CLI rides the user's config and any key).
     """
+    refusal = subscription_exit_backend_error("codex")
+    if refusal is not None:
+        raise BackendError(refusal)
     command = [
         "codex",
         "exec",
@@ -194,7 +203,10 @@ def claude_runner(prompt: str) -> str:
     schema = json.dumps(_ModelJudgment.model_json_schema(), separators=(",", ":"))
     config = load_config()
     model, effort = config.claude_eval_model, config.claude_eval_effort
-    command = claude_command(model, effort, "--json-schema", schema, role="eval")
+    try:
+        command = claude_command(model, effort, "--json-schema", schema, role="eval")
+    except (RuntimeError, ValueError) as exc:  # e.g. subscription-exit login refused
+        raise BackendError(f"cannot build the evaluation call: {exc}") from exc
     timeout = backend_timeout_seconds()
     try:
         proc = subprocess.run(
@@ -605,19 +617,34 @@ def evaluate_brief(
             file=sys.stderr,
         )
         return EXIT_ERROR
+    refusal = subscription_exit_backend_error(backend)
+    if refusal is not None:
+        print(refusal, file=sys.stderr)
+        return EXIT_ERROR
+    exit_route = subscription_exit_active()
     if backend == config.collect_backend and (
-        backend != "claude" or config.claude_eval_model == config.claude_collect_model
+        backend != "claude" or config.claude_eval_model == config.claude_collect_model or exit_route
     ):
         # Evaluator R2 independence: warn loudly, never fail — the run is
         # still an evaluation, just a same-model one. D20: claude on both
         # roles stays independent while the pinned models differ.
-        print(
-            f"warning: eval backend '{backend}' matches collect_backend on the "
-            "same model — collector/evaluator independence (R2) is degraded; keep "
-            "the eval and collect backends (or claude models) apart",
-            file=sys.stderr,
-        )
-    evaluator_id = EVALUATOR_IDENTITIES[backend]
+        if exit_route:  # the routed CLI is codex, whatever the backend name says
+            print(
+                f"warning: subscription-exit runs collector and evaluator on the same codex "
+                f"model ({SUBSCRIPTION_EXIT_MODEL}) — collector/evaluator independence (R2) "
+                "is degraded",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"warning: eval backend '{backend}' matches collect_backend on the "
+                "same model — collector/evaluator independence (R2) is degraded; keep "
+                "the eval and collect backends (or claude models) apart",
+                file=sys.stderr,
+            )
+    # Provenance (specs/llm-subscription-exit.md E7): under subscription-exit
+    # the routed CLI is codex on the ChatGPT login, never claude.
+    evaluator_id = SUBSCRIPTION_EXIT_EVALUATOR if exit_route else EVALUATOR_IDENTITIES[backend]
     runner = runner or BACKEND_RUNNERS[backend]
     try:
         text = brief_path.read_text(encoding="utf-8")
@@ -1003,6 +1030,10 @@ def main(
 ) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    refusal = dotenv_only_refusal("evaluator")  # llm-subscription-exit E1
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 2
     if args.batch_tickers:
         if args.brief is not None:
             parser.error("--batch-tickers takes no brief path")

@@ -85,10 +85,13 @@ from pipeline.llm_routing import (
     DEFAULT_ANTHROPIC_MONTHLY_BUDGET_USD,
     OPENAI,
     ROUTING_CHOICES,
+    SUBSCRIPTION_EXIT,
     Profile,
     RoutingDecision,
     choose_profile,
+    dotenv_only_refusal,
     openai_usable,
+    require_deepseek_key,
 )
 from pipeline.llm_usage import (
     append_usage,
@@ -1462,15 +1465,28 @@ class _LlmRouter:
         return remaining_balance(self.config.state_dir, self.clock().strftime("%Y-%m"), "openai")
 
 
-def make_child_runner(config: PipelineConfig) -> ChildRunner:
+def make_child_runner(config: PipelineConfig, *, routing: str | None = None) -> ChildRunner:
     """Default child boundary: one ``pipeline.run_one`` subprocess per run.
 
     The child starts in its own session so a timeout kills the whole process
     group (the orchestrator's ``make_subprocess_runner`` pattern) — killing
     only the direct child would orphan any backend CLI grandchild a future
     graph tool spawns, leaving it burning quota.
+
+    ``routing`` is the parent's resolved route (``settings.llm_routing``);
+    ``main`` always passes it (``""`` when unset — an explicit empty string
+    wins). Only a bare call (``routing=None``) falls back to reading
+    ``os.environ`` here.
     """
     base_env = {key: str(getattr(config, attr)) for key, attr in _CHILD_ENV_KEYS.items()}
+    # specs/llm-subscription-exit.md E1: the child runs on THIS process's
+    # route as resolved by load_settings — passed explicitly, empty when
+    # unset, so neither a later .env load in this process (importing
+    # tradingagents runs its dotenv hook) nor run_one's setdefault .env load
+    # can flip it (a profile's own env still wins below).
+    base_env[LLM_ROUTING_ENV] = (
+        os.environ.get(LLM_ROUTING_ENV, "") if routing is None else routing
+    )
 
     def run(spec: ChildSpec, timeout: float) -> ChildResult:
         argv = [
@@ -2132,6 +2148,10 @@ def run_slot(
     ``emit`` receives one JSON-serializable dict per completed run (R4 stdout
     lines). Per-run failures never abort the slot (R3).
     """
+    if settings.llm_routing == SUBSCRIPTION_EXIT:
+        # specs/llm-subscription-exit.md E2: DeepSeek or nothing — fail the
+        # slot before anything runs, never fall back to another provider.
+        require_deepseek_key()
     date_iso = slot_date.isoformat()
     macro = inspect_macro_brief(resolvers, date_iso, session)
 
@@ -2430,8 +2450,19 @@ def main(
         level=logging.INFO, format="%(levelname)s %(name)s: %(message)s", stream=sys.stderr
     )
     try:
+        # E1: a direct run must not build no router (default preset + digest)
+        # while its run_one children read subscription-exit from .env.
+        refusal = dotenv_only_refusal("analysis-runner", analysis=True)
+        if refusal:
+            print(refusal, file=sys.stderr)
+            return 2
         config = load_config()
         settings = load_settings(preset_override=args.preset)
+        if settings.llm_routing == SUBSCRIPTION_EXIT:
+            # E2 preflight: check the key the operator exported BEFORE
+            # default_resolvers imports tradingagents (whose dotenv hook may
+            # then supply a .env key) and before any child exists.
+            require_deepseek_key()
         slot_date = args.date or session_date(args.session)
         manual = args.ticker.strip().upper() if args.ticker else None
         if manual and not TICKER_RE.match(manual):
@@ -2452,13 +2483,20 @@ def main(
         def emit(line: dict) -> None:
             print(json.dumps(line, ensure_ascii=False), flush=True)
 
+        # E1: bind the child route to the settings resolved above, BEFORE
+        # default_resolvers imports tradingagents (whose dotenv hook may then
+        # mutate os.environ). An explicit "" means "no route" and must win.
+        if child_runner is None:
+            child_runner = make_child_runner(config, routing=settings.llm_routing or "")
+        if resolvers is None:
+            resolvers = default_resolvers(config)
         outcome = run_slot(
             args.session,
             slot_date,
             config=config,
             settings=settings,
-            resolvers=resolvers or default_resolvers(config),
-            child_runner=child_runner or make_child_runner(config),
+            resolvers=resolvers,
+            child_runner=child_runner,
             ohlcv_fetcher=ohlcv_fetcher,
             force=args.force,
             manual_ticker=manual,

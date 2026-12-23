@@ -33,6 +33,12 @@ The robust version below replaces this one-liner.
   The prompt template gains a session block: the `cn` render emphasizes the
   Asia session setup (overnight US close, Asia calendars); the `us` render
   recaps the Asia session and US pre-market data (releases land 08:30 ET).
+  The block names the session's **configured** slot time (shared config
+  `sessions.<session>.slot_time`, env `TRADINGAGENTS_SLOT_TIME_<SESSION>`,
+  default 08:30), never a hard-coded 08:30; the US releases' 08:30 ET is a
+  separate calendar fact — a us slot at or before it lists them as scheduled,
+  a later slot may report a figure only from a dated source published after
+  the release (2026-12-23; the schedule itself is unchanged).
   Coverage rules (2026-11-06, after the 11-05 review: Qualcomm's guide after
   the 11-04 close went unmentioned before a −5.5% Nasdaq day, the midterm
   result was read only as relief, and all six Impact lines were `mixed`):
@@ -103,7 +109,10 @@ The robust version below replaces this one-liner.
   body count); `**Impact**:` lines present in sections 1–6; word
   count within 500–2500 (hard bounds; additionally warn when outside the
   800–1500 target). On validation failure: retry once with the validator's
-  error list appended to the prompt; then fail.
+  error list appended to the prompt; then fail. Once an attempt passes, the
+  collector stamps `generated_at` from its own UTC clock and validates the
+  stamped text again (contract "Timestamp provenance"); a stamp failure
+  (ambiguous or malformed key) is a validation failure of that attempt.
 - **R4 — Atomic write**: temp file + rename into
   `$TRADINGAGENTS_MACRO_BRIEF_DIR` (default `~/.tradingagents/macro_briefs/`).
 - **R5 — Idempotent**: if this session's brief exists for the date, skip
@@ -144,7 +153,11 @@ deadline. A retry that has no positive remainder fails immediately.
    field, or citations, with a clear error; the retry path fires exactly once.
 4. `--date 2026-07-25 --session us` back-fills `2026-07-25.us.md` as a
    best-effort reconstruction as of that date (the prompt's
-   published-after-`{{DATE}}` cutoff applies). `generated_at` (actual run time)
-   being later than `as_of_date` is the backfill marker.
+   published-after-`{{DATE}}` cutoff applies). `generated_at` (the collector's
+   clock at acceptance) being later than `as_of_date` is the backfill marker.
 5. The `cn` and `us` renders of the same date produce prompts that differ in
-   the session block (covered by a unit test on the renderer).
+   the session block (covered by a unit test on the renderer); a configured
+   slot time other than 08:30 appears in the block.
+6. A brief whose model-written `generated_at` is in the future is published
+   with the collector clock's instant instead (unit tests with a fixed clock,
+   duplicated/quoted/indented/missing keys, retry, and archive naming).

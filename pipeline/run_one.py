@@ -55,6 +55,12 @@ from pathlib import Path
 from pipeline.common import SESSIONS
 from pipeline.config import load_config
 from pipeline.contracts.ledger import Arm, TradePlan
+from pipeline.llm_routing import (
+    DEEPSEEK,
+    SubscriptionExitError,
+    require_deepseek_key,
+    subscription_exit_active,
+)
 from pipeline.llm_usage import UsageCallback
 
 logger = logging.getLogger("pipeline.run_one")
@@ -351,6 +357,16 @@ def main(argv: list[str] | None = None, graph_factory: GraphFactory | None = Non
     root_env = Path(__file__).resolve().parent.parent / ".env"
     if root_env.exists():
         load_env_file(root_env, os.environ)
+    if subscription_exit_active():
+        # specs/llm-subscription-exit.md E2, also for a direct invocation: the
+        # full DeepSeek profile overrides any inherited provider/relay, and a
+        # missing key fails before tradingagents is imported.
+        try:
+            require_deepseek_key()
+        except SubscriptionExitError as exc:
+            print(f"run-one: {exc}", file=sys.stderr)
+            return 1
+        os.environ.update(DEEPSEEK.env)
     applied = apply_run_env(args.arm, withhold_ticker_brief=args.withhold_ticker_brief)
     logger.info("arm=%s env: %s", args.arm, applied)
 

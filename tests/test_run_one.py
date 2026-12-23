@@ -10,6 +10,7 @@ one-JSON-line stdout discipline, and the crash exit code the parent maps to a
 from __future__ import annotations
 
 import json
+import os
 from enum import Enum
 from types import SimpleNamespace
 
@@ -321,6 +322,67 @@ def test_main_emits_exactly_one_json_line(child_env, capsys):
     # The graph factory received the position context; propagate saw the run.
     assert factories == [("Position state: LONG\n- qty: 12", False)]
     assert graph.calls == [("NVDA", "2026-08-07", "stock")]
+
+
+@pytest.fixture
+def conflicting_provider(child_env, monkeypatch):
+    """A direct run inheriting another provider and a relay URL; every
+    DeepSeek profile key is pre-seeded so monkeypatch restores it."""
+    from pipeline.llm_routing import DEEPSEEK
+
+    for key in DEEPSEEK.env:
+        monkeypatch.setenv(key, "inherited")
+    monkeypatch.setenv("TRADINGAGENTS_LLM_PROVIDER", "anthropic")
+    monkeypatch.setenv("TRADINGAGENTS_LLM_BACKEND_URL", "https://relay.example/v1")
+    monkeypatch.setenv("TRADINGAGENTS_DEEP_THINK_LLM", "claude-opus-5-5")
+    return DEEPSEEK
+
+
+ARGV = ["--ticker", "NVDA", "--date", "2026-08-07", "--session", "us", "--arm", "brief"]
+
+
+@pytest.mark.unit
+def test_direct_subscription_exit_run_forces_the_deepseek_profile(conflicting_provider, monkeypatch, capsys):
+    """specs/llm-subscription-exit.md E2 for ``python -m pipeline.run_one``."""
+    monkeypatch.setenv("TRADINGAGENTS_LLM_ROUTING", "subscription-exit")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-ds-secret")
+    seen = {}
+
+    def factory(ctx, debug):
+        seen.update({key: os.environ.get(key) for key in conflicting_provider.env})
+        return FakeGraph(fenced(VALID_PLAN), signal="Hold")
+
+    assert run_one.main(ARGV, graph_factory=factory) == 0
+    assert seen == conflicting_provider.env
+    assert seen["TRADINGAGENTS_LLM_PROVIDER"] == "deepseek" and seen["TRADINGAGENTS_LLM_BACKEND_URL"] == ""
+    assert "sk-ds-secret" not in "".join(capsys.readouterr())
+
+
+@pytest.mark.unit
+def test_direct_subscription_exit_run_without_a_deepseek_key_fails_before_the_graph(
+    conflicting_provider, monkeypatch, capsys,
+):
+    monkeypatch.setenv("TRADINGAGENTS_LLM_ROUTING", "subscription-exit")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", " ")
+    never = lambda ctx, debug: pytest.fail("the graph must not be built")  # noqa: E731
+    assert run_one.main(ARGV, graph_factory=never) == 1
+    captured = capsys.readouterr()
+    assert "DEEPSEEK_API_KEY" in captured.err and not captured.out.strip()
+    assert os.environ["TRADINGAGENTS_LLM_PROVIDER"] == "anthropic"  # nothing applied
+
+
+@pytest.mark.unit
+def test_direct_run_outside_subscription_exit_keeps_the_inherited_provider(conflicting_provider, monkeypatch):
+    monkeypatch.delenv("TRADINGAGENTS_LLM_ROUTING", raising=False)
+    seen = {}
+
+    def factory(ctx, debug):
+        seen["provider"] = os.environ.get("TRADINGAGENTS_LLM_PROVIDER")
+        seen["url"] = os.environ.get("TRADINGAGENTS_LLM_BACKEND_URL")
+        return FakeGraph(fenced(VALID_PLAN), signal="Hold")
+
+    assert run_one.main(ARGV, graph_factory=factory) == 0
+    assert seen == {"provider": "anthropic", "url": "https://relay.example/v1"}
 
 
 @pytest.mark.unit

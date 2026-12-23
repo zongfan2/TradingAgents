@@ -41,8 +41,10 @@ from pipeline.claude_cli import (
     call_env,
     collect_command,
     collect_failed,
+    collect_generator,
     collect_output,
     failure_stdout,
+    subscription_exit_backend_error,
     timeout_stdout,
 )
 from pipeline.common import (
@@ -60,8 +62,10 @@ from pipeline.contracts.briefs import (
     parse_macro_brief,
     reconcile_sources_count,
     split_frontmatter,
+    stamp_generated_at,
     validate_macro_brief_path,
 )
+from pipeline.llm_routing import dotenv_only_refusal
 from pipeline.prompts import render_macro_prompt
 
 logger = logging.getLogger("pipeline.macro_collector")
@@ -115,6 +119,13 @@ def backend_timeout_seconds() -> float:
 #: Injectable subprocess boundaries (tests fake these).
 Runner = Callable[[str, str], str]  # (backend, prompt) -> brief text
 S3Copy = Callable[[Path, str], None]  # (local file, MACRO_BRIEF_S3_URI)
+#: The collector's own clock for ``generated_at`` (contract "Timestamp
+#: provenance"); tests inject a fixed one.
+Clock = Callable[[], datetime]
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 class CollectorError(RuntimeError):
@@ -227,12 +238,27 @@ def _validate(text: str, target: Path, generator: str) -> MacroBriefMeta:
     return meta
 
 
+def _accept(text: str, target: Path, generator: str, clock: Clock) -> tuple[str, MacroBriefMeta]:
+    """Validate the model's brief, then — once it is accepted — stamp
+    ``generated_at`` from the collector's clock (never the model's) and
+    re-validate the stamped text. A stamp failure is a validation error."""
+    _validate(text, target, generator)
+    stamped = stamp_generated_at(text, clock())
+    return stamped, _validate(stamped, target, generator)
+
+
 def _generate_validated(
-    runner: Runner, backend: str, prompt: str, target: Path, generator: str
+    runner: Runner,
+    backend: str,
+    prompt: str,
+    target: Path,
+    generator: str,
+    clock: Clock | None = None,
 ) -> tuple[str, MacroBriefMeta, int]:
+    clock = clock or utc_now  # resolved per call (tests patch utc_now)
     text = reconcile_sources_count(runner(backend, prompt))
     try:
-        return text, _validate(text, target, generator), 1
+        return (*_accept(text, target, generator, clock), 1)
     except ContractError as first:
         logger.warning(
             "attempt 1 for %s failed validation (%d errors); retrying once",
@@ -243,7 +269,7 @@ def _generate_validated(
             runner(backend, build_retry_prompt(prompt, first.errors))
         )
         try:
-            return text, _validate(text, target, generator), 2
+            return (*_accept(text, target, generator, clock), 2)
         except ContractError as second:
             raise CollectorError(
                 "validation failed after retry: " + "; ".join(second.errors)
@@ -314,6 +340,7 @@ def collect(
     runner: Runner | None = None,
     brief_dir: str | Path | None = None,
     s3_copy: S3Copy | None = None,
+    clock: Clock | None = None,
 ) -> CollectResult:
     """Collect one session-scoped macro brief; raises on any failure (R6).
 
@@ -321,7 +348,9 @@ def collect(
     (env ``TRADINGAGENTS_COLLECT_BACKEND``, default ``claude`` per D20); an
     explicit value always wins. The brief is written only after full
     validation passes, via :func:`pipeline.common.atomic_write` — killing the
-    process at any point never leaves a partial file (AC2).
+    process at any point never leaves a partial file (AC2). ``generated_at``
+    is stamped from ``clock`` (default: the system UTC clock) once the
+    model's brief is accepted — the model's own value is never published.
     """
     if session not in SESSIONS:
         raise CollectorError(f"unknown session '{session}' — expected one of {sorted(SESSIONS)}")
@@ -329,12 +358,15 @@ def collect(
         backend = load_config().collect_backend
     if backend not in GENERATORS:
         raise CollectorError(f"unknown backend '{backend}' — expected one of {sorted(GENERATORS)}")
+    refusal = subscription_exit_backend_error(backend)
+    if refusal is not None:
+        raise CollectorError(refusal)
     if as_of is None:
         as_of = session_date(session)  # R1: today in the *session* timezone
     elif isinstance(as_of, str):
         as_of = date.fromisoformat(as_of)
 
-    generator = GENERATORS[backend]
+    generator = collect_generator(backend, GENERATORS)
     directory = resolve_brief_dir(brief_dir)
     target = directory / f"{as_of.isoformat()}.{session}.md"
     log_path = directory / COLLECTOR_LOG_NAME
@@ -350,9 +382,12 @@ def collect(
         if run is None:
             deadline = time.monotonic() + backend_timeout_seconds()
             run = functools.partial(default_runner, deadline=deadline)
-        prompt = render_macro_prompt(as_of, session, generator, max_searches=macro_max_searches())
+        prompt = render_macro_prompt(
+            as_of, session, generator, max_searches=macro_max_searches(),
+            slot_time=load_config().sessions[session].slot_time,
+        )
         text, meta, attempts = _generate_validated(
-            run, backend, prompt, target, generator
+            run, backend, prompt, target, generator, clock
         )
     except Exception:
         append_log_line(log_path, as_of.isoformat(), session, backend, "-", "failed")
@@ -422,6 +457,10 @@ def _one_line(exc: BaseException) -> str:
 def main(argv: list[str] | None = None, runner: Runner | None = None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    refusal = dotenv_only_refusal("macro-collector")  # llm-subscription-exit E1
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 2
     try:
         result = collect(
             args.session,

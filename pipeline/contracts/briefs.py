@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Literal
 
@@ -202,6 +202,69 @@ def reconcile_sources_count(text: str) -> str:
     logger.info("sources_count %r reconciled to %d counted from the body", reported, distinct)
     new_raw = f"{raw[: line.start()]}sources_count: {distinct}{raw[line.end() :]}"
     return f"{text[:raw_start]}{new_raw}{text[raw_end:]}"
+
+
+#: The one canonical top-level ``generated_at:`` line (value incl. comment).
+_GENERATED_AT_LINE_RE = re.compile(r"^generated_at:[^\r\n]*?(?=\r?$)", re.MULTILINE)
+#: Any frontmatter line naming the key in some form (quoted, indented, other
+#: case, a comment): more than the canonical line is ambiguous.
+_GENERATED_AT_MENTION_RE = re.compile(r"generated[_ -]?at", re.IGNORECASE)
+STAMP_ERROR = (
+    "frontmatter must carry exactly one top-level 'generated_at: <ISO 8601 UTC>' "
+    "line (no other line may name generated_at)"
+)
+
+
+def _as_utc(value: object) -> datetime | None:
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    if isinstance(value, str):
+        try:
+            return _as_utc(datetime.fromisoformat(value.strip().replace("Z", "+00:00")))
+        except ValueError:
+            return None
+    return None
+
+
+def stamp_generated_at(text: str, moment: datetime) -> str:
+    """Collector step after a brief is accepted (macro contract "Timestamp
+    provenance"): replace the model's ``generated_at`` with ``moment`` — the
+    collector's own clock — and nothing else.
+
+    Only the single canonical top-level line is rewritten; the body and every
+    other frontmatter byte are kept. A missing, duplicated, quoted, indented,
+    multi-line or otherwise ambiguous key raises :class:`ContractError` (the
+    collector's normal retry path); so does any result whose re-parsed
+    frontmatter differs from the original in anything but ``generated_at``.
+    ``moment`` must be timezone-aware (:class:`ValueError` otherwise).
+    """
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        raise ValueError("generated_at stamp requires a timezone-aware instant")
+    stamp = moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    match = _FRONTMATTER_RE.match(text)
+    if not match:
+        raise ContractError([STAMP_ERROR])
+    raw = match.group(1)
+    canonical = list(_GENERATED_AT_LINE_RE.finditer(raw))
+    mentions = [line for line in raw.splitlines() if _GENERATED_AT_MENTION_RE.search(line)]
+    if len(canonical) != 1 or len(mentions) != 1:
+        raise ContractError([STAMP_ERROR])
+    line = canonical[0]
+    new_raw = f"{raw[: line.start()]}generated_at: {stamp}{raw[line.end() :]}"
+    raw_start, raw_end = match.span(1)
+    stamped = f"{text[:raw_start]}{new_raw}{text[raw_end:]}"
+    before, body_before, _ = split_frontmatter(text)
+    after, body_after, _ = split_frontmatter(stamped)
+    if (
+        not isinstance(before, dict)
+        or not isinstance(after, dict)
+        or body_before != body_after
+        or set(before) != set(after)
+        or any(before[key] != after[key] for key in before if key != "generated_at")
+        or _as_utc(after.get("generated_at")) != moment.astimezone(timezone.utc).replace(microsecond=0)
+    ):
+        raise ContractError([STAMP_ERROR])
+    return stamped
 
 
 def _section_spans(body: str) -> list[tuple[str, int, int]]:

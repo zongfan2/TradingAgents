@@ -26,6 +26,18 @@ unchanged from v1.
   `archive/<original-name>.<generated_at>.md` (same for eval jsons). Archived
   revisions are immutable: ledger `inputs` hashes always resolve to preserved
   content.
+- **Timestamp provenance** (2026-12-23): `generated_at` is the collector's
+  own system clock (timezone-aware UTC), never the model's. The model still
+  writes the field (schema unchanged); once its brief passes validation the
+  collector replaces exactly one top-level `generated_at:` line with the
+  instant read at that moment — before the brief is archived over, written
+  or synced — keeps every other byte, and validates again. A missing,
+  duplicated, quoted, indented, multi-line or otherwise ambiguous key (any
+  second frontmatter line naming it) is a validation error and takes the
+  normal retry. Files written before this rule keep their model-supplied
+  values (in December 2026, 16/16 US macro briefs were dated after their
+  evaluation); they are never rewritten, so their `generated_at` is not
+  evidence of collection time.
 
 ## Brief format
 
@@ -38,7 +50,7 @@ below):
 ---
 as_of_date: 2026-07-28
 session: us                          # cn | us — must match the filename
-generated_at: 2026-07-28T09:30:00Z   # ISO 8601 UTC, actual generation time
+generated_at: 2026-07-28T09:30:00Z   # ISO 8601 UTC, stamped by the collector's clock
 generator: claude-deep-search        # or codex-deep-search / model id
 sources_count: 14                    # number of distinct cited URLs
 ---

@@ -83,7 +83,8 @@ The user also has **$200/month of Anthropic credits** to use before DeepSeek.
   `GOOGLE_THINKING_LEVEL`) with empty values — a relay URL must never send
   Claude requests elsewhere; the config digest records them as None.
 - `TRADINGAGENTS_LLM_ROUTING`: `claude-first` (default once deployed),
-  `claude`, `deepseek`. `TRADINGAGENTS_ANTHROPIC_MONTHLY_BUDGET_USD`
+  `claude`, `deepseek` (and `ladder`, `subscription-exit` — see
+  llm-provider-ladder.md and llm-subscription-exit.md). `TRADINGAGENTS_ANTHROPIC_MONTHLY_BUDGET_USD`
   (default 190).
 - Before each **job** (not per slot; one choice covers both arms of a pair,
   so the budget crossing never splits an A/B pair), the runner sums this calendar month's

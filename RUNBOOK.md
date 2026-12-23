@@ -667,6 +667,143 @@ tasks needs an elevated Windows shell):
 `ln -s ~/.nvm/versions/node/<version>/bin/codex ~/.local/bin/codex`
 (re-point it after an nvm Node upgrade).
 
+## 7f. Subscription-exit experiment (no Claude; analysis on the PAID DeepSeek API, the ChatGPT subscription covers the codex CLI only)
+
+`TRADINGAGENTS_LLM_ROUTING=subscription-exit` (specs/llm-subscription-exit.md)
+is an **experimental, opt-in** route: analysis on the DeepSeek profile only
+(billed to `DEEPSEEK_API_KEY` — also for a direct `python -m pipeline.run_one`),
+and every CLI step (collectors, pool nomination, evaluator, daily review,
+digest, influencer extraction) on native `codex exec` under your own
+ChatGPT login, pinned to `gpt-6.1-terra` / `medium`, `--ephemeral`,
+read-only, live web search, no shell. Nothing falls back to Claude or to an
+API key.
+
+Before enabling it:
+
+```bash
+codex login            # interactively, choose "Sign in with ChatGPT"
+codex login status     # must print exactly: Logged in using ChatGPT
+grep -q DEEPSEEK_API_KEY .env && echo ok   # required — the slot fails closed without it
+```
+
+- Unset `TRADINGAGENTS_COLLECT_BACKEND` / `TRADINGAGENTS_EVAL_BACKEND` (or keep
+  `claude`): `codex` there is refused in this mode (it would bypass the
+  hermetic call).
+- Usage lines read `billing: chatgpt-subscription`, `billed_usd: 0`; plan
+  usage limits are not metered — a limit is an ordinary failure.
+- New briefs/pools carry `generator: codex-chatgpt-deep-search`, evals
+  `evaluator: codex-chatgpt:gpt-6.1-terra`.
+- Extra gates in this mode only: ticker briefs must write tape figures as
+  `(YYYY-MM-DD close 123.45, +1.23%) [price tape]` and match the tape; pool
+  nominations must re-score every current non-core member (otherwise the
+  pool carries forward).
+- Collector and evaluator share one model (the independence warning names
+  `gpt-6.1-terra`; expected).
+- The ChatGPT login is re-checked before every codex call; switching codex to
+  an API-key login mid-slot fails the next call (no fallback).
+- Known limit: the calls run on your real codex home, and
+  `--ignore-user-config --ephemeral` may not stop codex from loading a global
+  `AGENTS.md` / `AGENTS.override.md` there. Every call therefore refuses
+  (`SubscriptionExitError`, no process started) while the effective home —
+  `$CODEX_HOME`, else `~/.codex` — contains either name (a symlink counts);
+  an unreadable home fails closed too. The check only tests presence and never
+  touches the files: move such a file out yourself, or point `CODEX_HOME` at a
+  logged-in home without one, before the slot.
+- `CODEX_HOME` (and `HOME`, when `CODEX_HOME` is unset) must be an absolute
+  path as written: a relative path, `~/…` (not expanded) or surrounding
+  whitespace is refused (`SubscriptionExitError`, no process started). An
+  empty `CODEX_HOME` counts as unset (`~/.codex`). E.g.
+  `export CODEX_HOME="$HOME/.codex-alt"` (the shell expands it), not
+  `CODEX_HOME='~/.codex-alt'`.
+- **Direct commands.** The orchestrator (`orchestrator run …`) and
+  `python -m pipeline.run_one` load the repo `.env`, so the routing set there
+  applies to them. Direct component commands — manual backfills and
+  re-evaluations with `pipeline.macro_collector`, `pipeline.ticker_collector`,
+  `pipeline.pool_builder`, `pipeline.evaluator`, `pipeline.analysis_runner`,
+  etc. — do **not** read `.env`. When `TRADINGAGENTS_LLM_ROUTING` is absent
+  from the process but `.env` sets `subscription-exit` (and
+  `TRADINGAGENTS_SKIP_DOTENV` is unset), the collectors, pool builder,
+  evaluator and analysis runner refuse before any work (exit 2; only that one
+  key is read, nothing is imported or printed). A missing `.env` is the
+  ordinary default; one that exists but cannot be read or is not valid
+  UTF-8 makes them refuse too (exit 2, one line, no path or content). For
+  the collectors, pool builder and evaluator, export
+  `TRADINGAGENTS_LLM_ROUTING` to the route you intend, or set
+  `TRADINGAGENTS_SKIP_DOTENV=1` only if the process is meant to ignore
+  `.env`; either only gets past this guard and repairs nothing. For
+  `pipeline.analysis_runner` the only remedy is to repair `.env` (readable,
+  valid UTF-8): exporting the route or the skip would pass this guard only,
+  while its later `tradingagents` import and `run_one` children still load
+  that file. `pipeline.analysis_runner` is
+  not itself a CLI step: it starts `run_one` children and passes them the
+  route it resolved at startup (empty when unset), so a child never switches
+  to a route from `.env` — not even one loaded into the runner itself later
+  (importing `tradingagents` loads `.env`) or one the guard cannot parse.
+  Other commands without the variable keep the default route. In the repo
+  `.env` write the route as an unquoted exact line,
+  `TRADINGAGENTS_LLM_ROUTING=subscription-exit` (no quotes, spaces or
+  `export` prefix), so the guard and `run_one` read it; for direct runs
+  `export` it in the same shell first and check it:
+
+  ```bash
+  export TRADINGAGENTS_LLM_ROUTING=subscription-exit
+  python -c 'from pipeline.llm_routing import subscription_exit_active as a; print("subscription-exit" if a() else "NOT ACTIVE")'
+  ```
+
+  A direct `pipeline.analysis_runner` additionally needs `DEEPSEEK_API_KEY`
+  **exported** in its environment: it checks right after reading its
+  settings, before importing `tradingagents`, so a key in `.env` does not
+  count (exit 1, nothing run or written). Provide it through your usual
+  secret mechanism — never paste the key into docs or history, and do not
+  `source .env` into the shell. The guards inspect only the route and this
+  key; they are no secret boundary — the runner's later `tradingagents`
+  import and its `run_one` children still load other `.env` values
+  (setdefault: exported values win), so nothing guarantees production
+  credentials stay out of the process. Unset the variables (or close the
+  shell) afterwards so later manual commands take the default route again.
+- **Isolated research trials (research only).** Run trials only as the
+  direct component commands above, never with the orchestrator, the
+  scheduled tasks, the execution adapter or any broker command. A separate
+  state directory alone is **not** a safeguard: it hides the production
+  `EXECUTION_HALT` marker, the order/position history and any operator
+  overrides kept in `~/.tradingagents`, and it does not disable trading.
+  Before any trial, in a subshell (so every variable is gone when it exits):
+  export `TRADINGAGENTS_EXECUTION_ENABLED=false` and
+  `TRADINGAGENTS_NOTIFICATIONS_ENABLED=false`, clear the optional upload
+  (`MACRO_BRIEF_S3_URI=`), create a **new** private trial directory under
+  `~/.tradingagents/research/` (never in the repo), and point every data
+  path at fresh absolute paths under it:
+
+  ```bash
+  (
+    set -eu
+    T="$HOME/.tradingagents/research/subexit-$(date -u +%Y%m%dT%H%M%SZ)"
+    case "$T" in /*) ;; *) echo "trial dir must be absolute" >&2; exit 1 ;; esac
+    mkdir -p "$HOME/.tradingagents/research" && mkdir -m 700 "$T"   # fails if it exists
+    export TRADINGAGENTS_EXECUTION_ENABLED=false TRADINGAGENTS_NOTIFICATIONS_ENABLED=false
+    export MACRO_BRIEF_S3_URI=
+    export TRADINGAGENTS_STATE_DIR="$T/state" TRADINGAGENTS_LEDGER_DIR="$T/ledger" \
+           TRADINGAGENTS_POOL_DIR="$T/pools" TRADINGAGENTS_MACRO_BRIEF_DIR="$T/macro" \
+           TRADINGAGENTS_TICKER_BRIEF_DIR="$T/tickers" TRADINGAGENTS_CACHE_DIR="$T/cache" \
+           TRADINGAGENTS_CLAUDE_USAGE_LOG="$T/state/claude_usage.jsonl" \
+           TRADINGAGENTS_OHLCV_FALLBACK_LOG="$T/state/ohlcv_fallback.jsonl" \
+           TRADINGAGENTS_RESULTS_DIR="$T/logs" \
+           TRADINGAGENTS_MEMORY_LOG_PATH="$T/memory/trading_memory.md"
+    # run_one children override the last two per arm; set anyway so nothing
+    # falls back to a production path from .env.
+    export TRADINGAGENTS_LLM_ROUTING=subscription-exit
+    # Only when testing pools: copy the core list, nothing else.
+    # mkdir "$T/pools" && cp ~/.tradingagents/pools/core.us.yaml "$T/pools/"
+    python -m pipeline.macro_collector --session us   # …then the other direct commands
+  )
+  ```
+
+  Copy nothing else in: no broker state, orders/positions files or old
+  ledgers. Do not `source .env` or export broker/notification credentials
+  in that shell (see the caveat above on what `.env` still supplies).
+- Rollback: restore the previous `TRADINGAGENTS_LLM_ROUTING` value (unset for
+  the default, or e.g. `ladder`); nothing else changes.
+
 ## 8. Troubleshooting
 
 **Missed slot.** The watchdog notifies once per session/day when a weekday
@@ -737,7 +874,9 @@ collector falls back to core-only.
 flagged claims. Verdicts are revision-bound (`brief_sha256`): re-collecting a
 brief invalidates its old eval, and re-evaluation happens automatically next
 slot (or manually: `python -m pipeline.evaluator <brief-path>`; `--force` to
-override a hash match).
+override a hash match). Under the subscription-exit experiment, export the
+routing in the shell first (§7f "Direct commands") — the evaluator does not
+read `.env`.
 
 **Subscription quota exhaustion.** Under D20 collection *and* evals burn
 the Claude quota (D19 had moved collection to Codex after Claude's monthly
@@ -755,7 +894,9 @@ slot_time + 1 h. Backfill any gap with
 `python -m pipeline.macro_collector --session <s> --date <d>` (and the
 ticker collector likewise, `--tickers CSV` for a subset). Same-day rewrites
 archive the displaced revision (`archive/<name>.<generated_at>`), so ledger
-hashes keep resolving.
+hashes keep resolving. Under the subscription-exit experiment, export the
+routing in the shell first (§7f "Direct commands") — the collectors do not
+read `.env`.
 
 **Timezone notes.** Slot dates and weekday gates resolve in the **session**
 timezone, never host time: the cn slot for Monday fires Sunday evening
