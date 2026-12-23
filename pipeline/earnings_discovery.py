@@ -837,26 +837,33 @@ def _plain_opener(name: str, flags: int) -> int:
     return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
 
 
-def _holds(path: Path, data: bytes) -> bool | None:
+def _holds(path: Path, data: bytes, on_sync_error: Callable[[], None]) -> bool | None:
     """Whether ``path`` is a regular file of exactly ``data``, synced here since
-    its writer may not have done so; None only when nothing is there (ENOENT).
-    Any other error, a failed sync included, raises."""
+    its writer may not have done so; None only when opening it finds nothing
+    (ENOENT). Any other error raises, a failed sync after ``on_sync_error()``."""
     try:
-        with open(path, "rb", opener=_plain_opener) as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode) or handle.read(len(data) + 1) != data:
-                return False
-            os.fsync(handle.fileno())  # the descriptor just read, not a reopened path
-            return True
+        handle = open(path, "rb", opener=_plain_opener)  # noqa: SIM115 — closed by the with below
     except FileNotFoundError:
         return None
+    with handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode) or handle.read(len(data) + 1) != data:
+            return False
+        try:
+            os.fsync(handle.fileno())  # the descriptor just read, not a reopened path
+        except OSError:
+            on_sync_error()  # recorded here: a failing close would replace this error
+            raise
+        return True
 
 
-def _publish_once(path: Path, data: bytes) -> bool:
+def _publish_once(path: Path, data: bytes, suspect: bool, on_sync_error: Callable[[], None]) -> bool:
     """Create ``path`` with ``data``, never replacing what is there; True only
-    when it was read back as exactly ``data`` and synced."""
-    held = _holds(path, data)
-    if held is not None:
-        return held
+    when it was read back as exactly ``data`` and synced. For a ``suspect`` path
+    only a file linked here counts, whatever an existing one holds."""
+    if not suspect:
+        held = _holds(path, data, on_sync_error)
+        if held is not None:
+            return held
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
@@ -864,12 +871,16 @@ def _publish_once(path: Path, data: bytes) -> bool:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        with contextlib.suppress(FileExistsError):  # another writer won: compared below
+        try:
             os.link(tmp_name, path)  # unlike a rename, fails when the name is taken
+        except FileExistsError:
+            if suspect:
+                return False
+            # another writer won: compared below
     finally:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name)
-    return _holds(path, data) is True
+    return _holds(path, data, on_sync_error) is True
 
 
 def _sync_dir(path: Path) -> None:
@@ -883,7 +894,12 @@ def _sync_dir(path: Path) -> None:
 def _archive(root: Path, symbol: str, row: dict, disclosure: dict) -> bool:
     """Write an aging disclosure once to ``disclosures/<accession>.<symbol>.json``.
     True only when that file holds exactly this record and both it and its
-    directory entries are synced, including for a file that was already there."""
+    directory entries are synced, including for a file that was already there.
+
+    A failed sync of that file puts the accession in ``row["archive_unsynced"]``:
+    Linux may then mark the unwritten pages clean, so a later read and sync of
+    the same file prove nothing. Only a file published here afterwards, once the
+    operator has moved the suspect one aside, clears it."""
     adsh = str(disclosure.get("adsh"))
     if not (_ACCESSION_RE.fullmatch(adsh) and _SYMBOL_RE.fullmatch(symbol)):
         logger.warning("earnings discovery: a disclosure without a safe archive name stays in the pool")
@@ -891,15 +907,24 @@ def _archive(root: Path, symbol: str, row: dict, disclosure: dict) -> bool:
     path = root / "disclosures" / f"{adsh}.{symbol}.json"
     content = _dump({"schema": 1, "symbol": symbol, "cik": row.get("cik"), "name": row.get("name"),
                      "disclosure": disclosure})
+    suspect = adsh in row.get("archive_unsynced", [])
+
+    def mark() -> None:
+        row["archive_unsynced"] = sorted({*row.get("archive_unsynced", []), adsh})
+
     try:
-        if not _publish_once(path, content.encode("utf-8")):
-            logger.warning("earnings discovery: archive %s differs and is not overwritten", path.name)
+        if not _publish_once(path, content.encode("utf-8"), suspect, mark):
+            logger.warning("earnings discovery: archive %s %s", path.name,
+                           "failed a sync earlier and is not trusted: move it aside (specs/earnings-discovery.md)"
+                           if suspect else "differs and is not overwritten")
             return False
         _sync_dir(path.parent)
         _sync_dir(root)  # disclosures/ itself may be new
     except (OSError, ValueError) as exc:
         logger.warning("earnings discovery: archive %s failed (%s)", path.name, type(exc).__name__)
         return False
+    if suspect:
+        row["archive_unsynced"].remove(adsh)
     return True
 
 
@@ -1131,11 +1156,15 @@ _SOURCES = ("calendar", "sec", "briefs", "prices", "pool")
 
 
 def _read_snapshot(path: Path, slot_date: date) -> dict | None:
-    """The day's recorded snapshot; None only when there is none (ENOENT).
-    Raises when it cannot be read or is malformed: it can then be neither
-    compared nor named in the archive."""
+    """The day's recorded snapshot; None only when opening it finds none
+    (ENOENT). Raises when it cannot be read or is malformed: it can then be
+    neither compared nor named in the archive."""
     try:
-        with open(path, encoding="utf-8", opener=_plain_opener) as handle:
+        try:
+            handle = open(path, encoding="utf-8", opener=_plain_opener)  # noqa: SIM115 — closed by the with below
+        except FileNotFoundError:
+            return None
+        with handle:
             record = json.load(handle)
         coverage = record.get("coverage") if isinstance(record, dict) else None
         if not (isinstance(coverage, dict)
@@ -1149,8 +1178,6 @@ def _read_snapshot(path: Path, slot_date: date) -> dict | None:
         # A real instant, not just its shape. Newer fromisoformat() takes 24:00:00; strptime never does.
         datetime.strptime(record["observed_at"], "%Y-%m-%dT%H:%M:%SZ")
         return record
-    except FileNotFoundError:
-        return None
     except (OSError, ValueError) as exc:
         logger.warning("earnings discovery: snapshot %s unreadable (%s) — it and its report are left as they are",
                        path.name, type(exc).__name__)
@@ -1198,10 +1225,13 @@ def _run_locked(root: Path, brief_dir: Path, pool_dir: Path, slot_date: date, no
     except OSError as exc:  # there may be a report: no placeholder over it
         logger.warning("earnings discovery: report not checked (%s)", type(exc).__name__)
     try:
-        state = _read_json(root / "pool.json")
-        pool, done, sics = state["candidates"], state["sec_days"], state["sics"]
+        stored = open(root / "pool.json", encoding="utf-8")  # noqa: SIM115 — closed by the with below
     except FileNotFoundError:
         pool, done, sics = {}, {}, {}
+    else:
+        with stored:
+            state = json.load(stored)
+        pool, done, sics = state["candidates"], state["sec_days"], state["sics"]
 
     leads, calendar = fetch_calendar(slot_date)
     disclosures: list[dict] = []
@@ -1228,6 +1258,9 @@ def _run_locked(root: Path, brief_dir: Path, pool_dir: Path, slot_date: date, no
                      calendar["status"] == "ok")
     calendar["unmapped"] = unmapped
     _prune(root, pool, _retained_since(slot_date))
+    state = {"schema": 1, "candidates": pool, "sec_days": done, "sics": sics}
+    if any(row.get("archive_unsynced") for row in pool.values()):
+        atomic_write(root / "pool.json", _dump(state))  # the kernel may not report that error again
     # Bars first: liquidity orders the acceptance lookups, and the follow-up
     # needs the times they find.
     spy, found, price = read_prices(pool, slot_date, now) if prices else ({}, {}, {"status": "skipped"})
@@ -1244,7 +1277,7 @@ def _run_locked(root: Path, brief_dir: Path, pool_dir: Path, slot_date: date, no
     snapshot = {"schema": 1, "slot_date": slot_date.isoformat(), "observed_at": observed,
                 "coverage": coverage, "candidates": candidates}
 
-    atomic_write(root / "pool.json", _dump({"schema": 1, "candidates": pool, "sec_days": done, "sics": sics}))
+    atomic_write(root / "pool.json", _dump(state))
     path = root / "snapshots" / f"{slot_date.isoformat()}.json"
     previous = _read_snapshot(path, slot_date)
     worse = _worse(coverage, previous)

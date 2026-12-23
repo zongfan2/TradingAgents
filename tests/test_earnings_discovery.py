@@ -772,17 +772,21 @@ def test_a_transient_stat_error_never_replaces_a_different_archive(tmp_path, mon
     assert os.listdir(path.parent) == [path.name]
 
 
-@pytest.mark.parametrize("call", ["open", "fstat"])
+@pytest.mark.parametrize("call,code,error", [
+    ("open", errno.EIO, "OSError"), ("fstat", errno.EIO, "OSError"),
+    ("fstat", errno.ENOENT, "FileNotFoundError"),  # once open, the file is not absent
+])
 @pytest.mark.parametrize("same", [True, False])
-def test_an_unreadable_archive_fails_closed(tmp_path, monkeypatch, call, same):
+def test_an_unreadable_archive_fails_closed(tmp_path, monkeypatch, caplog, call, code, error, same):
     pool, path, data = aged(tmp_path)
     before = data if same else b"another record\n"
     path.write_bytes(before)
 
     with monkeypatch.context() as patch:
-        patch.setattr(os, call, failing(errno.EIO, os.open, path) if call == "open" else failing(errno.EIO))
+        patch.setattr(os, call, failing(code, os.open, path) if call == "open" else failing(code))
         ed._prune(tmp_path, pool, "2026-10-01")
     assert kept(pool) and path.read_bytes() == before and os.listdir(path.parent) == [path.name]
+    assert f"archive {path.name} failed ({error})" in caplog.text and "archive_unsynced" not in pool["APP"]
 
     ed._prune(tmp_path, pool, "2026-10-01")  # readable again
     assert (pool == {}) is same and path.read_bytes() == before
@@ -939,10 +943,12 @@ def test_a_failed_directory_sync_keeps_the_pool_until_a_replay_succeeds(tmp_path
 
 
 @pytest.mark.parametrize("state", ["fresh", "present", "raced"])
-def test_a_matching_archive_is_synced_before_the_pool_lets_go(tmp_path, monkeypatch, caplog, state):
-    """An equal file from a restore or another writer may never have been synced."""
+def test_an_archive_that_failed_a_sync_is_only_released_by_a_new_file(tmp_path, monkeypatch, caplog, state):
+    """After a failed writeback the same file can read back and sync from the
+    page cache while the disk is wrong."""
     pool, path, data = aged(tmp_path)
-    fsync, link, failures, synced, fds = os.fsync, os.link, [errno.EIO] * 2, [], []
+    fsync, link, failures, synced, fds = os.fsync, os.link, [errno.EIO], [], []
+    winners = [data] if state == "raced" else []
 
     def sync(fd):
         fds.append(fd)
@@ -961,32 +967,105 @@ def test_a_matching_archive_is_synced_before_the_pool_lets_go(tmp_path, monkeypa
         fsync(fd)
 
     def late(source, target, **kwargs):
-        path.write_bytes(data)
+        if winners:
+            path.write_bytes(winners.pop())
         return link(source, target, **kwargs)
 
     if state == "present":
         path.write_bytes(data)
-    elif state == "raced":
-        monkeypatch.setattr(os, "link", late)
+    monkeypatch.setattr(os, "link", late)
     monkeypatch.setattr(os, "fsync", sync)
 
-    inodes = set()
-    for expected in (["archive"] if state == "present" else ["temporary", "archive"], ["archive"]):
+    ed._prune(tmp_path, pool, "2026-10-01")
+    assert kept(pool) and pool["APP"]["archive_unsynced"] == [accession(1)] and failures == []
+    assert synced == (["archive"] if state == "present" else ["temporary", "archive"])
+    assert f"archive {path.name} failed (OSError)" in caplog.text
+    suspect = path.stat().st_ino
+
+    for _attempt in range(2):  # every sync would succeed now
+        pool = json.loads(ed._dump(pool))  # as the next run reads it
         synced.clear()
         caplog.clear()
         ed._prune(tmp_path, pool, "2026-10-01")
-        assert kept(pool) and path.read_bytes() == data and os.listdir(path.parent) == [path.name]
-        assert synced == expected and f"archive {path.name} failed (OSError)" in caplog.text
-        inodes.add(path.stat().st_ino)
+        assert kept(pool) and pool["APP"]["archive_unsynced"] == [accession(1)]
+        assert "archive" not in synced and "move it aside" in caplog.text
+        assert path.stat().st_ino == suspect and path.read_bytes() == data
+        assert os.listdir(path.parent) == [path.name]
 
+    aside = tmp_path / "suspect.json"
+    path.rename(aside)
+    winners.append(data)  # an equal file of another writer is no proof here
+    ed._prune(tmp_path, pool, "2026-10-01")
+    assert winners == [] and kept(pool) and pool["APP"]["archive_unsynced"] == [accession(1)]
+
+    path.unlink()
     synced.clear()
     ed._prune(tmp_path, pool, "2026-10-01")
 
-    assert failures == [] and pool == {} and synced == ["archive", "disclosures", "root"]
-    assert path.read_bytes() == data and inodes == {path.stat().st_ino}  # never replaced
+    assert pool == {} and synced == ["temporary", "archive", "disclosures", "root"]
+    assert path.read_bytes() == aside.read_bytes() == data and aside.stat().st_ino == suspect
     for fd in set(fds):
         with pytest.raises(OSError):  # closed on failure and success alike
             os.fstat(fd)
+
+
+def test_a_repair_whose_directory_sync_fails_needs_the_operator_again(tmp_path, monkeypatch):
+    pool, path, data = aged(tmp_path)
+    pool["APP"]["archive_unsynced"] = [accession(1)]  # and the suspect was moved aside
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ed, "_sync_dir", failing(errno.EIO, ed._sync_dir, tmp_path))
+        ed._prune(tmp_path, pool, "2026-10-01")
+    ed._prune(tmp_path, pool, "2026-10-01")
+    assert kept(pool) and pool["APP"]["archive_unsynced"] == [accession(1)] and path.read_bytes() == data
+
+    path.rename(tmp_path / "suspect.json")
+    ed._prune(tmp_path, pool, "2026-10-01")
+    assert pool == {} and path.read_bytes() == data
+
+
+def test_a_failed_archive_sync_is_remembered_across_runs(tmp_path, monkeypatch):
+    """Saved before the later reads, one of which kills the first run here; the
+    issuer's other filing is archived as usual."""
+    root = ed.root_dir(tmp_path / "state")
+    pool, path, data = aged(root)
+    pool["APP"]["disclosures"].append({"adsh": accession(2), "file_date": "2026-09-01"})
+    stored = root / "pool.json"
+    stored.write_text(json.dumps({"candidates": pool, "sec_days": {}, "sics": {}}), encoding="utf-8")
+    path.write_bytes(data)
+    fsync = os.fsync
+
+    def sync(fd):
+        if os.path.samestat(os.fstat(fd), os.stat(path)):
+            raise OSError(errno.EIO, "sync failed")
+        fsync(fd)
+
+    def candidates():
+        return json.loads(stored.read_text(encoding="utf-8"))["candidates"]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", sync)
+        patch.setattr(ed, "trading_pool", failing(errno.EIO))
+        with pytest.raises(OSError):
+            run(tmp_path)
+    for _attempt in range(2):
+        assert kept(candidates()) and candidates()["APP"]["archive_unsynced"] == [accession(1)]
+        assert (path.parent / f"{accession(2)}.APP.json").exists() and path.read_bytes() == data
+        run(tmp_path)
+
+    path.rename(root / "suspect.json")
+    run(tmp_path)
+    assert candidates() == {} and path.read_bytes() == data
+
+
+def test_a_healthy_matching_archive_is_synced_and_released_at_once(tmp_path):
+    pool, path, data = aged(tmp_path)
+    path.write_bytes(data)
+    inode = path.stat().st_ino
+
+    ed._prune(tmp_path, pool, "2026-10-01")
+
+    assert pool == {} and path.stat().st_ino == inode and path.read_bytes() == data
 
 
 @pytest.mark.parametrize("raced", [False, True])
@@ -1203,6 +1282,27 @@ def test_a_snapshot_read_error_stops_the_run_and_a_retry_archives_it(tmp_path, m
 
     changed(tmp_path, now=NOW + timedelta(hours=2))
     assert (path.parent / "archive" / f"{ARCHIVED}.json").read_bytes() == before[0] != path.read_bytes()
+
+
+@pytest.mark.parametrize("name", ["snapshots/2026-11-05.json", "pool.json"])
+def test_a_file_that_vanishes_after_it_was_opened_is_not_absent(tmp_path, monkeypatch, name):
+    path, report = recorded(tmp_path)
+    root = path.parent.parent
+    target, load = root / name, json.load
+    before = path.read_bytes(), report.read_bytes(), target.read_bytes()
+
+    def gone(handle, **kwargs):
+        if str(getattr(handle, "name", "")) == str(target):
+            raise FileNotFoundError(errno.ENOENT, "stale handle")
+        return load(handle, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(json, "load", gone)
+        with pytest.raises(FileNotFoundError):  # a worse run: taken as the first, it would replace the record
+            run(tmp_path, get=sec_get(fail_days={"2026-11-04"}), now=NOW + timedelta(hours=1))
+
+    assert (path.read_bytes(), report.read_bytes(), target.read_bytes()) == before  # target: the one unread
+    assert os.listdir(path.parent) == [path.name]
 
 
 @pytest.mark.parametrize("damage", [

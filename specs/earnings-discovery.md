@@ -168,7 +168,7 @@ archived first, other filings by the same issuer included: issuer CIK and name,
 accession, filing date and link, first observation, acceptance time if found,
 and the follow-up as last computed. An archive file is never overwritten: it is
 published by hard-linking a synced temporary file, which fails if the name is
-taken. Only "no such file" counts as absent. The disclosure leaves the pool only
+taken. Only "no such file" on opening it counts as absent. The disclosure leaves the pool only
 once the path reads back as a regular file (not a symlink) with exactly the
 record's bytes, whoever wrote it, that file has been synced through the same
 descriptor that read it (a restored file or another writer's may never have
@@ -177,6 +177,28 @@ that differs or is not regular is not synced. Otherwise (it differs or is
 unreadable, the write or any sync fails, or the filesystem has no hard links) it
 stays in `pool.json` with a warning and is retried, without widening the price
 read.
+
+*Failed file sync.* After a failed writeback Linux filesystems may mark the
+pages clean while they still hold the unwritten bytes
+([Rebello et al., USENIX ATC 2020](https://www.usenix.org/conference/atc20/presentation/rebello)),
+so a later read and sync of that file can succeed though the disk is wrong. When
+the sync of the archive file itself fails, whoever wrote the file, its accession
+is therefore added to the candidate's `archive_unsynced` list in `pool.json`
+(optional; absent means none), which is saved before the run's price reads.
+While it is listed nothing already at the path is accepted: each run warns, and
+the disclosure leaves the pool, and the accession the list, only when the run
+publishes a new synced file there itself and every later sync succeeds. Other
+failures (open, stat, read, temporary file, directory sync) are retried
+automatically as before. To recover, fix the disk, then move the file aside
+under the writer lock, keeping it as evidence, and let the next run republish:
+
+    cd <state_dir>/earnings_discovery
+    flock -n .lock mv -n disclosures/<accession>.<symbol>.json disclosures/<accession>.<symbol>.json.suspect
+
+Do not copy it back or edit the list. If the republishing run fails or dies
+after creating the new file (a directory sync error, for example), that file is
+not accepted either: move it aside the same way, under another name.
+
 While it waits its record is frozen: once a filing is more than 35 days old no
 follow-up is computed for it, even when its issuer is priced for another filing,
 a lead or a mention, so every retry offers the bytes first published. A filing
@@ -188,14 +210,15 @@ All writes are atomic and under a non-blocking lock. A rerun that read any of
 calendar, SEC, briefs, prices or the trading pool worse than the date's recorded
 snapshot keeps that snapshot and its report; `pool.json` still keeps what the
 rerun did see, and the next day's run shows it. An unreadable `pool.json` stops
-the run and is left as it is.
+the run and is left as it is; only "no such file" on opening it starts an empty
+pool.
 
 A changed rerun first hard-links the day's snapshot to
 `snapshots/archive/<date>.<observed_at>.json` (`.2`, `.3`, ... when another
 revision has that name) and syncs `archive/` and `snapshots/`; only then does
 the new snapshot atomically replace it. If any step fails the run stops with the
 earlier snapshot and report in place, and a retry uses the same link again. Only
-"no such file" counts as no snapshot: one that is unreadable or malformed stops
+"no such file" on opening it counts as no snapshot: one that is unreadable or malformed stops
 the run after `pool.json` is written and is left, with its report, as it is.
 Only the fields needed to name and compare snapshots are checked: the file is a
 JSON object; `schema` is the integer 1, the only version this writer stores;
@@ -265,3 +288,10 @@ tests use fixtures):
   alias list.
 - Sector peers exist only for companies whose SIC has been seen in an 8-K.
 - The calendar is Yahoo's and is unverified.
+- `archive_unsynced` covers only a sync error this code saw and then saved. A
+  writeback error reported to another process or never reported, or one whose
+  `pool.json` update was itself lost (a crash or a failing disk), leaves a file
+  that a later run may accept from the page cache. Verify an archive restored
+  from elsewhere against its source, on disk and not from cache, before putting
+  it in `disclosures/`. The price of the rule is that one failed sync, even a
+  harmless one, needs an operator.
