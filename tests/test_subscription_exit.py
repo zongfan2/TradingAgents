@@ -493,7 +493,7 @@ def test_main_preflights_the_deepseek_key_before_resolvers_load_dotenv(
     satisfy the check; nothing is built, spawned or written."""
     from pipeline import analysis_runner
 
-    secret = "sk-ds-from-dotenv-must-never-print"
+    secret = "TEST_DEEPSEEK_FROM_DOTENV_MUST_NEVER_PRINT"
     monkeypatch.setenv(analysis_runner.LLM_ROUTING_ENV, SUBSCRIPTION_EXIT)
     if exported_key is None:
         monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)

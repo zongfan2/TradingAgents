@@ -22,7 +22,7 @@ from pipeline import (
 from pipeline.llm_routing import DEEPSEEK, LLM_ROUTING_ENV, SUBSCRIPTION_EXIT
 from tests.test_analysis_runner import make_config
 
-FAKE_SECRET = "sk-ant-must-never-print"
+FAKE_SECRET = "TEST_ANTHROPIC_MUST_NEVER_PRINT"
 
 
 def write_dotenv(path, routing=SUBSCRIPTION_EXIT):
