@@ -605,6 +605,138 @@ def test_the_newest_live_order_and_a_newer_dry_order_beat_older_notes(tmp_path):
         assert entry["stages"]["execute"]["provenance"] == "reconstructed"
 
 
+DRY = {"kind": "submitted", "dry_run": True, "status": None}
+STALE = {"kind": "skip", "reason": "stale-quote"}
+RISK = {"kind": "skip", "reason": "total-risk"}
+REJECTED = {"kind": "submitted", "status": "rejected"}
+
+
+def emit_for_row(config, row, **fields):
+    """The event the adapter writes for an order row given as above."""
+    if row["kind"] == "skip":
+        emit_execute(config, "AAA", "excluded", row["reason"], dry_run=False, **fields)
+    else:
+        emit_execute(config, "AAA", "passed", "submitted", dry_run=True, **fields)
+
+
+def aaa_execute(config):
+    snap = json.loads(funnel.write_snapshot(config, "us", DAY).read_text(encoding="utf-8"))
+    entry = ticker_map(snap)["AAA"]
+    return entry["final"], entry["stages"]["execute"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("paired", [False, True])
+@pytest.mark.parametrize("stale_row", [True, False])
+@pytest.mark.parametrize("stale, newer, final, code", [
+    (STALE, DRY, "order-dry", "submitted"),
+    (DRY, RISK, "excluded", "total-risk"),
+    (DRY, REJECTED, "excluded", "rejected"),
+])
+def test_a_newer_ledger_result_beats_a_superseded_attempts_event(
+    tmp_path, stale, newer, final, code, stale_row, paired
+):
+    """Review of 0eea4eb: attempt 2's order row lost its event."""
+    config = make_config(tmp_path)
+    write_decision(config, ticker="AAA", date_iso=D, plan=BUY_PLAN)
+    if stale_row:
+        write_order(config, "AAA", **stale)
+    emit_for_row(config, stale)
+    write_decision(config, ticker="AAA", n=2, date_iso=D, plan=BUY_PLAN)
+    emit_execute(config, "AAA", "info", "superseded", at="14:00:00")
+    write_order(config, "AAA", attempt=2, written_at=f"{D}T14:00:00Z", **newer)
+    if paired:  # the same submit run goes on to the feeds arm
+        write_decision(config, ticker="AAA", arm="feeds", date_iso=D, plan=None, decision="HOLD")
+        emit_execute(config, "AAA", "excluded", "feeds-arm", arm="feeds", at="14:00:05")
+    got, execute = aaa_execute(config)
+    assert (got, execute["code"], execute["provenance"]) == (final, code, "reconstructed")
+    assert execute["details"]["run_id"] == f"{D}-us-AAA-brief-2"
+    codes = [e["code"] for e in execute["events"]]
+    # The recorded deciding run comes first, then the ledger trail.
+    assert codes[0] == ("feeds-arm" if paired else stale.get("reason", "submitted"))
+    assert code in codes[1:]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("later_hold", [False, True])
+@pytest.mark.parametrize("at", ["14:00:00", "13:45:00"])  # later, or a tie in ledger order
+@pytest.mark.parametrize("first, second, final, code", [
+    (DRY, RISK, "excluded", "total-risk"),
+    (STALE, DRY, "order-dry", "submitted"),
+])
+def test_a_later_ledger_result_of_the_same_run_beats_its_event(
+    tmp_path, first, second, final, code, at, later_hold
+):
+    config = make_config(tmp_path)
+    write_decision(config, ticker="AAA", date_iso=D, plan=BUY_PLAN)
+    write_order(config, "AAA", **first)
+    emit_for_row(config, first)
+    write_order(config, "AAA", written_at=f"{D}T{at}Z", **second)
+    if later_hold:  # attempt 2 left no execute trace
+        write_decision(config, ticker="AAA", n=2, date_iso=D, plan=None, decision="HOLD")
+    got, execute = aaa_execute(config)
+    assert (got, execute["code"], execute["provenance"]) == (final, code, "reconstructed")
+    assert execute["details"]["run_id"] == f"{D}-us-AAA-brief-1"
+    codes = [e["code"] for e in execute["events"]]
+    assert codes[0] == first.get("reason", "submitted")
+    assert codes.count(code) == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("attempt", [1, 2])
+@pytest.mark.parametrize("at", ["14:00:00", "13:45:00"])  # newer event, or an undecidable tie
+def test_a_ledger_result_not_known_to_be_newer_only_joins_the_trail(tmp_path, attempt, at):
+    """The recorded skip's own row is lost, the dry row's event too."""
+    config = make_config(tmp_path)
+    for n in (1, 2):
+        write_decision(config, ticker="AAA", n=n, date_iso=D, plan=BUY_PLAN)
+    write_order(config, "AAA", attempt=2, **DRY)
+    emit_for_row(config, STALE, attempt=attempt, at=at)
+    got, execute = aaa_execute(config)
+    assert (got, execute["code"], execute["provenance"]) == ("excluded", "stale-quote", "recorded")
+    assert [e["code"] for e in execute["events"]] == ["stale-quote", "submitted"]
+    assert execute["events"][1]["details"]["run_id"] == f"{D}-us-AAA-brief-2"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("later", ["hold", "intent", "nothing"])
+def test_an_attempt_without_a_ledger_result_replaces_nothing(tmp_path, later):
+    config = make_config(tmp_path)
+    write_decision(config, ticker="AAA", date_iso=D, plan=BUY_PLAN)
+    write_order(config, "AAA", **DRY)
+    emit_for_row(config, DRY)
+    if later == "hold":
+        write_decision(config, ticker="AAA", n=2, date_iso=D, plan=None, decision="HOLD")
+    else:
+        write_decision(config, ticker="AAA", n=2, date_iso=D, plan=BUY_PLAN)
+    if later == "intent":
+        write_order(config, "AAA", "intent", attempt=2, written_at=f"{D}T14:00:00Z")
+    got, execute = aaa_execute(config)
+    assert (got, execute["provenance"]) == ("order-dry", "recorded")
+    assert [e["code"] for e in execute["events"]] == ["submitted"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("row, final, outcome, code", [
+    (DRY, "order-dry", "passed", "submitted"), (RISK, "excluded", "excluded", "total-risk"),
+])
+def test_a_fully_recorded_paired_slot_stays_recorded(tmp_path, row, final, outcome, code):
+    config = make_config(tmp_path)
+    write_decision(config, ticker="AAA", date_iso=D, plan=BUY_PLAN)
+    write_decision(config, ticker="AAA", arm="feeds", date_iso=D, plan=None, decision="HOLD")
+    write_order(config, "AAA", **row)
+    # One submit run writes both; the clock ticked between the row and its event.
+    clock = datetime(2026, 10, 23, 13, 45, 1, tzinfo=timezone.utc)
+    events = FunnelEvents(config.state_dir, "us", DAY, "execution_adapter", clock=lambda: clock)
+    events.emit("execute", "AAA", outcome, code, code, run_id=f"{D}-us-AAA-brief-1",
+                arm="brief", dry_run=row.get("dry_run", False))
+    events.emit("execute", "AAA", "excluded", "feeds-arm", "feeds-arm",
+                run_id=f"{D}-us-AAA-feeds-1", arm="feeds")
+    got, execute = aaa_execute(config)
+    assert (got, execute["code"], execute["provenance"]) == (final, code, "recorded")
+    assert [e["code"] for e in execute["events"]] == [code, "feeds-arm"]
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("row", [
     {"dry_run": None}, {"dry_run": "false"}, {"dry_run": 0},

@@ -126,7 +126,9 @@ stage is `unknown` exactly when its `code` is null.
   at execute by `non_candidate_reason` already), `unknown`
   (no stop, no order — e.g. a core ticker without a decision row).
 - Per (stage, ticker) a **recorded** R1 result (reduced by
-  `current_outcomes`) wins; otherwise the stage is **reconstructed** from
+  `current_outcomes`) wins (exceptions for `execute`: "Live orders stand",
+  "A newer ledger result …" and `manual-shadowed` below); otherwise the
+  stage is **reconstructed** from
   files by a rule the component applies deterministically, or **unknown**
   with `code: null` — a code is never invented. Reconstruction rules:
   nominate — nomination cache (wrong session by `session_for_ticker`, a
@@ -204,6 +206,25 @@ stage is `unknown` exactly when its `code` is null.
   event without a boolean `dry_run` is never an order, live or dry. Likewise
   a recorded `superseded` note alone never hides what the ledger shows for
   the brief arm's current scheduled attempt.
+- **A newer ledger result with a lost event decides** (us, no live order for
+  the ticker): the last deciding order row (dry submission, skip other than
+  `dedupe`, rejection) of the brief arm's current scheduled attempt — else of
+  the attempt whose event was chosen — replaces the recorded result when it
+  is newer than every recorded `passed`/`excluded` execute event of the
+  ticker. Another arm's exclusion (`feeds-arm`) is not compared: it says
+  nothing about the brief arm. The stage is then `reconstructed`, and
+  `events` holds the deciding run's recorded events followed by the ledger
+  trail. A HOLD or an `intent` row is no such result; without a deciding row
+  the recorded result stands.
+  "Newer" is a later `written_at` (the adapter writes a row, then its event).
+  Times have one-second resolution, so in a tie the row must follow, in
+  ledger order, a row of that same second which the event matches (`run_id`,
+  `code`, no differing detail). Otherwise the order is not certain and the
+  recorded result stands; a considered row that no event records is then
+  added after the recorded `events`. Limits: a tie with an event whose own
+  row is lost or was written in an earlier second, and a clock set back
+  between two submit runs, both keep the recorded result; a superseded
+  attempt's row is considered only when its own event was chosen.
 - **Recovered orders belong to the attempt that placed them.** The adapter's
   crash recovery finds a dangling intent by `client_order_id`, which all
   attempts of a ticker share, and writes the `recovered-intent` row and its

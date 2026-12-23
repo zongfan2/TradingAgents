@@ -11,7 +11,8 @@ Every stage of every ticker carries a ``provenance``:
 
 - ``recorded`` — from R1 events, reduced by
   :func:`pipeline.funnel_events.current_outcomes` (the supersession rule),
-  except that a live order in the ledger stands even when its event is lost;
+  except that a live order in the ledger stands even when its event is lost,
+  and a newer ledger result without an event replaces an older recorded one;
 - ``reconstructed`` — derived from files by a rule the component itself
   applies deterministically (a watch member is never collected, an
   opportunity brief below the trigger threshold is not evaluated unless the
@@ -371,6 +372,9 @@ class _Slot:
         #: and the live submissions per ticker (superseded attempts included).
         self.order_entries: dict[str, list[Entry]] = {}
         self.live_orders: dict[str, list[Entry]] = {}
+        #: Per ticker: every passed/excluded order entry with its write time,
+        #: in ledger order.
+        self.deciding_rows: dict[str, list[tuple[datetime, Entry]]] = {}
         #: Per ticker: scheduled attempts that recovered an order they did not
         #: place, and the ``id()`` of the events that recorded a recovery.
         self.recovery_notes: dict[str, list[Entry]] = {}
@@ -470,7 +474,7 @@ class _Slot:
                     self.recovery_events.add(id(item))
                 row = {
                     **(intent or {}), **{k: v for k, v in details.items() if v is not None},
-                    "kind": "submitted",
+                    "kind": "submitted", "written_at": item["written_at"],
                 }
                 if item.get("code") == "rejected":
                     row["broker_status"] = "rejected"
@@ -581,6 +585,10 @@ class _Slot:
             return
         entry["details"].update(details)
         self.order_entries.setdefault(record.run_id, []).append(entry)
+        if entry["outcome"] != "info":
+            self.deciding_rows.setdefault(record.ticker, []).append(
+                (_instant(row["written_at"]), entry)
+            )
         if is_live_submission(entry):
             self.live_orders.setdefault(record.ticker, []).append(entry)
 
@@ -1031,8 +1039,9 @@ class _Slot:
 
     def _execute_entry(self, ticker: str, result: dict) -> Entry:
         """The recorded execute result, unless the ledger shows more: events
-        are best-effort, so a live order's event may be missing and a lone
-        ``superseded`` note may hide the current attempt's own result."""
+        are best-effort, so a live order's event may be missing, a newer
+        ledger result may have none, and a lone ``superseded`` note may hide
+        the current attempt's own result."""
         entry = _recorded_entry(result)
         rebuilt = self.stages["execute"].get(ticker)
         if rebuilt is None:
@@ -1052,6 +1061,13 @@ class _Slot:
                     "events": [*entry["events"], _compact(rebuilt)],
                 }
         else:
+            newer, unrecorded = self._ledger_result(ticker, result, rebuilt)
+            if newer is not None:
+                trail = rebuilt["events"]
+                if _compact(newer) not in trail:  # a superseded attempt's row
+                    trail = [_compact(newer), *trail]
+                return {**newer, "events": entry["events"] + trail}
+            entry = {**entry, "events": entry["events"] + [_compact(r) for r in unrecorded]}
             recorded = not (
                 event.get("code") == "superseded"
                 and (rebuilt["outcome"] != "info" or "origin_run_id" in rebuilt["details"])
@@ -1061,6 +1077,45 @@ class _Slot:
             notes = [_compact(note) for note in self.recovery_notes.get(ticker, ())]
             return {**entry, "events": entry["events"] + notes}
         return {**rebuilt, "events": entry["events"] + rebuilt["events"]}
+
+    def _ledger_result(
+        self, ticker: str, result: dict, rebuilt: Entry
+    ) -> tuple[Entry | None, list[Entry]]:
+        """The ledger result (never a live order: those are handled before)
+        that is newer than every recorded decision, if any; else the ledger
+        results no event records, which only join the trail.
+
+        Looked at are the last deciding row of the current attempt, then that
+        of the attempt whose event was chosen. Another arm's exclusion says
+        nothing about the brief arm, so it is not compared."""
+        event = result["event"]
+        if self.session != "us" or is_live_submission(event):
+            return None, []
+        decisions = [
+            e for e in (*result["events"], *result["notes"])
+            if e.get("outcome") != "info" and not (
+                e.get("outcome") == "excluded" and self._bound(e)
+                and self.scheduled[e["details"]["run_id"]].arm != "brief"
+            )
+        ]
+        run_ids = [rebuilt["details"].get("run_id")]
+        if event.get("outcome") != "info":
+            run_ids.append((event.get("details") or {}).get("run_id"))
+        rows = self.deciding_rows.get(ticker, [])
+        unrecorded: list[Entry] = []
+        for run_id in dict.fromkeys(run_ids):
+            last = max(
+                (n for n, (_, row) in enumerate(rows) if row["details"]["run_id"] == run_id),
+                default=None,
+            )
+            if last is None:
+                continue
+            at, row = rows[last]
+            if all(_row_follows(rows, last, e) for e in decisions):
+                return row, []
+            if not any(_records(e, row) and _instant(e["written_at"]) >= at for e in decisions):
+                unrecorded.append(row)
+        return None, unrecorded
 
     def _same_order(self, ticker: str, event: dict, order: dict) -> bool:
         """The event's order is the ledger's: same run_id and
@@ -1215,6 +1270,34 @@ def _names_order(event: dict, order: dict) -> bool:
         return ids[0] == ids[1]
     kinds = event.get("order_kind"), order.get("order_kind")
     return _replaced_close(ids[1]) is None and (None in kinds or kinds[0] == kinds[1])
+
+
+def _records(event: dict, row: Entry) -> bool:
+    """Whether an execute event can be the one written for this order row:
+    same run_id and code, and no detail both carry differs."""
+    details = event.get("details") or {}
+    return (
+        event.get("code") == row["code"]
+        and details.get("run_id") == row["details"]["run_id"]
+        and all(
+            value is None or details.get(key) in (None, value)
+            for key, value in row["details"].items()
+        )
+    )
+
+
+def _row_follows(rows: Sequence[tuple[datetime, Entry]], n: int, event: dict) -> bool:
+    """Whether order row ``n`` is certainly newer than the event. The adapter
+    writes a row, then its event, so a later row has a later time. Times have
+    one-second resolution: in a tie only the ledger order against the event's
+    own row of that second tells; without one it is not certain."""
+    at, row = rows[n]
+    when = _instant(event["written_at"])
+    if at != when:
+        return at > when
+    return not _records(event, row) and any(
+        t == when and _records(event, earlier) for t, earlier in rows[:n]
+    )
 
 
 def _recovery_note(row: dict, record: DecisionRecord, origin: DecisionRecord | None) -> Entry:
