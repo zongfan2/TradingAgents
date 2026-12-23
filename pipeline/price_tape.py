@@ -45,6 +45,20 @@ Fetch = Callable[[str], Sequence[Bar]]
 #: How a brief cites a figure taken from the tape (no URL: the data itself).
 TAPE_CITATION = "[price tape]"
 
+#: The one machine-checkable form of a figure taken from the tape (P4):
+#: ``(2026-12-18 close 92.32, -1.23%) [price tape]`` — the change is optional.
+TAPE_CLAIM_FORMAT = "(YYYY-MM-DD close 123.45, +1.23%) [price tape]"
+
+#: The writer tape block's citation sentence: the default (loose) form, and
+#: the strict P4 form that replaces it under subscription-exit — never both.
+WRITER_CITATION_RULE = (
+    f"Cite a close or move taken from this tape as {TAPE_CITATION} — a valid citation without a URL."
+)
+STRICT_WRITER_CITATION_RULE = (
+    f"Write a close or move taken from this tape exactly as {TAPE_CLAIM_FORMAT} — a valid "
+    f"citation without a URL, checked against this tape; {TAPE_CITATION} appears nowhere else."
+)
+
 UNAVAILABLE = (
     "Price tape unavailable (market data could not be read). Verify any close or "
     "daily move you state against a primary source and cite its URL."
@@ -99,11 +113,14 @@ def tape_rows(bars: Sequence[Bar], as_of: date, sessions: int = TAPE_SESSIONS) -
     return rows[-sessions:]
 
 
-def render_tape(ticker: str, as_of: date, fetch: Fetch | None = None, *, for_writer: bool = True) -> str:
+def render_tape(ticker: str, as_of: date, fetch: Fetch | None = None, *, for_writer: bool = True,
+                strict_claims: bool = False) -> str:
     """The tape block for a prompt: a table of closes and daily moves and the
     big recent moves called out. ``for_writer`` (the collector) adds the
     writer's rules; the evaluator (``for_writer=False``) gets the facts only
-    and states its own rules. :data:`UNAVAILABLE` on any failure."""
+    and states its own rules. ``strict_claims`` (subscription-exit, P4)
+    swaps the writer's citation sentence for the strict claim format.
+    :data:`UNAVAILABLE` on any failure."""
     try:
         bars = (fetch or fetch_daily_closes)(ticker)
         rows = tape_rows(bars, as_of)
@@ -141,8 +158,8 @@ def render_tape(ticker: str, as_of: date, fetch: Fetch | None = None, *, for_wri
     if for_writer:
         lines.append(
             "These closes and moves are verified: never contradict them, and do not spend "
-            "searches on past closes or daily % moves. Cite a close or move taken from this "
-            f"tape as {TAPE_CITATION} — a valid citation without a URL."
+            "searches on past closes or daily % moves. "
+            + (STRICT_WRITER_CITATION_RULE if strict_claims else WRITER_CITATION_RULE)
         )
         if big:
             lines.append(
@@ -182,9 +199,6 @@ def tape_digest(tape: str) -> str | None:
 # P4 — deterministic tape-claim check (subscription-exit mode only)
 # ---------------------------------------------------------------------------
 
-#: The one machine-checkable form of a figure taken from the tape (P4):
-#: ``(2026-12-18 close 92.32, -1.23%) [price tape]`` — the change is optional.
-TAPE_CLAIM_FORMAT = "(YYYY-MM-DD close 123.45, +1.23%) [price tape]"
 _TAPE_MARKER = re.compile(r"\[\s*price\s+tape\s*\]", re.IGNORECASE)
 _TAPE_CLAIM = re.compile(
     r"\(\s*(?P<day>\d{4}-\d{2}-\d{2})\s+close\s+(?P<close>\d[\d,]*\.\d+)"

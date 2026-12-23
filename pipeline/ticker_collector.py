@@ -794,7 +794,9 @@ def collect_one(
             return TickerOutcome(job.ticker, "skipped", path=target)
 
         # Market data first: a slow read must not eat the backend's window.
-        price_tape = price_tape_module.render_tape(job.ticker, as_of)
+        # P4: under subscription-exit the tape's own citation sentence is the
+        # strict claim format too — the prompt never also asks for the loose one.
+        price_tape = price_tape_module.render_tape(job.ticker, as_of, strict_claims=check_tape)
         logger.info("price tape for %s: newest %s, sha256 %s", job.ticker,
                     price_tape_module.newest_session(price_tape), price_tape_module.tape_digest(price_tape))
         news_feed = news_feed_module.render_feed(job.ticker, session, as_of)  # never raises

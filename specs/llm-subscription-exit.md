@@ -70,7 +70,19 @@ exact line `Logged in using ChatGPT` and no other `Logged in using …` line;
 unrelated warning lines are ignored. An API-key or contradictory login, no
 login, a non-zero exit, a timeout (30 s) or a missing binary raises
 `SubscriptionExitError` (the status output is never echoed). No credential
-file is read and the login is never changed. Callers turn that into their normal failure
+file is read and the login is never changed.
+
+Known limit: the call runs on the user's real codex home, and
+`--ignore-user-config --ephemeral` are not guaranteed to keep codex from
+loading a global `AGENTS.md` or `AGENTS.override.md` from it. So before
+every login check and exec (same per-call cadence, no cache) the wrapper
+checks the effective codex home — `CODEX_HOME`, or `$HOME/.codex` when
+`CODEX_HOME` is unset or empty — for either name and, if present (a regular
+file or any symlink, even a dangling one), raises `SubscriptionExitError`
+naming only `$CODEX_HOME/<name>` or `~/.codex/<name>`; no process is
+started. Presence only (`lstat`): no file there is read, copied, moved or
+deleted. Any inspection error other than "absent" fails closed. The
+legacy routes (throw-away per-call `CODEX_HOME`) are not checked. Callers turn that into their normal failure
 (collector exit 1 / failed ticker, pool R4 carry-forward, evaluator exit 3).
 
 ### E5 — No bypass, no fallback

@@ -96,12 +96,17 @@ price structure must confirm it.
   prior pool's opportunity and watch layers that is not core this run must
   appear in the nomination list. An omission (an empty list included, when
   such members exist) is a validation error: the normal retry, then the R4
-  carried-forward pool — never silent absent-from-nomination decay. Core
+  carried-forward pool — never silent absent-from-nomination decay. Coverage
+  matches the verbatim ticker the lifecycle keys on: a case/whitespace
+  variant of a required ticker (`avgo`, `AVGO `) does not cover it and is
+  itself a validation error, even alongside the exact spelling (it would
+  otherwise let the real member decay and add a duplicate candidate). Core
   tickers (yaml and held positions) are never required. The prompt states
   the rule (`{{COVERAGE_RULE}}`, empty otherwise, so the normal prompt
   renders byte for byte). A same-day nomination cache is reused only on the
   route it was searched on (its payload carries `"route": "subscription-exit"`
-  when it was) and, under this mode, only when it covers the members. With
+  when it was) and, under this mode, only when it passes the same coverage
+  check (exact spellings, no variants). With
   the mode off, omission stays decay as specified above.
 
 ## Non-goals

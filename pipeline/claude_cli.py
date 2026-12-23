@@ -273,6 +273,43 @@ def subscription_env() -> dict[str, str]:
     return {name: os.environ[name] for name in _SUBSCRIPTION_ENV_KEEP if name in os.environ}
 
 
+#: Global personal-instruction files codex may load from its home even with
+#: ``--ignore-user-config --ephemeral`` (specs/llm-subscription-exit.md E4).
+GLOBAL_CODEX_INSTRUCTION_FILES = ("AGENTS.md", "AGENTS.override.md")
+
+
+def refuse_global_codex_instructions(env: dict[str, str]) -> None:
+    """E4: the subscription call runs on the user's own codex home, so it
+    refuses (before any login check or exec) when that home — ``CODEX_HOME``,
+    or ``$HOME/.codex`` when unset/empty — holds a global AGENTS.md or
+    AGENTS.override.md, symlinks (even dangling) included. Presence only:
+    ``lstat``, never read, copied or removed. Any inspection error other
+    than "absent" fails closed. Messages carry no path or content."""
+    from pipeline.llm_routing import SubscriptionExitError
+
+    configured = (env.get("CODEX_HOME") or "").strip()
+    label = "$CODEX_HOME" if configured else "~/.codex"
+    try:
+        home = Path(configured).expanduser() if configured else (
+            Path(env["HOME"]) if env.get("HOME") else Path.home()) / ".codex"
+    except (KeyError, RuntimeError, OSError) as exc:
+        raise SubscriptionExitError(
+            f"cannot locate the codex home to check for global instructions ({type(exc).__name__})") from None
+    for name in GLOBAL_CODEX_INSTRUCTION_FILES:
+        try:
+            os.lstat(home / name)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise SubscriptionExitError(
+                f"cannot check {label}/{name} for global codex instructions ({type(exc).__name__}) "
+                "— subscription-exit fails closed") from None
+        raise SubscriptionExitError(
+            f"{label}/{name} exists: global codex instructions may reach the call despite "
+            "--ignore-user-config — subscription-exit refuses; move it out of the codex home "
+            "or point CODEX_HOME at a home without it")
+
+
 def verify_chatgpt_login(binary: str, env: dict[str, str]) -> None:
     """E4: ``codex login status`` must print exactly
     :data:`SUBSCRIPTION_EXIT_LOGIN_LINE` and no other login-method line (an
@@ -540,6 +577,7 @@ def _codex_command(
         if resolved is None:
             raise SubscriptionExitError("no native codex binary found")
         env = subscription_env()
+        refuse_global_codex_instructions(env)  # before the login check and the exec
         verify_chatgpt_login(resolved[0], env)
     else:
         model = (os.environ.get(OPENAI_CLI_MODEL_ENV[role]) or "").strip() or OPENAI_CLI_MODELS[role]

@@ -448,22 +448,48 @@ def render_nomination_prompt(
 COVERAGE_RULE = (
     "\n\nEvery ticker listed under the current opportunity members and the current\n"
     "watch list above MUST appear in your array with a fresh score — an array that\n"
-    "omits any of them (an empty array included) is rejected. Core holdings need\n"
-    "not be listed."
+    "omits any of them (an empty array included) is rejected. Spell each one\n"
+    "exactly as listed (same case, no extra spaces); a variant spelling is\n"
+    "rejected. Core holdings need not be listed."
 )
 
 
+def _ticker_key(ticker: str) -> str:
+    return ticker.strip().upper()
+
+
 def coverage_errors(entries: Iterable[NominationEntry], required: Iterable[str]) -> list[str]:
-    """R6: the current non-core members the nomination left out (one error
-    naming them all, so the retry prompt sees the complete list)."""
-    nominated = {entry.ticker.strip().upper() for entry in entries}
-    missing = [ticker for ticker in dict.fromkeys(required) if ticker.strip().upper() not in nominated]
-    if not missing:
+    """R6: the current non-core members the nomination left out, matched by
+    the verbatim ticker the lifecycle keys on (one error naming them all, so
+    the retry prompt sees the complete list), plus any case/whitespace
+    variant of a required ticker — even alongside the exact spelling — since
+    the lifecycle would treat it as a different ticker (the real member
+    silently decays and a duplicate candidate appears)."""
+    required = list(dict.fromkeys(required))
+    if not required:
         return []
-    return [
-        f"omitted current pool members {', '.join(missing)} — re-score every current "
-        "opportunity and watch member (an empty or partial array is rejected)"
+    entries = list(entries)
+    nominated = {entry.ticker for entry in entries}
+    exact = set(required)
+    required_keys = {_ticker_key(ticker) for ticker in required}
+    errors: list[str] = []
+    missing = [ticker for ticker in required if ticker not in nominated]
+    if missing:
+        errors.append(
+            f"omitted current pool members {', '.join(missing)} — re-score every current "
+            "opportunity and watch member (an empty or partial array is rejected)"
+        )
+    variants = [
+        ticker
+        for ticker in dict.fromkeys(entry.ticker for entry in entries)
+        if ticker not in exact and _ticker_key(ticker) in required_keys
     ]
+    if variants:
+        errors.append(
+            f"variant spellings {', '.join(repr(t) for t in variants)} of current pool members "
+            "— use each member's ticker exactly as listed (same case, no extra spaces)"
+        )
+    return errors
 
 
 def _first_line(text: str) -> str:
@@ -643,7 +669,7 @@ def nominate(
     if not force:
         cached = _read_cached_nominations(cache)
         if cached is not None and coverage_errors(cached[0], required):
-            logger.warning("nomination cache %s omits current members — searching again", cache.name)
+            logger.warning("nomination cache %s fails member coverage — searching again", cache.name)
             cached = None
         if cached is not None:
             entries, cached_backend = cached

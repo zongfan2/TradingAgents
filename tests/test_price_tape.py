@@ -88,7 +88,7 @@ def test_collect_one_builds_the_tape_for_the_jobs_ticker_and_as_of(monkeypatch, 
     import pipeline.ticker_collector as tc
 
     calls, prompts = [], []
-    monkeypatch.setattr(tc.price_tape_module, "render_tape", lambda t, d: calls.append((t, d)) or f"TAPE {t} {d}")
+    monkeypatch.setattr(tc.price_tape_module, "render_tape", lambda t, d, **k: calls.append((t, d)) or f"TAPE {t} {d}")
     monkeypatch.setattr(tc, "render_ticker_prompt",
                         lambda *a, price_tape=None, **k: prompts.append(price_tape) or "prompt")
     monkeypatch.setattr(tc, "_generate_validated", lambda *a, **k: (_ for _ in ()).throw(tc.CollectorError("stop")))
@@ -237,7 +237,7 @@ def test_the_tape_read_does_not_eat_the_backend_window(monkeypatch, tmp_path):
     seen = {}
     monkeypatch.setattr(tc.time, "monotonic", lambda: clock[0])
 
-    def slow_tape(t, d):
+    def slow_tape(t, d, **k):
         clock[0] += 50  # a slow market-data read
         return pt.UNAVAILABLE
 

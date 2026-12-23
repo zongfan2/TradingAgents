@@ -701,6 +701,14 @@ grep -q DEEPSEEK_API_KEY .env && echo ok   # required — the slot fails closed 
   `gpt-6.1-terra`; expected).
 - The ChatGPT login is re-checked before every codex call; switching codex to
   an API-key login mid-slot fails the next call (no fallback).
+- Known limit: the calls run on your real codex home, and
+  `--ignore-user-config --ephemeral` may not stop codex from loading a global
+  `AGENTS.md` / `AGENTS.override.md` there. Every call therefore refuses
+  (`SubscriptionExitError`, no process started) while the effective home —
+  `$CODEX_HOME`, else `~/.codex` — contains either name (a symlink counts);
+  an unreadable home fails closed too. The check only tests presence and never
+  touches the files: move such a file out yourself, or point `CODEX_HOME` at a
+  logged-in home without one, before the slot.
 - Recommended for a trial: isolated `TRADINGAGENTS_STATE_DIR`,
   `TRADINGAGENTS_MACRO_BRIEF_DIR` and `TRADINGAGENTS_TICKER_BRIEF_DIR`, so
   the run neither reuses nor overwrites historical briefs, pools and caches.

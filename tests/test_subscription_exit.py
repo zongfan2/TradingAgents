@@ -5,6 +5,7 @@ are fakes; no claude, codex or network process is ever started.
 """
 
 import json
+import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -151,6 +152,84 @@ def test_anything_but_a_chatgpt_login_fails_closed(exit_mode, monkeypatch, statu
     with pytest.raises(SubscriptionExitError, match="not logged in using ChatGPT") as info:
         claude_cli.claude_command("claude-sonnet-5-5", "medium")
     assert "sk-proj" not in str(info.value)  # the status line is never echoed
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", claude_cli.GLOBAL_CODEX_INSTRUCTION_FILES)
+@pytest.mark.parametrize("where", ["default", "custom"])
+@pytest.mark.parametrize("kind", ["file", "symlink", "dangling-symlink"])
+def test_global_codex_instructions_are_refused_before_any_process(exit_mode, tmp_path, monkeypatch,
+                                                                  name, where, kind):
+    if where == "default":
+        codex_home = tmp_path / "home" / ".codex"  # $HOME/.codex, CODEX_HOME unset
+    else:
+        codex_home = tmp_path / "custom-codex"
+        monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    codex_home.mkdir(parents=True)
+    target = codex_home / name
+    if kind == "file":
+        target.write_text("personal instructions\n")
+    else:
+        real = tmp_path / "elsewhere.md"
+        if kind == "symlink":
+            real.write_text("personal instructions\n")
+        target.symlink_to(real)
+
+    def no_process(argv, **kwargs):
+        raise AssertionError(f"launched {argv!r}")
+
+    monkeypatch.setattr(claude_cli.subprocess, "run", no_process)
+    label = "~/.codex" if where == "default" else "$CODEX_HOME"
+    with pytest.raises(SubscriptionExitError, match=re.escape(f"{label}/{name} exists")) as info:
+        claude_cli.claude_command("claude-sonnet-5-5", "medium")
+    assert str(tmp_path) not in str(info.value) and "personal" not in str(info.value)
+    assert target.is_symlink() or target.read_text() == "personal instructions\n"  # untouched
+    assert not (exit_mode.state / "codex_home" / "calls").exists() or not any(
+        (exit_mode.state / "codex_home" / "calls").iterdir())  # no call home either
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("where", ["default", "custom"])
+def test_a_codex_home_without_global_instructions_proceeds(exit_mode, tmp_path, monkeypatch, where):
+    codex_home = tmp_path / "home" / ".codex" if where == "default" else tmp_path / "custom-codex"
+    if where == "custom":
+        monkeypatch.setenv("CODEX_HOME", str(codex_home))
+        # The other location's files do not matter: only the effective home is checked.
+        (tmp_path / "home" / ".codex").mkdir(parents=True)
+        (tmp_path / "home" / ".codex" / "AGENTS.md").write_text("x")
+    codex_home.mkdir(parents=True)
+    (codex_home / "auth.json").write_text("{}")  # never inspected
+    (codex_home / "agents.md.bak").write_text("x")  # only the exact names count
+    assert claude_cli.claude_command("claude-sonnet-5-5", "medium")[1] == "exec"
+    assert len(exit_mode.login.calls) == 1  # the per-call login check still runs
+
+
+@pytest.mark.unit
+def test_an_uninspectable_codex_home_fails_closed(exit_mode, monkeypatch):
+    real_lstat = claude_cli.os.lstat
+
+    def denied(path, *a, **k):
+        if Path(path).name in claude_cli.GLOBAL_CODEX_INSTRUCTION_FILES:
+            raise PermissionError("denied")
+        return real_lstat(path, *a, **k)
+
+    monkeypatch.setattr(claude_cli.os, "lstat", denied)
+    with pytest.raises(SubscriptionExitError, match="fails closed"):
+        claude_cli.claude_command("claude-sonnet-5-5", "medium")
+    assert exit_mode.login.calls == []
+
+
+@pytest.mark.unit
+def test_legacy_codex_path_is_not_subject_to_the_check(tmp_path, monkeypatch):
+    # The ladder's own codex call uses a throw-away CODEX_HOME; its behavior is unchanged.
+    monkeypatch.delenv("TRADINGAGENTS_LLM_ROUTING", raising=False)
+    monkeypatch.setenv("TRADINGAGENTS_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "AGENTS.md").write_text("x")
+    monkeypatch.setattr(claude_cli, "codex_executable", lambda: (BINARY, None))
+    argv, _model, env, call_home = claude_cli._codex_command("collect", "medium", ())
+    assert argv[:2] == [BINARY, "exec"] and env["CODEX_HOME"] == str(call_home)
+    claude_cli._remove_call_home(call_home)
 
 
 @pytest.mark.unit

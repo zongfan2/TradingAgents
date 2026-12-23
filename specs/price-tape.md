@@ -116,8 +116,13 @@ Under `TRADINGAGENTS_LLM_ROUTING=subscription-exit`
 ([llm-subscription-exit.md](llm-subscription-exit.md)) the writer is asked
 to give every close or daily move it takes from the tape in one
 machine-checkable form, `(YYYY-MM-DD close 123.45, +1.23%) [price tape]`
-(the change is optional), and the collector checks each attempt against the
-**rendered tape the writer saw** (no second market-data read):
+(the change is optional). The whole prompt states only that form: the
+writer tape block's own citation sentence is rendered in the strict form
+too (`render_tape(..., strict_claims=True)`, replacing the default
+"Cite a close or move … as [price tape]" sentence; the table, the ⚠ moves
+and the big-move search duty are unchanged; the evaluator's block has no
+citation sentence and is unaffected). The collector checks each attempt
+against the **rendered tape the writer saw** (no second market-data read):
 
 - every `[price tape]` citation (any case or spacing) must close a claim in
   that form; any other use is a validation error (the prompt says the

@@ -131,7 +131,8 @@ def ticker_env(tmp_path, monkeypatch, tape):
     monkeypatch.setenv("TRADINGAGENTS_POOL_DIR", str(pool_dir))
     monkeypatch.setenv("TRADINGAGENTS_COLLECT_BACKEND", "claude")
     write_pool(pool_dir, date_str=AS_OF.isoformat(), core=("NVDA",), opportunity=())
-    monkeypatch.setattr(ticker_collector.price_tape_module, "render_tape", lambda *a, **k: tape)
+    # The real renderer on fixture market data: prompts carry the actual tape block.
+    monkeypatch.setattr(ticker_collector.price_tape_module, "fetch_daily_closes", lambda _t, **_k: nvda_bars())
     return brief_dir
 
 
@@ -161,6 +162,48 @@ def test_mode_off_adds_no_tape_gate(ticker_env):
     assert "only right after such a claim" not in fake.prompts_for("NVDA")[0]
 
 
+LOOSE_PROMPT_CITATION = f"cites `{price_tape.TAPE_CITATION}`"  # the default prompt's citation rule
+
+
+@pytest.mark.unit
+def test_full_prompt_states_one_tape_citation_rule_per_mode(ticker_env, monkeypatch):
+    """The complete ticker prompt on a real rendered tape with a ⚠ move:
+    exit mode carries only the strict format, default mode only the loose
+    one; tape facts and the big-move duty are in both."""
+    bars = nvda_bars()
+    bars[-1] = (bars[-1][0], 86.00)  # Friday 93.47 -> 86.00: -7.99% ⚠
+    monkeypatch.setattr(ticker_collector.price_tape_module, "fetch_daily_closes", lambda _t, **_k: bars)
+    prompts = {}
+    for mode, generator in (("default", "claude-deep-search"), ("exit", "codex-chatgpt-deep-search")):
+        if mode == "exit":
+            monkeypatch.setenv(*EXIT)
+        fake = FakeBackend({"NVDA": [brief_with("(2026-12-18 close 86.00) [price tape]", generator)]})
+        summary = ticker_collector.collect_all("us", as_of=AS_OF, runner=fake, force=True)
+        assert summary.outcomes[0].attempts == 1
+        prompts[mode] = fake.prompts_for("NVDA")[0]
+    for prompt in prompts.values():
+        assert price_tape.parse_tape(prompt)[date(2026, 12, 18)] == (86.00, pytest.approx(-7.99, abs=0.005))
+        assert "| 2026-12-18 | 86.00 | -7.99% ⚠ |" in prompt
+        assert "⚠ Large recent moves: 2026-12-18 (-7.99%)." in prompt
+        assert "Spend your FIRST searches on the ⚠ sessions" in prompt
+        assert "never contradict them" in prompt
+    default, strict = prompts["default"], prompts["exit"]
+    assert price_tape.WRITER_CITATION_RULE in default and LOOSE_PROMPT_CITATION in default
+    assert price_tape.STRICT_WRITER_CITATION_RULE not in default and price_tape.TAPE_CLAIM_FORMAT not in default
+    assert price_tape.STRICT_WRITER_CITATION_RULE in strict and "only right after such a claim" in strict
+    assert price_tape.WRITER_CITATION_RULE not in strict and LOOSE_PROMPT_CITATION not in strict
+    assert "Cite a close or move taken from this tape as" not in strict
+
+
+@pytest.mark.unit
+def test_evaluator_tape_block_is_unchanged_by_the_strict_option(tape):
+    judge = price_tape.render_tape("NVDA", AS_OF, fetch=lambda _t: nvda_bars(), for_writer=False)
+    assert judge == price_tape.render_tape("NVDA", AS_OF, fetch=lambda _t: nvda_bars(), for_writer=False,
+                                           strict_claims=True)
+    assert price_tape.TAPE_CITATION not in judge
+    assert price_tape.WRITER_CITATION_RULE in tape  # default writer block keeps its wording
+
+
 # ---------------------------------------------------------------------------
 # R6 — full prior-member coverage on nominations
 # ---------------------------------------------------------------------------
@@ -171,11 +214,18 @@ def nominee_entries(*tickers):
 
 
 @pytest.mark.unit
-def test_coverage_errors_name_every_omitted_member_case_insensitively():
-    assert pool_builder.coverage_errors(nominee_entries("avgo", "MRVL"), ["AVGO", "MRVL"]) == []
+def test_coverage_errors_require_the_verbatim_ticker_the_lifecycle_keys_on():
+    assert pool_builder.coverage_errors(nominee_entries("AVGO", "MRVL", "NEW"), ["AVGO", "MRVL"]) == []
     (error,) = pool_builder.coverage_errors([], ["AVGO", "MRVL", "AVGO"])
     assert error.startswith("omitted current pool members AVGO, MRVL")
-    assert pool_builder.coverage_errors([], []) == []  # nothing to cover: an empty list is fine
+    # A case/whitespace variant does not cover the member and is itself an error.
+    omitted, variant = pool_builder.coverage_errors(nominee_entries("avgo", "MRVL"), ["AVGO", "MRVL"])
+    assert omitted.startswith("omitted current pool members AVGO —") and "'avgo'" in variant
+    (variant,) = pool_builder.coverage_errors(nominee_entries("AVGO", "AVGO ", "MRVL"), ["AVGO", "MRVL"])
+    assert variant.startswith("variant spellings 'AVGO ' of current pool members")  # even beside the exact one
+    # Nothing to cover (regular mode): no check at all, variants included.
+    assert pool_builder.coverage_errors([], []) == []
+    assert pool_builder.coverage_errors(nominee_entries("avgo"), []) == []
 
 
 @pytest.mark.unit
@@ -230,6 +280,56 @@ def test_exit_mode_omissions_after_retry_carry_the_pool_forward(exit_pool_dir, m
     pool = read_written_pool(exit_pool_dir)
     assert pool.carried_forward  # nothing silently decays: the R4 path, before publication
     assert {e.ticker for e in pool.watch} == {"MRVL"}
+
+
+def assert_single_verbatim_members(pool):
+    tickers = [e.ticker for e in (*pool.opportunity, *pool.watch, *pool.removed)]
+    assert all(t == t.strip().upper() for t in tickers), tickers  # no variant became a candidate
+    assert tickers.count("AVGO") <= 1 and tickers.count("MRVL") <= 1  # no duplicate
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("first, variant", [
+    ([nominee("avgo"), nominee("MRVL")], "'avgo'"),  # lowercase
+    ([nominee("AVGO "), nominee("MRVL")], "'AVGO '"),  # trailing whitespace
+    ([nominee("AVGO"), nominee(" AVGO"), nominee("MRVL")], "' AVGO'"),  # beside the exact spelling
+])
+def test_exit_mode_variant_spelling_is_retried_then_the_exact_list_is_published(
+        exit_pool_dir, monkeypatch, first, variant):
+    monkeypatch.setenv(*EXIT)
+    runner = PoolRunner([nomination_json(*first), nomination_json(nominee("AVGO"), nominee("MRVL"))])
+    pool_builder.build_pool("us", as_of=RUN_DATE, runner=runner, fetch_ohlcv=FakeFetcher())
+    assert len(runner.calls) == 2 and f"variant spellings {variant}" in runner.calls[1][1]
+    pool = read_written_pool(exit_pool_dir)
+    assert not pool.carried_forward
+    assert_single_verbatim_members(pool)
+    cache = json.loads(pool_builder.nomination_cache_path(exit_pool_dir, "us", RUN_DATE).read_text())
+    assert [row["ticker"] for row in cache["nominations"]] == ["AVGO", "MRVL"]
+
+
+@pytest.mark.unit
+def test_exit_mode_variant_after_retry_carries_the_pool_forward(exit_pool_dir, monkeypatch):
+    monkeypatch.setenv(*EXIT)
+    runner = PoolRunner([nomination_json(nominee("avgo"), nominee("MRVL "))] * 2)
+    pool_builder.build_pool("us", as_of=RUN_DATE, runner=runner, fetch_ohlcv=FakeFetcher())
+    pool = read_written_pool(exit_pool_dir)
+    assert pool.carried_forward  # no silent decay of AVGO/MRVL, no 'avgo' candidate
+    assert "AVGO" in {e.ticker for e in pool.opportunity} and {e.ticker for e in pool.watch} == {"MRVL"}
+    assert_single_verbatim_members(pool)
+
+
+@pytest.mark.unit
+def test_exit_mode_cached_variant_is_never_reused(exit_pool_dir, monkeypatch):
+    monkeypatch.setenv(*EXIT)
+    cache = pool_builder.nomination_cache_path(exit_pool_dir, "us", RUN_DATE)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    rows = [e.model_dump(mode="json") for e in nominee_entries("AVGO", "avgo", "MRVL")]
+    cache.write_text(json.dumps({"backend": "claude", "route": "subscription-exit", "nominations": rows}))
+    runner = PoolRunner([nomination_json(nominee("AVGO"), nominee("MRVL"))])
+    pool_builder.build_pool("us", as_of=RUN_DATE, runner=runner, fetch_ohlcv=FakeFetcher())
+    assert len(runner.calls) == 1  # the variant cache forced a fresh search
+    assert_single_verbatim_members(read_written_pool(exit_pool_dir))
+    assert [row["ticker"] for row in json.loads(cache.read_text())["nominations"]] == ["AVGO", "MRVL"]
 
 
 @pytest.mark.unit
