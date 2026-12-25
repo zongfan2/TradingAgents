@@ -181,6 +181,8 @@ class Graph:
     ("The debate was balanced; analysts rate it Buy.", None), ("", None),
     ("The debate precedes any recommendation. Buy-side flows are weak.", None),
     ("Recommendation: Buy-side flows are weak.", None), ("### Recommendation\n\nStay out: Hold", None),
+    # Another label (a free-text reply) is not guessed at.
+    ("**Rating**: Overweight", None), ("### Investment Recommendation: Buy", None),
 ])
 def test_the_child_reports_no_rating_no_manager_gave(speaker, pm_rating, plan, rm_rating):
     hold = {"action": "HOLD", "conviction": 0.7, "add_intent": False, "add_rationale": None, "entry_zone": None,

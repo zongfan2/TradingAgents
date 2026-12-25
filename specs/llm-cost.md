@@ -446,8 +446,11 @@ Underweight 8 and Hold 17. User decision 2026-12-25.
 - Recorded: the child's payload, the run line and the `decide` event carry
   `pm_skipped`, a null `pm_rating` when it is true (no rating that no manager
   gave) and, for **every** run, `rm_rating`: the Research Manager's five-tier
-  recommendation, null when its plan names none. The research digest and the
-  daily review show the Research Manager's view where the PM's is absent.
+  recommendation. It is null when its plan has no `Recommendation:` line; a
+  rendered plan always has one, a free-text reply may label its view
+  otherwise and is not guessed at (1 of 922 stored runs had no such line). The
+  research digest and the daily review show the Research Manager's view where
+  the PM's is absent.
 - It changes who decides, so it is in the analysis config digest while on and
   left out while off (every digest stays as it was).
 - What is given up: a second opinion on staying out. Turn it off with
