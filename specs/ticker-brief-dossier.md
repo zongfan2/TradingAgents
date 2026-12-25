@@ -18,7 +18,7 @@ again. On the 99 briefs of the ten us core names of 12-14..12-25:
 
 The same facts come back through other pages (10-16..10-30: 77 % of the dated
 sources were older than 7 days, and only 26 % of those had been cited the day
-before), so skipping known URLs or queries saves nothing.
+before), so skipping known URLs would remove only a small part of the work.
 
 ## What was tested
 
@@ -76,7 +76,7 @@ writing saved: $0.015 a brief is left, about $0.12 a day for the eight names.
 
 ## If it is taken up again
 
-- Keep the full search cap. That saves nothing, so the points would have to
+- Keep the full search cap. Little is saved then, so the points would have to
   earn their place with fewer major flags, on more than eight pairs.
 - Have the evaluator check kept points like any other, at least in the trial:
   otherwise their accuracy stays unknown.
