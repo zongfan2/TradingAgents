@@ -1,8 +1,10 @@
-# Spec: Pre-fetched news, filings and earnings date for US ticker briefs
+# Spec: Pre-fetched news, filings and earnings date for ticker briefs
 
 **Builder**: Claude Code · **Status**: Implemented (2026-11-29; N6 2026-12-25), off until
-`TRADINGAGENTS_US_NEWS_FEED=on` · Contracts: none changed (prompt input
-only; the brief contract, its validation and the evaluator are untouched).
+`TRADINGAGENTS_US_NEWS_FEED=on`; mainland and Hong Kong headlines (N7,
+2026-12-26), off until `TRADINGAGENTS_CN_NEWS_FEED=on` · Contracts: none changed
+(prompt input only; the brief contract, its validation and the evaluator are
+untouched).
 
 ## Why
 
@@ -23,9 +25,10 @@ like the price tape did for closes (specs/price-tape.md).
 
 - `TRADINGAGENTS_US_NEWS_FEED` turns the feature on. `on`, `1`, `true` or
   `yes`, case-insensitive, enable it. Unset or anything else leaves it off.
-- When off, for a non-`us` session (cn and HK names never get a feed), or
-  when every part comes back empty, the rendered ticker prompt is byte for
-  byte the prompt without this feature.
+- It covers the `us` session. Names of the `cn` session get N7's block instead,
+  under a switch of its own.
+- When off, or when every part comes back empty, the rendered ticker prompt is
+  byte for byte the prompt without this feature.
 - The feed is a collector input only. The evaluator prompt is unchanged: it
   checks the brief's claims independently, as before.
 
@@ -149,8 +152,68 @@ the one Yahoo lists, from the quote facts yfinance reads (`info`):
 - The research digest reads it too (research-digest.md), whether or not the
   feed is on.
 
+### N7 — Headlines for mainland and Hong Kong names (2026-12-26)
+
+Neither Alpaca nor EDGAR covers them, and their briefs find less: on 12-25 the
+one for 0981.HK called the falls of 12-23 and 12-24 unexplained and gave Goldman's
+target as August's 153. Futu's public news search had listed both answers before
+it: mainland investors' net selling of about HK$1bn on 12-23, and the raise to
+157 on 12-18. Web searches for the two titles found pages that say so.
+
+- **Switch:** `TRADINGAGENTS_CN_NEWS_FEED`, read like the US one. When it is off or
+  nothing is found, the prompt is unchanged, byte for byte.
+- **Source:** `GET https://ai-news-search.futunn.com/news_search`, the endpoint of
+  Futu's `futu-news-search` skill. It needs no key and no account. A request
+  carries the stock code (five digits for Hong Kong, six for the mainland), the
+  list, its order, its length and its language, nothing else.
+  - Three requests per name: news, exchange notices, broker notes (`news_type` 1,
+    2, 3), 50 each, newest first. One name at a time in the process and 0.5 s after
+    each request, since it states no limit. A slot has a few such names.
+  - It is a search, not a complete list: on 12-26 it gave two items of the last
+    72 hours for 0700.HK and none for 600519.SS.
+- **Window:** only for a brief dated today in Shanghai: it lists what it has now,
+  which a backfill must not see. Everything lies before the cutoff, the earlier of
+  the collection instant and 09:30 Shanghai. News go back to the last session of
+  the name's exchange before `as_of`, at least 72 h; notices and notes 14 days. A
+  time of exactly midnight is a date without a time and counts from that day's end.
+  At most 12 news, 6 notices and 6 notes; a title already listed is not repeated.
+- **Titles only:** `- <YYYY-MM-DD HH:MM> — <title>`, in Shanghai time (the date alone
+  where no time was given), cleaned like N5's headlines. There is no link: Futu's
+  article pages answer a program with a script check instead of the article
+  (WebFetch, 2026-12-26), so the writer could neither read nor cite them.
+- **Instruction:** search for the two or three headlines that matter most, each by
+  its own words; state and cite only what a page found says; write nothing about
+  the list or a headline no page confirms.
+- **Amounts in 亿 or 万 are copied as printed,** never converted: the titles and the
+  pages behind them are full of them, and the writer (Haiku) takes 亿, 100
+  million, for a billion. Two briefs of early November have such amounts, ten
+  times too large (301308.SZ on 11-02, 688099.SS on 11-03), and so had two of the
+  first six written with this block, one of them although it was told what 亿 is.
+- **Failure:** one part of N4, `headlines`, with a deadline of 30 s: a request takes
+  about a second, and up to three names wait for one another. A request the
+  service fails (a timeout, a 429, a 5xx) is tried once more: one of 66 failed on
+  12-26, and the pause after it would have cost the slot's other names their
+  headlines. A reply whose `code` is not 0 is a data error.
+- Not for US names: Alpaca and EDGAR cover them, and there the search lists mostly
+  automatic option notes.
+- **Trial** (2026-12-26; 0981.HK, 688981.SS and 300750.SZ, one brief each way, on
+  the subscription): the evaluator's mean score was 6.4 without the block and
+  7.4 with it, higher for each of the three, with one `pass` instead of none.
+  The briefs with it had Goldman's target of 12-18, the southbound selling of
+  12-22 and CATL's agreement with Nio, which the others lacked. Writing the
+  three took $0.31 instead of $0.29 at list prices. This was the third wording of
+  the instruction; the second scored 7.0, held back by one brief's amounts ten
+  times too large. Three names once each show a direction, not a size.
+
 ## Prior art (specs/README.md rule 6)
 
+- **FutunnOpen/futu-agent-hub** @ `eec64ca7ee09` (MIT), skill `futu-news-search`
+  0.0.4.
+  - Design taken: the endpoint, its three lists and the order by time.
+  - Known issues avoided: titles carry `<em>` marks, and an empty list comes
+    without its `data` field.
+  - The skill is not installed: it is a text for an interactive agent, and
+    scheduled runs load no skills.
 - **alpacahq/alpaca-py** @ `bcb514051ed5` (Apache-2.0): the official SDK.
   Its `NewsClient` / `NewsRequest` are used as a dependency and not
   reimplemented.
@@ -164,12 +227,13 @@ the one Yahoo lists, from the quote facts yfinance reads (`info`):
     and a User-Agent built from a user-supplied name and email
     (`_sec_gateway.py`).
   - Known issue avoided: SEC answers an undeclared agent with 403.
-- No code is copied; the two EDGAR calls are about 40 lines on `requests`.
+- No code is copied; the two EDGAR calls are about 40 lines on `requests`, the
+  headline search about 30.
 
 ## Acceptance criteria
 
-1. Off, a cn session, or every part empty: the rendered ticker prompt equals
-   the prompt without this feature.
+1. Off or every part empty: the rendered ticker prompt equals the prompt without
+   this feature. Neither switch turns on the other session's block.
 2. The window holds no item at or after `cutoff`, for both a live clock and a
    past `as_of`. News is limited to 72 h (96 h after a holiday weekend) and
    12 items; filings to 14 days,
@@ -182,6 +246,10 @@ the one Yahoo lists, from the quote facts yfinance reads (`info`):
    appear, and braces in a URL are percent-encoded. No `{{` ever reaches
    the template.
 6. EDGAR requests carry the configured User-Agent and are spaced ≥ 0.11 s.
-7. A hung part returns within its deadline. An outage is waited for once
+7. A cn block (N7) holds only titles published before the cutoff, each once,
+   within the windows and limits, and no link. Another day than today in
+   Shanghai asks nothing. The requests carry no more than N7 says and never
+   overlap.
+8. A hung part returns within its deadline. An outage is waited for once
    (parallel tickers share the wait) and warned about once, and is retried
    after 10 minutes. A ticker's own 4xx pauses nothing.

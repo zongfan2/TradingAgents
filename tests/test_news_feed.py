@@ -1,15 +1,18 @@
-"""US news feed — specs/us-news-feed.md acceptance criteria 1–6 (offline: the
-autouse fixture in conftest replaces the two network seams)."""
+"""The news feed — specs/us-news-feed.md acceptance criteria (offline: the
+autouse fixture in conftest replaces the network seams)."""
 
+import threading
 import types
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 
 from pipeline import news_feed as nf, ticker_collector as tc
 
 ON = {nf.FEED_ENV: "on"}
+CN_ON = {nf.CN_FEED_ENV: "on"}
 AS_OF = date(2026, 11, 30)  # Monday
 LIVE = datetime(2026, 11, 30, 10, 30, tzinfo=timezone.utc)  # 05:30 New York, before the open
 OPEN = datetime(2026, 11, 30, 14, 30, tzinfo=timezone.utc)  # 09:30 New York
@@ -42,13 +45,14 @@ def submissions(rows):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("case", ["off", "cn", "empty", "all-failed"])
+@pytest.mark.parametrize("case", ["off", "cn", "cn-off", "empty", "all-failed"])
 def test_no_feed_leaves_the_prompt_unchanged(case, tmp_path):
     def boom(*args):
         raise ConnectionError("down")
 
     item = news((LIVE - timedelta(hours=1), "Nvidia news", "benzinga", "https://x.test/a"))
-    feed = render(env={} if case == "off" else ON, session="cn" if case == "cn" else "us",
+    cn = {**ON, **CN_ON} if case == "cn" else ON  # both switches on, nothing found; only the US one on
+    feed = render(env={} if case == "off" else cn, session="cn" if case.startswith("cn") else "us",
                   news_fetch={"empty": none, "all-failed": boom}.get(case, item),
                   filings_fetch=boom if case == "all-failed" else none)
     assert feed == ""
@@ -526,3 +530,153 @@ def test_a_failed_earnings_read_costs_only_its_part(caplog):
     feed = render(news_fetch=item, earnings_fetch=nf.fetch_next_report)  # offline: raises
     assert "Nvidia news" in feed and "earnings report" not in feed
     assert caplog.text.count("earnings part dropped") == 1
+
+
+# N7 — headlines for mainland and Hong Kong names ---------------------------------
+
+CN_DAY = date(2026, 12, 28)  # a Monday; Hong Kong was closed on the Friday before
+CN_LIVE = datetime(2026, 12, 28, 0, 45, tzinfo=timezone.utc)  # 08:45 Shanghai
+
+
+def futu(monkeypatch, lists, code=0):
+    """Futu's search with ``{news_type: [(title, "YYYY-MM-DD[ HH:MM]" in Shanghai), …]}``; returns the requests."""
+    asked = []
+
+    def get(url, headers, timeout):
+        asked.append((dict(parse_qsl(urlsplit(url).query)), headers))
+        rows = [{"title": title, "url": "https://news.futunn.com/post/1?src=39",
+                 "publish_time": str(int(datetime.fromisoformat(at).replace(tzinfo=nf.SHANGHAI).timestamp()))}
+                for title, at in lists.get(int(asked[-1][0]["news_type"]), ())]
+        return {"code": code, **({"data": rows} if rows else {})}  # an empty list has no data field
+
+    monkeypatch.setattr(nf, "_http_get", get)
+    monkeypatch.setattr(nf, "HEADLINE_PAUSE_S", 0)
+    return asked
+
+
+def cn_feed(ticker="0981.HK", as_of=CN_DAY, now=CN_LIVE, env=CN_ON):
+    return nf.render_feed(ticker, "cn", as_of, now=now, env=env)
+
+
+@pytest.mark.unit
+def test_headlines_are_titles_without_links_newest_first_and_never_twice(monkeypatch):
+    futu(monkeypatch, {
+        1: [("南向资金抛售<em>中芯国际</em>", "2026-12-24 17:51"), ("高盛上调<em>中芯国际</em>目标价{{X}}", "2026-12-27 09:11")],
+        2: [("<em>中芯国际</em>：翌日披露报表", "2026-12-14 18:50"), ("<em>中芯国际</em>：翌日披露报表", "2026-12-18 18:50")],
+        3: [("高盛上调<em>中芯国际</em>目标价{{X}}", "2026-12-27 09:11"), ("<em>中芯国际</em>深度报告", "2026-12-20")]})
+    feed = cn_feed()
+    assert feed == "\n".join([
+        "", "", nf.CN_HEADER, "", nf.CN_INSTRUCTION,
+        "", "News (last 96 h):", "- 2026-12-27 09:11 — 高盛上调中芯国际目标价((X))", "- 2026-12-24 17:51 — 南向资金抛售中芯国际",
+        "", "Exchange notices (last 14 days):", "- 2026-12-18 18:50 — 中芯国际：翌日披露报表",
+        "", "Broker notes (last 14 days):", "- 2026-12-20 — 中芯国际深度报告"])
+    prompt = tc.render_ticker_prompt(CN_DAY, "0981.HK", "cn", "claude", "seed", news_feed=feed)
+    assert prompt.index("# Verified price tape") < prompt.index(nf.CN_HEADER) < prompt.index("Work section by section.")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("ticker", "code"), [("0981.HK", "00981"), ("9988.HK", "09988"), ("688981.SS", "688981"),
+                                              ("000001.SZ", "000001")])
+def test_the_requests_carry_the_code_and_the_list_only(monkeypatch, ticker, code):
+    asked = futu(monkeypatch, {})
+    assert cn_feed(ticker) == ""
+    assert asked == [({"keyword": code, "size": "50", "sort_type": "2", "lang": "zh-CN", "news_type": kind}, {})
+                     for kind in ("1", "2", "3")]
+
+
+@pytest.mark.unit
+def test_headlines_end_at_the_open_and_a_date_alone_counts_from_its_end(monkeypatch):
+    late = CN_LIVE + timedelta(hours=1)  # 09:45 Shanghai
+    lists = {1: [("before the open", "2026-12-28 09:29"), ("after it", "2026-12-28 09:30"),
+                 ("since the last session", "2026-12-24 09:31"), ("before that", "2026-12-24 09:29"),
+                 ("dated today", "2026-12-28"), ("dated yesterday", "2026-12-27")],
+             2: [("a fortnight ago", "2026-12-14 09:31"), ("longer ago", "2026-12-14 09:29")]}
+    futu(monkeypatch, lists)
+    feed = cn_feed(now=late)
+    for shown in ("- 2026-12-28 09:29 — before the open", "— since the last session", "- 2026-12-27 — dated yesterday",
+                  "— a fortnight ago"):
+        assert shown in feed
+    for left_out in ("after it", "before that", "dated today", "longer ago"):
+        assert left_out not in feed
+    assert "before the open" not in cn_feed()  # at 08:45 it is still to come
+
+
+@pytest.mark.unit
+def test_headlines_reach_back_to_the_names_own_last_session_and_are_limited(monkeypatch):
+    minutes = [f"2027-02-04 {hour:02d}:{minute:02d}" for hour in (10, 11) for minute in range(0, 60, 5)]
+    futu(monkeypatch, {kind: [(f"{kind}-{at}", at) for at in minutes] for kind in nf.HEADLINE_LISTS})
+    now = datetime(2027, 2, 15, 0, 45, tzinfo=timezone.utc)
+    feed = cn_feed("688981.SS", now.date(), now)  # the mainland was closed from 02-05 to 02-12
+    assert "News (last 264 h):" in feed
+    assert [feed.count(f"— {kind}-2027") for kind in (1, 2, 3)] == [12, 6, 6]
+    assert "— 1-2027-02-04 11:55" in feed and "— 1-2027-02-04 10:55" not in feed  # the newest ones
+    assert "News" not in cn_feed("0981.HK", now.date(), now)  # Hong Kong traded in between
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("day", [CN_DAY - timedelta(days=1), CN_DAY + timedelta(days=1)])
+def test_headlines_are_asked_for_today_only(monkeypatch, day):
+    asked = futu(monkeypatch, {1: [("news", "2026-12-27 09:00")]})
+    assert cn_feed(as_of=day) == "" and asked == []
+
+
+@pytest.mark.unit
+def test_each_session_has_its_own_switch(monkeypatch):
+    asked = futu(monkeypatch, {1: [("news", "2026-12-27 09:00")]})
+    assert cn_feed(env=ON) == "" and asked == []
+    asked_us = []
+    assert render(env=CN_ON, news_fetch=lambda *args: asked_us.append(args) or []) == "" and asked_us == []
+    assert "— news" in cn_feed()
+
+
+@pytest.mark.unit
+def test_a_refused_search_costs_one_name_and_an_outage_one_wait(monkeypatch, caplog):
+    asked = futu(monkeypatch, {}, code=1)
+    assert cn_feed() == cn_feed("688981.SS") == "" and len(asked) == 2  # each gives up on its first list
+    assert caplog.text.count("headlines part dropped") == 2
+
+    def down(url, headers, timeout):
+        asked.append(url)
+        raise ConnectionError("down")
+
+    monkeypatch.setattr(nf, "_http_get", down)
+    assert cn_feed() == cn_feed("688981.SS") == "" and len(asked) == 4  # tried twice, then paused
+    assert caplog.text.count("headlines part dropped") == 3
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("error", "kept"), [(_HTTPError(502), True), (TimeoutError(), True), (_HTTPError(404), False)])
+def test_a_request_the_service_fails_once_is_tried_again(monkeypatch, error, kept):
+    futu(monkeypatch, {1: [("news", "2026-12-27 09:00")], 3: [("note", "2026-12-20 09:00")]})
+    answer, failures = nf._http_get, [error]
+
+    def get(url, headers, timeout):
+        if "news_type=2" in url and failures:
+            raise failures.pop()
+        return answer(url, headers, timeout)
+
+    monkeypatch.setattr(nf, "_http_get", get)
+    feed = cn_feed()
+    assert ("— news" in feed and "— note" in feed) is kept
+
+
+@pytest.mark.unit
+def test_headline_requests_never_overlap_and_pause(monkeypatch):
+    running, most, pauses = 0, 0, []
+
+    def get(url, headers, timeout):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        threading.Event().wait(0.01)
+        running -= 1
+        return {"code": 0}
+
+    monkeypatch.setattr(nf, "_http_get", get)
+    monkeypatch.setattr(nf.time, "sleep", pauses.append)
+    threads = [threading.Thread(target=nf.fetch_headlines, args=(t,)) for t in ("0981.HK", "0700.HK", "688981.SS")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert most == 1 and pauses == [nf.HEADLINE_PAUSE_S] * 9

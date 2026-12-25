@@ -353,7 +353,7 @@ def render_ticker_prompt(
             "SEED": seed_block,
             "SEARCH_BUDGET": render_search_budget(max_searches),
             "PRICE_TAPE": price_tape,
-            # specs/us-news-feed.md: "" (off, non-us, empty) leaves the prompt unchanged.
+            # specs/us-news-feed.md: "" (off or empty) leaves the prompt unchanged.
             "NEWS_FEED": news_feed,
             # Only a writer that has a tape may cite it or take numbers from it
             # (specs/price-tape.md P2).
