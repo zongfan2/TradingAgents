@@ -1440,6 +1440,37 @@ def test_the_days_fallback_events_become_a_fact_and_a_line(tmp_path, archive, mo
 
 
 @pytest.mark.unit
+def test_a_gate_without_a_verdict_stays_a_fact_when_a_later_read_was_served(tmp_path, archive, monkeypatch):
+    def gated(ticker, rule):
+        row = entry(ticker, evaluate="warn", trigger="core")
+        row["stages"]["pool"] = {"code": "core", "details": {"gate_rule": rule}}
+        return row
+
+    cfg = config(tmp_path)
+    write_slot(cfg, briefs={}, tickers=[gated("NVDA", "data-gap"), gated("FN", "bollinger-pass"),
+                                        gated("MU", "fetch-error"), gated("0700.HK", "data-gap"),
+                                        {"ticker": "BAD", "stages": None}])
+    log = tmp_path / "events.jsonl"
+    log.write_text("\n".join(json.dumps({"ts": f"{DAY}T10:{minute}:00Z", "symbol": "NVDA", "date": DAY.isoformat(),
+                                         "outcome": outcome, "detail": "TimeoutError: x"})
+                             for minute, outcome in ((31, "failed"), (40, "served"))), encoding="utf-8")
+    monkeypatch.setenv(dr.OHLCV_FALLBACK_LOG_ENV, str(log))
+    monkeypatch.setattr(dr, "closes", lambda *a, stats=None, **k: prices_for("NVDA", "FN"))
+    prompts = []
+    text = dr.review_day(cfg, DAY, send=None, runner=lambda prompt, timeout_s: prompts.append(prompt) or review())
+    assert '"served": ["NVDA"]' in prompts[0] and '"failed": {}' in prompts[0]
+    assert '"gate_unread": {"MU": "fetch-error", "NVDA": "data-gap"}' in prompts[0]
+    assert "⚠️ 股票池技术门没有结论（日线没读全）：MU（fetch-error）、NVDA（data-gap）" in text
+
+
+@pytest.mark.unit
+def test_a_day_with_every_gate_verdict_has_no_gate_fact(tmp_path):
+    cfg = config(tmp_path)
+    slot(cfg)
+    assert "gate_unread" not in dr.build_facts(cfg, DAY, prices=prices_for("NVDA", "FN"))["us"]
+
+
+@pytest.mark.unit
 def test_a_failure_after_the_days_last_serve_stays_failed(tmp_path):
     log = tmp_path / "events.jsonl"
     day = DAY.isoformat()

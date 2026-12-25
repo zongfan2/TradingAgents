@@ -137,6 +137,24 @@ def _snapshot(config: PipelineConfig, session: str, day: date) -> list[dict]:
     return [e for e in entries if isinstance(e, dict) and e.get("ticker")] if isinstance(entries, list) else []
 
 
+#: Gate rules without a verdict: the name's daily bars were not read whole.
+_NO_VERDICT = ("fetch-error", "data-gap", "gate-error")
+
+
+def gate_unread(config: PipelineConfig, session: str, day: date) -> dict[str, str]:
+    """The slot's names the pool's technical gate gave no verdict, by its rule.
+    The fallback events cannot tell: a later reader may have served the name."""
+    from pipeline.common import session_for_ticker
+
+    found = {}
+    for entry in _snapshot(config, session, day):
+        with contextlib.suppress(Exception):  # one malformed row never costs the review
+            rule = entry["stages"]["pool"]["details"]["gate_rule"]
+            if rule in _NO_VERDICT and session_for_ticker(str(entry["ticker"])) == session:
+                found[str(entry["ticker"])] = rule
+    return dict(sorted(found.items()))
+
+
 def _day_tickers(config: PipelineConfig, day: date) -> dict[str, set[str]]:
     """session -> tickers of the day's funnel snapshots."""
     return {session: {str(e["ticker"]) for e in _snapshot(config, session, day)} for session in ("cn", "us")}
@@ -1371,6 +1389,8 @@ def build_facts(config: PipelineConfig, day: date, *, prices: dict | None = None
             "analysis_errors": sum(1 for r in names if r["decision"] == "ERROR"),
             "execute_outcomes": dict(sorted(_count(r["execute"] for r in names if r["execute"]).items())),
         }
+        if unread := gate_unread(config, session, day):
+            facts[session]["gate_unread"] = unread
     kinds = _error_kinds(config, day)
     unrecorded = sum(facts[s]["analysis_errors"] for s in ("us", "cn")) - sum(kinds.values())
     if unrecorded > 0:  # a run refused before any LLM call (a 401) writes no usage row
@@ -1489,8 +1509,10 @@ benchmark 只在基准 SPY 不是 Yahoo 第一次读取就完整拿到时出现�
 只做拆股调整，与 Yahoo 口径一致）、cache（本地缓存的此前完整行情）或 null（都不可用），through 为最新一个收盘日，
 problem 为仍未解决的缺口，not_used 为没有采用的来源及原因；需要 through 之后或 problem 所指缺失交易日的 SPY 收盘的涨跌、超额和滚动统计是缺失（null），不是零，提到时要说明；
 ohlcv_fallback 是当天股票池技术门、简报价格表和分析遇到 Yahoo 日线不完整、改读 Alpaca 日线的记录：served 为已补上，
-not_newer 为 Alpaca 也没有更新的数据（沿用 Yahoo），failed 为补数失败：该股当天可能没有技术门结论或价格表，
+not_newer 为 Alpaca 也没有更新的数据（沿用 Yahoo），failed 为补数失败：该股当天可能没有价格表，
 分析过的也可能出错或用了旧价（没有分析的股票不要说成分析有误），只有 failed 需要当作问题；
+gate_unread 只在有时出现：当天股票池技术门没读到完整日线、因此没有结论的股票及原因（提名的股票当天最多进观察名单），
+需要当作问题，即使之后的读取已补上（served）；
 A股/港股的基准（510300.SS、2800.HK）的 unfilled 原因是 no-session，或 quote-trade-date 且日期早于当天的，
 多半是该市场当天休市，同市场个股的同类原因随之视为休市；基准正常时个股的这类原因多半是停牌或缺数据；
 美股（复盘只在美股交易日运行）出现这类原因则是数据故障；previous-close-missing 表示当天收盘有但前一日收盘缺失，涨跌算不出）；
@@ -1743,6 +1765,8 @@ def render(day: date, facts: dict, review: dict | None) -> str:
             parts.append("补数失败：" + "、".join(f"{t}（{why.split(':')[0] or '原因未知'}）"
                                               for t, why in fallback["failed"].items()))
         lines.append(("⚠️ " if fallback.get("failed") else "") + "行情兜底：" + "；".join(parts))
+    if unread := {t: why for s in ("us", "cn") for t, why in ((facts.get(s) or {}).get("gate_unread") or {}).items()}:
+        lines.append(f"⚠️ 股票池技术门没有结论（日线没读全）：{names(unread)}")
     unfilled = reads.get("unfilled") or {}
     # The quote's last trade on an earlier day: that market most likely did
     # not trade (a holiday) — a note, not a data fault.

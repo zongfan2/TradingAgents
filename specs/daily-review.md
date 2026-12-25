@@ -107,7 +107,12 @@ prompt):
   (`TRADINGAGENTS_POST_CATALYST_SESSIONS` > 0), the prompt's rules in force
   name it as the exception to the below-threshold rule. The message gets a line `行情兜底：Alpaca 补了 …；补数失败：X（类型）`,
   prefixed ⚠️ when anything failed; the prompt says only `failed` is an issue,
-  and that it means a missing gate verdict or tape for a name not analysed.
+  and that a name not analysed may lack its price tape;
+- `gate_unread` (2026-12-25, in a session only when it has any): the names whose
+  pool gate gave no verdict that day, from the funnel's `gate_rule`
+  (`fetch-error`, `data-gap`, `gate-error`). The fallback events cannot tell:
+  a later reader may have served the same name. The prompt calls it an issue,
+  and the message gets `⚠️ 股票池技术门没有结论（日线没读全）：X（data-gap）`.
 - `price_reads`: how many price reads were skipped (budget spent) or
   failed, and how many closes were filled from the quote (`quote_filled`,
   named in `quote_filled_tickers`) — so an archived close from the quote is
