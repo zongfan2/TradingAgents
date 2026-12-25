@@ -81,10 +81,12 @@ line) was hard to read: the user asked why a name with no position was
 - **Continuity** (user decision 2026-11-19: names looked unfollowed from
   one digest to the next): under each analysed name, `上次 MM-DD：X，本次不变`
   or `…，本次改为 Y` — its latest scheduled brief-arm decision of the
-  session in the 10 calendar days before (manual reruns and the feeds arm
+  session in the 10 calendar days before, or since the last session of the
+  name's exchange after a longer closure (manual reruns and the feeds arm
   excluded; no line when there is none). A `停止跟踪（N）` section lists the
   names analysed in the slot just before (the latest earlier date with a
-  funnel snapshot) and not analysed now — so once, on the first slot after
+  funnel snapshot, but for the days the name was left out because its exchange
+  was closed) and not analysed now — so once, on the first slot after
   the drop — with why: `催化剂 X 分，低于 T` (or `未达触发线`), `简报评估 fail`, `今日不
   在股票池（无简报）`, or the not-analysed group's own label. A
   post-catalyst follow-up (its trigger stage flags `post-catalyst`,

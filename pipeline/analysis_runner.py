@@ -635,8 +635,9 @@ def post_catalyst_due(
     catalyst window that ended before the slot — today's brief's, or one
     recorded by the brief an earlier catalyst row served (``window_end_of``;
     a brief written after the event may name the next event or ``none``) —
-    ended within ``post_catalyst_sessions`` of the session's slot days (this
-    one counted; a holiday without a slot is not counted)."""
+    ended within ``post_catalyst_sessions`` of the slot days that can run the
+    ticker (this one counted; not a holiday without a slot, nor one of its own
+    exchange)."""
     limit = settings.post_catalyst_sessions
     if limit <= 0 or info.brief_date != slot_date:
         return None
@@ -663,7 +664,7 @@ def post_catalyst_due(
     if not past:
         return None
     ended = max(past)
-    since = _slot_days_between(session, ended, slot_date) + 1
+    since = _slot_days_between(session, ended, slot_date, ticker) + 1
     return (since, ended) if since <= limit else None
 
 
@@ -1047,9 +1048,10 @@ def load_positions(ledger_dir: str | Path) -> PositionsSnapshot | None:
         return None
 
 
-def _slot_days_between(session: str, start: date, end: date) -> int:
-    """The session's slot days strictly between two dates."""
-    return slot_days(session, start, end - timedelta(days=1))
+def _slot_days_between(session: str, start: date, end: date, ticker: str | None = None) -> int:
+    """The session's slot days (with ``ticker``: those that can run it)
+    strictly between two dates."""
+    return slot_days(session, start, end - timedelta(days=1), ticker)
 
 
 def _missed_close(snapshot: PositionsSnapshot, slot_date: date) -> date | None:

@@ -254,10 +254,12 @@ def missing_holidays(session: str, day: date) -> str | None:
     return f"no {year} holidays recorded for {'/'.join(missing)}" if missing else None
 
 
-def slot_days(session: str, after: date, through: date) -> int:
+def slot_days(session: str, after: date, through: date, ticker: str | None = None) -> int:
     """How many days ``d`` with ``after < d <= through`` have a slot of
-    ``session`` (:func:`closed_day`)."""
-    return sum(closed_day(session, after + timedelta(days=k)) is None for k in range(1, (through - after).days + 1))
+    ``session`` (:func:`closed_day`) — with ``ticker``, one that does not
+    leave it out (:func:`exchange_closed`)."""
+    days = (after + timedelta(days=k) for k in range(1, (through - after).days + 1))
+    return sum(closed_day(session, d) is None and not (ticker and exchange_closed(ticker, d)) for d in days)
 
 
 # ---------------------------------------------------------------------------

@@ -24,12 +24,13 @@ import logging
 import re
 import subprocess
 import time
+from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from pipeline.common import atomic_write, session_for_ticker
+from pipeline.common import atomic_write, exchange_closed, market_calendar, session_for_ticker
 from pipeline.config import PipelineConfig
 from pipeline.contracts.briefs import MACRO_IMPACT_SECTIONS, split_frontmatter
 
@@ -914,16 +915,22 @@ CONTINUITY_DAYS = 10
 DECISION_WORDS = {"BUY": "看多", "SELL": "看空", "HOLD": "不操作", "ERROR": "分析出错"}
 
 
+def _continuity_start(ticker: str, slot_date: date) -> date:
+    """CONTINUITY_DAYS before ``slot_date``, or the last session of the name's
+    exchange when that is longer ago (Lunar New Year: 11 days in 2027)."""
+    last = market_calendar().last_session(ticker, slot_date - timedelta(days=1))
+    return min(slot_date - timedelta(days=CONTINUITY_DAYS), last)
+
+
 def previous_decisions(records: dict, session: str, slot_date: date) -> dict[str, Any]:
-    """ticker -> its latest scheduled brief-arm decision of ``session`` in the
-    CONTINUITY_DAYS before ``slot_date`` (manual reruns and the feeds arm are
-    not the pipeline's own view)."""
-    since = (slot_date - timedelta(days=CONTINUITY_DAYS)).isoformat()
+    """ticker -> its latest scheduled brief-arm decision of ``session`` since
+    :func:`_continuity_start` and before ``slot_date`` (manual reruns and the
+    feeds arm are not the pipeline's own view)."""
     latest: dict[str, Any] = {}
     for record in records.values():
         day = str(record.date)[:10]
         if (record.session != session or record.arm != "brief" or record.trigger == "manual"
-                or not since <= day < slot_date.isoformat()):
+                or not _continuity_start(record.ticker, slot_date).isoformat() <= day < slot_date.isoformat()):
             continue
         current = latest.get(record.ticker)
         if current is None or (day, _attempt_of(record.run_id)) > (str(current.date)[:10],
@@ -934,7 +941,7 @@ def previous_decisions(records: dict, session: str, slot_date: date) -> dict[str
 
 def continuity_line(previous: Any | None, code: str | None) -> str | None:
     """``  上次 MM-DD：X，本次不变/本次改为 Y``; None for a name with no
-    analysis in the CONTINUITY_DAYS before (nothing to compare)."""
+    earlier analysis (:func:`previous_decisions`: nothing to compare)."""
     if previous is None:
         return None
     before = DECISION_WORDS.get(previous.decision, str(previous.decision))
@@ -943,29 +950,25 @@ def continuity_line(previous: Any | None, code: str | None) -> str | None:
     return f"  上次 {str(previous.date)[5:10]}：{before}，{change}"
 
 
-def previous_slot(config: PipelineConfig, session: str, slot_date: date) -> date | None:
-    """The latest earlier date (within CONTINUITY_DAYS) the session has a
-    funnel snapshot for — the slot before this one."""
+def previous_slot(config: PipelineConfig, session: str, slot_date: date, ticker: str) -> date | None:
+    """The ticker's slot before this one: the latest earlier date (since
+    :func:`_continuity_start`) the session has a funnel snapshot for, but for
+    the days the ticker was left out because its exchange was closed."""
     from pipeline.funnel import snapshot_path
 
-    for back in range(1, CONTINUITY_DAYS + 1):
+    for back in range(1, (slot_date - _continuity_start(ticker, slot_date)).days + 1):
         day = slot_date - timedelta(days=back)
-        if snapshot_path(config.state_dir, session, day).exists():
+        if not exchange_closed(ticker, day) and snapshot_path(config.state_dir, session, day).exists():
             return day
     return None
 
 
 def stopped_lines(previous: dict[str, Any], tickers: list, analysed: list, held: set[str] | None,
-                  threshold: str, last_slot: date | None = None) -> list[str]:
-    """Names analysed in the slot before (``last_slot``), not analysed now, with
+                  threshold: str, last_slot: Callable[[str], date | None]) -> list[str]:
+    """Names analysed in their slot before (``last_slot``), not analysed now, with
     why (held names have their own alerts; a core name skipped as unchanged
     and a name whose exchange is closed are still followed). Shown once, on
     the first slot they drop out."""
-    if not previous or last_slot is None:
-        return []
-    # Only names analysed in the slot just before: a drop is shown once, on
-    # the first slot after it, even if that slot analysed nothing else.
-    last_day = last_slot.isoformat()
     now = {t.ticker.upper() for t in analysed}
     held_u = {h.upper() for h in (held or set())}
     by_ticker = {t.ticker.upper(): t for t in tickers}
@@ -973,7 +976,12 @@ def stopped_lines(previous: dict[str, Any], tickers: list, analysed: list, held:
     out = []
     for ticker, record in sorted(previous.items()):
         upper = ticker.upper()
-        if str(record.date)[:10] != last_day or upper in now or upper in held_u:
+        if upper in now or upper in held_u:
+            continue
+        # Only a name analysed in the slot just before: a drop is shown once, on
+        # the first slot after it, even if that slot analysed nothing else.
+        last_day = str(record.date)[:10]
+        if (day := last_slot(ticker)) is None or day.isoformat() != last_day:
             continue
         t = by_ticker.get(upper)
         if t is not None and t.trigger in ("core-unchanged", "core-session-off", "exchange-closed"):
@@ -1261,12 +1269,11 @@ def build_digest(config: PipelineConfig, session: str, slot_date: date, now: dat
             lines.append(f"{t.head()} → 简报评估 fail，未分析")
             if notes.get(t.ticker):
                 lines.append(t.note_line(notes[t.ticker]))
-    try:
-        last_slot = previous_slot(config, session, slot_date)
-    except Exception:
-        last_slot = None
-    stopped = stopped_lines(previous, tickers, analysed, held,
-                            f"{threshold:g}" if threshold is not None else "触发线", last_slot)
+    stopped: list[str] = []
+    with contextlib.suppress(Exception):  # costs this section, never the digest
+        stopped = stopped_lines(previous, tickers, analysed, held,
+                                f"{threshold:g}" if threshold is not None else "触发线",
+                                lambda ticker: previous_slot(config, session, slot_date, ticker))
     if stopped:
         lines += ["", f"停止跟踪（{len(stopped)}）"] + stopped
 

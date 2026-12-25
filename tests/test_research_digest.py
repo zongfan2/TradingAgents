@@ -1254,6 +1254,27 @@ def test_a_name_of_a_closed_exchange_is_listed_with_the_reason_not_as_dropped(tm
     assert not any("停止跟踪" in line or "今日不在股票池" in line for line in lines)
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize(("ticker", "analysed", "closed", "back"), [
+    ("0981.HK", "2026-12-24", ["2026-12-25"], "2026-12-28"),
+    ("688981.SS", "2027-02-04", ["2027-02-05", "2027-02-10", "2027-02-11", "2027-02-12"], "2027-02-15"),
+])
+def test_a_name_dropped_after_its_exchanges_holiday_is_listed_once(tmp_path, ticker, analysed, closed, back):
+    """The slots in between ran for the other exchange's names."""
+    cfg = config(tmp_path)
+    write_decision(cfg, ticker=ticker, session="cn", plan=None, date_iso=analysed, decision="HOLD")
+    funnel = cfg.state_dir / "funnel" / "cn"
+    funnel.mkdir(parents=True)
+    after = (date.fromisoformat(back) + timedelta(days=1)).isoformat()
+    for day in (analysed, *closed, back, after):
+        left_out = [entry(ticker, collect="exchange-closed", trigger="exchange-closed")] if day in closed else []
+        (funnel / f"{day}.json").write_text(json.dumps({"tickers": left_out}), encoding="utf-8")
+    listed = {day: [line for line in build(cfg, "cn", date.fromisoformat(day)).splitlines()
+                    if line.startswith(f"• {ticker}：上次")] for day in (*closed, back, after)}
+    assert listed.pop(back) == [f"• {ticker}：上次 {analysed[5:]} 不操作；今日不在股票池（无简报）"]
+    assert not any(listed.values())
+
+
 def held_slot(cfg, *, mu_plan=SELL_PLAN, **mu_row):
     write_slot(cfg, briefs={"MSFT": ticker_brief("MSFT", 6.0, "bearish — guidance cut."),
                             "NVDA": ticker_brief("NVDA", 7.0, "bearish — x."),

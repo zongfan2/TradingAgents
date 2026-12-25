@@ -121,7 +121,9 @@ name would get no price tape (0981.HK on 12-28, after Hong Kong's Christmas).
   none on these.
 - **Both closed: no slot.** `closed_day("cn", day)`; in 2027 on 01-01, 02-08,
   02-09, 04-05, 06-09 and 10-01. The watchdog, the web UI, the pool's age and
-  every count of slot days follow it, as they do for the us session.
+  every count of slot days follow it, as they do for the us session. The
+  post-catalyst follow-up, which gives a name so many slots, also leaves out the
+  days the name could not run.
 - **One closed: the slot runs for the other's names** (19 more weekdays in
   2027). `pipeline.common.exchange_closed(ticker, day)` names the ones left out:
   the collector writes no brief for them and the runner starts no run, each

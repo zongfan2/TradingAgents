@@ -49,7 +49,8 @@ closed that day while another of the session's trades (2026-12-26, funnel code
     rows served (`inputs.ticker_brief.path`: a brief written after the event
     may name the next event or `none` instead) — is within
     `post_catalyst_sessions` slot days of the slot (the slot day counted; a
-    holiday without a slot is not, orchestrator.md).
+    holiday without a slot is not, nor a day the ticker is left out because
+    its own exchange is closed, orchestrator.md).
 
   It is a `catalyst` job (no new ledger trigger value) flagged
   `post-catalyst`, brief arm only — never paired (a macro `fail` slot runs

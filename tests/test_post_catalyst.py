@@ -102,6 +102,22 @@ def test_a_nyse_holiday_does_not_use_up_a_follow_up_session(slot, due):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(("ticker", "slot", "due"), [
+    # The mainland closed on 2027-02-05 and reopened on the 15th. Hong Kong traded on the 5th and from the 10th on.
+    ("688981.SS", date(2027, 2, 15), 1),
+    ("688981.SS", date(2027, 2, 17), 3),
+    ("688981.SS", date(2027, 2, 18), None),
+    ("0981.HK", date(2027, 2, 10), 2),
+    ("0981.HK", date(2027, 2, 15), None),
+])
+def test_a_follow_up_counts_the_days_its_exchange_trades(ticker, slot, due):
+    end = date(2027, 2, 4)
+    got = ar.post_catalyst_due(ticker, _info(end, brief_date=slot), session="cn", slot_date=slot, settings=ON,
+                               decision_rows=[_row("2027-02-04", ticker, session="cn")])
+    assert got == (None if due is None else (due, end))
+
+
+@pytest.mark.unit
 def test_a_follow_up_needs_the_rule_on_todays_brief_and_an_earlier_catalyst_run():
     end = date(2026, 8, 6)
     rows = [_row("2026-08-05", "AVGO")]
