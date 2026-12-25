@@ -3,7 +3,7 @@ import logging
 import os
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, NamedTuple
 
 import numpy as np
@@ -13,7 +13,7 @@ from stockstats import wrap
 from yfinance.exceptions import YFRateLimitError
 
 from .config import get_config
-from .market_calendar import last_session
+from .market_calendar import is_us_listing, last_session
 from .symbol_utils import NoMarketDataError, normalize_symbol, session_for_ticker
 from .utils import safe_ticker_component
 
@@ -30,9 +30,10 @@ MAX_OHLCV_STALE_DAYS = 10
 # at all (weekend, holiday) cannot trigger a download on every call.
 OHLCV_CACHE_TTL_SECONDS = 900
 
-# A frame whose newest priced row is this many weekdays or more before the
-# requested date is incomplete (specs/ohlcv-fallback.md): a normal pre-market
-# run misses 0 weekdays, a one-day market holiday 1.
+# Outside the US, whose holidays are known, a frame whose newest priced row is
+# this many weekdays or more before the requested date is incomplete
+# (specs/ohlcv-fallback.md): a normal pre-market run misses 0 weekdays, a
+# one-day market holiday 1.
 INCOMPLETE_MIN_MISSING_WEEKDAYS = 2
 
 # An adjusted High or Low may miss its own Open or Close by float rounding
@@ -228,16 +229,23 @@ def unusable_bars(raw: pd.DataFrame, curr_date_dt: pd.Timestamp) -> list[pd.Time
 
 
 def incomplete_reason(
-    priced: pd.DataFrame, tail: list[pd.Timestamp], curr_date_dt: pd.Timestamp
+    priced: pd.DataFrame, tail: list[pd.Timestamp], curr_date_dt: pd.Timestamp, canonical: str
 ) -> str | None:
-    """Why a priced frame (``Date`` column, rows on or before the requested
-    date) cannot be trusted to reach ``curr_date_dt``; None when it can."""
+    """Why a priced frame of ``canonical`` (``Date`` column, rows on or before
+    the requested date) cannot be trusted to reach ``curr_date_dt``; None when
+    it can. A US listing must reach the last regular session before that date;
+    other markets' holidays are not known, so there a missing weekday passes."""
     if tail:
         shown = ", ".join(day.strftime("%Y-%m-%d") for day in tail[:3])
         return f"no prices for {shown}{' …' if len(tail) > 3 else ''}"
     if priced is None or priced.empty or "Date" not in priced.columns:
         return "no priced rows"
     newest = pd.to_datetime(priced["Date"]).max().normalize()
+    if is_us_listing(canonical):
+        expected = last_session(canonical, curr_date_dt.date() - timedelta(days=1))
+        if newest.date() < expected:
+            return f"newest priced row is {newest.date()}, expected {expected}"
+        return None
     missing = int(np.busday_count(
         (newest + pd.Timedelta(days=1)).date(), curr_date_dt.normalize().date()
     ))
@@ -427,8 +435,8 @@ def load_finished_ohlcv(
     """
     canonical = normalize_symbol(symbol)
     day = pd.to_datetime(last_day).normalize()
-    # The fallback triggers count weekdays to the day after ``last_day``, as a
-    # pre-market graph run does, but see no row of that day: the graph's read
+    # The fallback triggers judge the rows for the day after ``last_day``, as in
+    # a pre-market graph run, but see no row of that day: the graph's read
     # does, and can take the other source.
     loaded = _load_ohlcv(
         symbol, last_day, due=day + pd.Timedelta(days=1), log_date=requested_date, final_at=final_at
@@ -465,7 +473,7 @@ def _load_ohlcv(
     final_at: datetime | None = None,
 ) -> _LoadedOhlcv:
     """The one OHLCV read behind both loaders above. ``due`` is the date the
-    completeness rule counts weekdays to, ``log_date`` the event log's
+    completeness rule judges the rows for, ``log_date`` the event log's
     requested date; both default to ``curr_date``. A cache file of either
     source written before ``final_at`` is not served; None (the graph) sets
     no such limit."""
@@ -545,7 +553,7 @@ def _load_ohlcv(
     # Filter to curr_date to prevent look-ahead bias in backtesting
     data = data[data["Date"] <= curr_date_dt]
 
-    reason = incomplete_reason(data, tail, curr_date_dt if due is None else due)
+    reason = incomplete_reason(data, tail, curr_date_dt if due is None else due, canonical)
     if reason is not None:
         fallback = _fallback_ohlcv(
             symbol,

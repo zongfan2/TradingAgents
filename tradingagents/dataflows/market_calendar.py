@@ -83,12 +83,18 @@ def last_nyse_session(day: date) -> date:
     return day
 
 
+def is_us_listing(symbol: str) -> bool:
+    """Whether ``symbol`` is spelled like a US listing (it then trades on the
+    NYSE's days)."""
+    return _US_LISTING.fullmatch(symbol.strip().upper()) is not None
+
+
 def last_session(symbol: str, day: date) -> date:
     """The latest day on or before ``day`` on which ``symbol``'s market can
     have traded: a regular NYSE session for a US listing, a weekday for any
     other symbol. A holiday this does not know makes a reader see a missing
     session, never a complete one that is a session short."""
-    if _US_LISTING.fullmatch(symbol.strip().upper()):
+    if is_us_listing(symbol):
         return last_nyse_session(day)
     while day.weekday() >= 5:
         day -= timedelta(days=1)

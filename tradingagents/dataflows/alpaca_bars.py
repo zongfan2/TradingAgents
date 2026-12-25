@@ -10,7 +10,7 @@ Only plain US equity symbols are eligible. The free data plan serves SIP
 history up to 15 minutes ago, so ``end`` is always at least
 ``SIP_DELAY`` in the past. Bars are split- and dividend-adjusted by default,
 like yfinance's ``auto_adjust=True``; ``adjustment="split"`` gives split-only
-bars (the daily review's benchmark read, specs/daily-review.md R2).
+bars (the pipeline's own readers: specs/daily-review.md R2, pipeline/daily_bars.py).
 """
 
 from __future__ import annotations
@@ -112,9 +112,11 @@ def _keys() -> tuple[str, str]:
     return api_key, secret
 
 
-#: ``adjustment`` values: ``all`` (split and dividend, the fallback's own and
-#: the default) or ``split`` (split only — the daily review's Yahoo basis).
-ADJUSTMENTS = ("all", "split")
+#: ``adjustment`` values: ``all`` (split and dividend, the analysis loader's
+#: fallback and the default), ``split`` (split only — the basis of Yahoo's
+#: ``auto_adjust=False`` closes, which the pipeline's own readers use) or
+#: ``raw`` (as traded; against ``split`` it dates the splits).
+ADJUSTMENTS = ("all", "split", "raw")
 
 
 def fetch_daily_ohlcv(canonical: str, start: datetime, *, now: datetime | None = None,
@@ -151,7 +153,7 @@ def fetch_daily_ohlcv(canonical: str, start: datetime, *, now: datetime | None =
         timeframe=TimeFrame.Day,
         start=start,
         end=end,
-        adjustment=Adjustment.SPLIT if adjustment == "split" else Adjustment.ALL,
+        adjustment=Adjustment(adjustment),
         feed=DataFeed.SIP,
     )
     client = _bars_client(api_key, secret)

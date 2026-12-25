@@ -70,8 +70,10 @@ def cli_utils(monkeypatch):
     """Import cli.utils with a fresh environment so module-level state is consistent."""
     import importlib
 
+    import cli.main
     import cli.utils as cli_utils_module
-    return importlib.reload(cli_utils_module)
+    yield importlib.reload(cli_utils_module)
+    importlib.reload(cli.main)  # it star-imports cli.utils: no later test sees the old names
 
 
 def test_ensure_api_key_returns_existing(monkeypatch, cli_utils):

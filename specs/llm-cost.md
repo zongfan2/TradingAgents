@@ -180,8 +180,8 @@ caches common prefixes automatically. Behavior is otherwise unchanged
   total change from the last close before the HOLD stays below
   `CORE_MOVE_TOTAL_PCT` = 8 %; daily closes from the price tape's source
   (`price_tape.fetch_daily_closes`). No data, a read failure, a tape behind
-  the last session, no session before the HOLD, a split (the tape refuses
-  one) or a gap among the sessions is doubt. Any doubt runs the
+  the last session, no session before the HOLD, a split since the close before
+  it (only the closes after one are read) or a gap among the sessions is doubt. Any doubt runs the
   ticker. Funnel trigger code
   `core-unchanged` (excluded) with the age, score, threshold and the
   largest session / total move.

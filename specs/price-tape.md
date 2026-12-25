@@ -26,12 +26,15 @@ for them (each search is $0.01, and the collector is capped at 10).
 
 `pipeline.price_tape.render_tape(ticker, as_of)`: the last 10 daily closes
 **strictly before** `as_of` (no partial day, no look-ahead) with the
-session-over-session change, from yfinance daily history
-(`auto_adjust=False`, the pool builder gate's source; yfinance still
-split-adjusts every Close before a split, so any split in the fetched
-~2 months, inside the window or after a past `as_of` (backfill, re-evaluation),
-makes the tape unavailable rather than show rescaled closes). Sessions in the last
-3 with |change| ≥ 5% (as shown, to 2 decimals) are marked ⚠; closes below 1
+session-over-session change, from the reader the pool builder's gate uses
+(`pipeline/daily_bars.py`, ohlcv-fallback.md "Pipeline readers": Yahoo, or
+Alpaca for a US listing whose Yahoo bars have a gap). Its closes leave
+dividends out but are adjusted for splits: every close before a split stands
+on a scale no source quoted that day. So only the closes from the newest split
+on are used, whether it lies inside the window or after a past `as_of`
+(backfill, re-evaluation). Until 2026-12-25 any split in the ~2 months read
+made the tape unavailable: SNDK had none from its split on 2026-11-20 on.
+Sessions in the last 3 with |change| ≥ 5% (as shown, to 2 decimals) are marked ⚠; closes below 1
 are shown to 4 decimals, others to 2. Non-positive or NaN closes are left out,
 and the session after one shows no change (a move across the gap spans two
 sessions); so does the session after one with no bar at all (a suspension:
@@ -129,7 +132,9 @@ Collector cost per brief ≈ $0.13 with 10 searches (from ≈ $0.25).
 
 1. The tape never includes the `as_of` session or later; ⚠ marks only the
    last 3 sessions at |change| ≥ 5%; failures render "unavailable". A NYSE
-   holiday before `as_of` or inside the tape costs a us ticker nothing.
+   holiday before `as_of` or inside the tape costs a us ticker nothing, nor
+   does a gap in Yahoo's prices that Alpaca fills; a split costs the closes
+   before it.
 2. The collector prompt and the ticker evaluation prompt carry the same
    tape when both reads agree (each reads at its own run time); macro evaluation prompts carry none.
 3. The evaluator prompt states the tape and citation severity rules.

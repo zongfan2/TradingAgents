@@ -120,9 +120,11 @@ Hard requirements:
   `low_score_streak` (silence is decay, not deletion).
 - `watch`: gate `watch`, or score in the [exit, entry) band, or gate `fail`
   with score ≥ entry threshold (strong narrative, broken structure — worth
-  watching, not entering); never triggers collection or analysis; promoted
-  only via the normal enter rule. Gate `fail` with score < entry threshold is
-  dropped entirely.
+  watching, not entering), or no gate verdict with score ≥ exit threshold (the
+  prices could not be judged, pool-builder.md stage 3; `technical` is then
+  `fail` without bands); never triggers collection or analysis; promoted
+  only via the normal enter rule. A judged gate `fail` with score < entry
+  threshold is dropped entirely.
 - A ticker in `removed` may re-enter on a later day via the normal enter rule.
 
 ## Reading rule (consumers, normative)

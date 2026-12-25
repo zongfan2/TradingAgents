@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from pipeline import daily_bars
 from pipeline.common import atomic_write, closed_day, nyse_calendar
 from pipeline.config import PipelineConfig, load_config
 
@@ -543,6 +544,53 @@ def _read_benchmark(ticker: str, read, day: date, now: datetime, *, quote, deadl
             "failure": None, "provenance": provenance}
 
 
+def _yahoo_closes(ticker: str) -> list[tuple[date, float]]:
+    """Yahoo's closes over about two months, adjusted for splits: right for
+    returns, so a split (SNDK 8:1, 2026-11-20) costs the review no name."""
+    return [(bar[0], bar[4]) for bar in daily_bars.yahoo(ticker, "2mo").rows]
+
+
+class _SecondSource:
+    """``secondary``'s closes for the US names whose Yahoo series lacks a close
+    of a recent session the benchmark traded (``day`` the newest one)."""
+
+    def __init__(self, secondary, day: date, now: datetime, deadline: float, monotonic) -> None:
+        self.secondary, self.day, self.now = secondary, day, now
+        self.deadline, self.monotonic = deadline, monotonic
+        self.failures = 0  # in a row: each can take two request deadlines
+        self.served: list[str] = []
+
+    def series(self, ticker: str, series: list, traded: set[date]) -> list | None:
+        """The source's whole series when it prices the day and ``series``
+        does not, or else more of the scoreboard's sessions (the newest of
+        ``traded``); None to keep ``series``."""
+        recent = set(sorted(traded)[-SCOREBOARD_SESSIONS - 1:])
+
+        def priced(rows: list) -> tuple[bool, int]:
+            days = {d for d, c in rows if c is not None} & recent
+            return self.day in days, len(days)
+
+        if priced(series)[1] == len(recent) or self.failures >= daily_bars.MAX_FAILURES:
+            return None
+        from tradingagents.dataflows import alpaca_bars
+
+        if self.monotonic() + 2 * alpaca_bars.REQUEST_DEADLINE_S + alpaca_bars.RETRY_PAUSE_S > self.deadline:
+            return None
+        try:
+            start = self.day - timedelta(days=BENCHMARK_HISTORY_DAYS)
+            other = _final_closes(self.secondary(ticker, start, self.now), self.now)
+        except Exception as exc:
+            logger.warning("daily review: Alpaca closes for %s unavailable (%s)", ticker, type(exc).__name__)
+            # A symbol it has no bars for says nothing about the next one.
+            self.failures += type(exc).__name__ != "NoMarketDataError"
+            return None
+        self.failures = 0
+        if priced(other) <= priced(series):
+            return None
+        self.served.append(ticker)
+        return other
+
+
 def closes(tickers: set[str], fetch=None, budget_s: float = PRICE_BUDGET_S, *, first=(),
            stats: dict | None = None, day: date | None = None, quote=None,
            now: datetime | None = None, fill: set[str] | None = None, secondary=None,
@@ -557,10 +605,11 @@ def closes(tickers: set[str], fetch=None, budget_s: float = PRICE_BUDGET_S, *, f
     one quote round trip each, from the shared budget). With ``day``, the US
     benchmark is read by :func:`_read_benchmark` (``secondary``: Alpaca's
     split-only closes; ``benchmark_cache``: the cache directory), and a
-    degraded read is described in ``stats["benchmark"]``."""
+    degraded read is described in ``stats["benchmark"]``. Its sessions are
+    then the calendar of the US names after it: one a name's series lacks is
+    a None row, so no change spans it, and a name lacking any is read again
+    from ``secondary``, whole (``stats["alpaca_tickers"]``)."""
     import time as _time
-
-    from pipeline import price_tape
 
     order = [t for t in dict.fromkeys(first) if t in tickers] + sorted(set(tickers) - set(first))
     out, failed, skipped, filled = {}, 0, 0, []
@@ -569,15 +618,16 @@ def closes(tickers: set[str], fetch=None, budget_s: float = PRICE_BUDGET_S, *, f
     benchmark: dict[str, dict] = {}  # ticker -> how its degraded read was served
     now = now or datetime.now(timezone.utc)
     deadline = _time.monotonic() + budget_s
-    # Split-adjusted closes are right for returns: a split (SNDK 8:1,
-    # 2026-11-20) must not cost the review two months of a name.
-    read = fetch or (lambda t: price_tape.fetch_daily_closes(t, allow_splits=True))
+    read = fetch or _yahoo_closes
+    traded: set[date] = set()  # the benchmark's sessions up to the day, once it is read
+    second = None if day is None or secondary is None else _SecondSource(secondary, day, now, deadline, _time.monotonic)
     for i, ticker in enumerate(order):
         if _time.monotonic() > deadline:
             skipped = len(order) - i
             logger.warning("daily review: price budget spent — %d tickers skipped", skipped)
             break
         fill_close = day is not None and (fill is None or ticker in fill)
+        failure = "no-usable-close"
         if day is not None and ticker == BENCHMARKS["us"]:
             got = _read_benchmark(ticker, read, day, now, quote=quote, deadline=deadline, monotonic=_time.monotonic,
                                   secondary=secondary, fill_close=fill_close,
@@ -589,24 +639,33 @@ def closes(tickers: set[str], fetch=None, budget_s: float = PRICE_BUDGET_S, *, f
                 failed_names[ticker] = got["failure"]
                 continue
             series = got["series"]
+            traded = {d for d, c in series if c is not None and d <= day}
             if got["filled"]:
                 filled.append(ticker)
             if got["unfilled"]:
                 unfilled[ticker] = got["unfilled"]
         else:
+            series, was_filled = [], False
             try:
-                bars = read(ticker)
+                # An unusable close stays in place as None: a change never spans it.
+                series = [(d, c if c == c and c > 0 else None) for d, c in read(ticker)]
             except Exception as exc:
                 logger.warning("daily review: closes for %s unavailable (%s)", ticker, type(exc).__name__)
-                failed += 1
-                failed_names[ticker] = type(exc).__name__
-                continue
-            # An unusable close stays in place as None: a change never spans it.
-            series = [(d, c if c == c and c > 0 else None) for d, c in bars]
-            if fill_close:
-                series, was_filled = fill_day_close(ticker, series, day, now, quote, unfilled)
-                if was_filled:
-                    filled.append(ticker)
+                failure = type(exc).__name__
+            else:
+                if fill_close:
+                    series, was_filled = fill_day_close(ticker, series, day, now, quote, unfilled)
+            if traded and nyse_calendar().is_us_listing(ticker):
+                other = None if second is None else second.series(ticker, series, traded)
+                if other is not None:
+                    series, was_filled = other, False
+                    if any(d == day and c is not None for d, c in series):
+                        unfilled.pop(ticker, None)
+                listed = {d for d, _c in series}
+                omitted = [(d, None) for d in traded - listed if listed and min(listed) < d < max(listed)]
+                series = sorted([*series, *omitted], key=lambda bar: bar[0])
+            if was_filled:
+                filled.append(ticker)
         if any(c is not None for _d, c in series):
             out[ticker] = series
             before = [c for d, c in series if day is not None and d < day]
@@ -615,12 +674,14 @@ def closes(tickers: set[str], fetch=None, budget_s: float = PRICE_BUDGET_S, *, f
                 unfilled[ticker] = "previous-close-missing"  # the day is listed, its change still unknown
         else:
             failed += 1
-            failed_names[ticker] = "no-usable-close"
+            failed_names[ticker] = failure
     if stats is not None:
         stats.update(skipped=skipped, failed=failed, quote_filled=len(filled), quote_filled_tickers=sorted(filled),
                      failed_tickers=dict(sorted(failed_names.items())), unfilled=dict(sorted(unfilled.items())))
         if benchmark:
             stats["benchmark"] = benchmark
+        if second is not None and second.served:
+            stats["alpaca_tickers"] = sorted(second.served)
     return out
 
 
@@ -1265,8 +1326,9 @@ def build_facts(config: PipelineConfig, day: date, *, prices: dict | None = None
                                 # which reads failed and why a missing close was not filled (diagnosis)
                                 "failed_tickers": price_stats.get("failed_tickers", {}),
                                 "unfilled": price_stats.get("unfilled", {})}
-        if price_stats.get("unpriced_tickers"):
-            facts["price_reads"]["unpriced_tickers"] = price_stats["unpriced_tickers"]
+        for key in ("unpriced_tickers", "alpaca_tickers"):
+            if price_stats.get(key):
+                facts["price_reads"][key] = price_stats[key]
         if price_stats.get("benchmark"):  # a degraded SPY read: where it came from and up to when
             facts["price_reads"]["benchmark"] = price_stats["benchmark"]
     fallback = ohlcv_fallback_facts(day)
@@ -1412,6 +1474,7 @@ fills 每笔带 order_kind：entry 为入场，stop 为止损单成交，target 
 other 为其他来源（如人工），unknown 为查不到；止损和止盈是计划内的成交，不是异常；
 failed_tickers / unfilled 列出读取失败和未能补价的股票及原因，提到行情缺失时引用它们；
 unpriced_tickers 是连续多次复盘都读不到任何行情的历史名单股票（多半已退市或被收购），不算读取失败，不要当作问题报告；
+alpaca_tickers 是 Yahoo 收盘价不全、整段改用 Alpaca 收盘价的美股，数据完整，不是问题；
 benchmark 只在基准 SPY 不是 Yahoo 第一次读取就完整拿到时出现：source 为 yahoo（重读后拿到）、alpaca（Alpaca SIP 日线，
 只做拆股调整，与 Yahoo 口径一致）、cache（本地缓存的此前完整行情）或 null（都不可用），through 为最新一个收盘日，
 problem 为仍未解决的缺口，not_used 为没有采用的来源及原因；需要 through 之后或 problem 所指缺失交易日的 SPY 收盘的涨跌、超额和滚动统计是缺失（null），不是零，提到时要说明；

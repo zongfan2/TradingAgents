@@ -61,6 +61,7 @@ from pathlib import Path
 import yaml
 from pydantic import Field, ValidationError, field_validator
 
+from pipeline import daily_bars
 from pipeline.claude_cli import (
     EnvelopeError,
     call_env,
@@ -201,6 +202,8 @@ VOLUME_CONFIRM_RATIO_ENV = "TRADINGAGENTS_VOLUME_CONFIRM_RATIO"
 #: strategy knobs.
 DOLLAR_VOLUME_WINDOW = 20
 VOLUME_CONFIRM_FAST_WINDOW = 5
+#: Daily sessions the gate reads: twenty weeks of the weekly bands.
+GATE_SESSIONS = 100
 
 
 @dataclass(frozen=True)
@@ -851,33 +854,22 @@ def technical_gate_rule(
     ), rule
 
 
+class DataGap(Exception):
+    """A ticker's bars miss recent prices: there is nothing to judge."""
+
+
 def default_fetch_daily_ohlcv(ticker: str) -> list[OhlcvBar]:
-    """Daily OHLCV via the yfinance library directly.
-
-    Deviation from the spec's "existing yfinance vendor" wording, flagged in
-    review: the ``tradingagents`` vendor functions return LLM-formatted report
-    strings — unusable for band math — so the builder talks to the same data
-    source numerically. ~2 years comfortably covers the 20-week Bollinger
-    window plus the 60-bar minimum.
+    """Two years of daily OHLCV, split-adjusted (:mod:`pipeline.daily_bars`:
+    Yahoo's, or Alpaca's where a US listing's Yahoo bars are incomplete).
+    Raises :class:`DataGap` when a session the bands or the volume averages
+    need has no price: on 2026-12-16 and 12-23 such bars read as ``fail:
+    liquidity`` for every US name. The ``tradingagents`` vendor functions
+    return LLM-formatted report strings, unusable for band math.
     """
-    import yfinance as yf  # deferred: pipeline components stay import-light
-
-    frame = yf.Ticker(ticker).history(period="2y", interval="1d", auto_adjust=False)
-    bars: list[OhlcvBar] = []
-    for index, row in frame.iterrows():
-        moment = index.to_pydatetime() if hasattr(index, "to_pydatetime") else index
-        day = moment.date() if isinstance(moment, datetime) else moment
-        bars.append(
-            (
-                day,
-                float(row["Open"]),
-                float(row["High"]),
-                float(row["Low"]),
-                float(row["Close"]),
-                float(row["Volume"]),
-            )
-        )
-    return bars
+    bars = daily_bars.read(ticker, "2y", GATE_SESSIONS)
+    if bars.gap is not None:
+        raise DataGap(bars.gap)
+    return [bar for bar in bars.rows if daily_bars.priced(bar)]
 
 
 def _gate_snapshots(
@@ -887,22 +879,23 @@ def _gate_snapshots(
     session: str | None = None,
     gate_rules_out: dict[str, str] | None = None,
 ) -> dict[str, TechnicalBlock | None]:
-    """Gate every ticker in the day's evaluation universe. A fetch failure —
-    or a gate computation error on one ticker's pathological bars — is
-    ``None`` (R4 degrade, don't die: one bad tape never takes down the whole
-    slot's pool): candidates route as gate ``fail`` with no band or liquidity
-    snapshot (numbers are never fabricated), existing members record the same
-    snapshot but **freeze** their ``gate_fail_streak`` (an infra error is not
-    a structural verdict), and core annotation is simply skipped."""
+    """Gate every ticker in the day's evaluation universe. A fetch failure, a
+    gap in the prices — or a gate computation error on one ticker's
+    pathological bars — is ``None``, no verdict (R4 degrade, don't die: one
+    bad tape never takes down the whole slot's pool): the snapshot records
+    gate ``fail`` with no band or liquidity numbers (they are never
+    fabricated), a candidate is watched on its score alone and never enters,
+    existing members **freeze** their ``gate_fail_streak`` (an infra error is
+    not a structural verdict), and core annotation is simply skipped."""
     snapshots: dict[str, TechnicalBlock | None] = {}
     for ticker in sorted(set(tickers)):
         try:
             bars = list(fetch(ticker))
         except Exception as exc:
-            logger.warning("OHLCV fetch failed for %s — gate 'fail', no bands: %s", ticker, exc)
+            logger.warning("no usable OHLCV for %s — no gate verdict, no bands: %s", ticker, exc)
             snapshots[ticker] = None
             if gate_rules_out is not None:
-                gate_rules_out[ticker] = "fetch-error"
+                gate_rules_out[ticker] = "data-gap" if isinstance(exc, DataGap) else "fetch-error"
             continue
         try:
             snapshots[ticker], rule = technical_gate_rule(bars, rules, session)
@@ -1048,6 +1041,7 @@ def apply_lifecycle(
             continue
         technical = gate_block(ticker)
         gate = technical.gate
+        judged = gates.get(ticker) is not None  # False: no usable prices, so no verdict
         if gate == "pass" and nomination.score >= rules.entry_threshold:
             result.opportunity.append(
                 OpportunityEntry(
@@ -1072,10 +1066,13 @@ def apply_lifecycle(
             gate == "watch"
             or (gate == "pass" and nomination.score >= rules.exit_threshold)
             or (gate == "fail" and nomination.score >= rules.entry_threshold)
+            or (not judged and nomination.score >= rules.exit_threshold)
         ):
             # gate watch; or score in the [exit, entry) band; or strong
-            # narrative on broken structure — watch, never enter.
-            if gate == "watch":
+            # narrative on broken structure; or no verdict — watch, never enter.
+            if not judged:
+                why = f"no usable price data, score {nomination.score:g}"
+            elif gate == "watch":
                 why = f"gate watch, score {nomination.score:g}"
             elif gate == "pass":
                 why = (
@@ -1099,7 +1096,7 @@ def apply_lifecycle(
             logger.info(
                 "dropping nominee %s (gate %s, score %.1f)", ticker, gate, nomination.score
             )
-            if gate == "fail":
+            if gate == "fail" and judged:
                 result.funnel[ticker] = (
                     "excluded",
                     "dropped-gate-fail",

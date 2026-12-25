@@ -61,6 +61,7 @@ def get_YFin_data_online(
             priced.reset_index().rename(columns={priced.index.name or "index": "Date"}),
             priceless_tail(data, end_ts),
             end_ts,
+            canonical,
         )
         if reason is not None:
             fallback = _fallback_stock_data(symbol, canonical, start_date, end_date, reason)

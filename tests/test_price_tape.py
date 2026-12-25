@@ -216,29 +216,16 @@ def test_macro_evaluations_keep_their_citation_rules():
 
 
 @pytest.mark.unit
-def test_a_split_inside_the_window_makes_the_tape_unavailable():
+def test_closes_compared_with_a_price_paid_refuse_any_split():
     import pandas as pd
 
     days = pd.to_datetime([f"2026-10-{d}" for d in (27, 28, 29, 30)])
     frame = pd.DataFrame({"Close": [100.0, 101.0, 25.5, 25.0], "Stock Splits": [0.0, 0.0, 4.0, 0.0]}, index=days)
     with pytest.raises(ValueError, match="split"):
         pt.closes_from_history("X", frame)
-    split_fetch = lambda t: pt.closes_from_history(t, frame)  # noqa: E731
-    assert pt.render_tape("X", date(2026, 11, 2), fetch=split_fetch) == pt.UNAVAILABLE
     frame["Stock Splits"] = 0.0
     assert pt.closes_from_history("X", frame) == [
         (date(2026, 10, d), c) for d, c in ((27, 100.0), (28, 101.0), (29, 25.5), (30, 25.0))]
-
-
-@pytest.mark.unit
-def test_a_split_after_a_past_as_of_also_makes_the_tape_unavailable():
-    import pandas as pd
-
-    days = pd.bdate_range("2026-10-01", periods=25)  # through 11-04
-    frame = pd.DataFrame({"Close": [100.0 + i for i in range(25)], "Stock Splits": 0.0}, index=days)
-    frame.loc[days[12], "Stock Splits"] = 4.0  # 13 bars before the frame's end, after the backfilled tape starts
-    backfill = date(2026, 10, 20)
-    assert pt.render_tape("X", backfill, fetch=lambda t: pt.closes_from_history(t, frame)) == pt.UNAVAILABLE
 
 
 @pytest.mark.unit

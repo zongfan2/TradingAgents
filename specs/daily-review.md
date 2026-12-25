@@ -138,7 +138,17 @@ prompt):
   of a market that traded (a suspension), `previous-close-missing` — is
   under ⚠️ 当天收盘或涨跌缺失.
   A truncated read is a fact in the prompt and a warning line in the
-  message, never a quiet null;
+  message, never a quiet null.
+  **US names with a hole (2026-12-25).** On 2026-12-23 Yahoo priced the day
+  and not the session before, so 14 names had no daily move. The sessions SPY
+  traded (its read comes first, next item) are the calendar for every US name
+  after it: a name whose Yahoo series lacks a close of one of the newest 21
+  (the day and the scoreboard's 20 before it) is read again from Alpaca's
+  split-only bars, and that series is used whole when it prices the day and
+  Yahoo's does not, or else more of the 21. Such names are listed in `alpaca_tickers`; the prompt says their data is complete.
+  The read is tried only while the budget covers the adapter's worst case, and
+  no more after 2 failures in a row. A session SPY traded that the series
+  still omits becomes a None row, so no change spans it;
 - **the US benchmark's read (2026-12-22).** On 2026-12-17 Yahoo returned an
   empty two-month SPY history: no prior close, so every US name's excess and
   all 20 scoreboard sessions were empty. SPY (the review's read of the `us`

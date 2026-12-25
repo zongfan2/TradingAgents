@@ -31,8 +31,9 @@ price structure must confirm it.
    pattern. Core tickers are also re-scored (score is informative for core —
    it never gates coverage).
 3. **Technical gate** (deterministic, no LLM): for each nominated non-core
-   ticker, fetch daily OHLCV via the existing yfinance vendor, resample to
-   weekly, compute Bollinger bands (20, 2σ) on both frames, then apply the
+   ticker, read two years of daily OHLCV, split-adjusted
+   (`pipeline/daily_bars.py`, ohlcv-fallback.md "Pipeline readers": Yahoo, or
+   Alpaca where a US listing's Yahoo bars have a gap), resample to weekly, compute Bollinger bands (20, 2σ) on both frames, then apply the
    configured rule set. Default rules (config `pool_gate_rules`, user-tunable —
    these encode strategy, not correctness):
    - **Liquidity floor (hard veto, checked first)**: 20-day average daily
@@ -52,6 +53,14 @@ price structure must confirm it.
      — a catalyst narrative with no volume response is either unseen by the
      market or already priced in; volume alone never hard-fails.
    - `fail` also when price history < 60 trading days.
+   - **No verdict (2026-12-25)** when the bars could not be read
+     (`fetch-error`), a session the rules need has no price (`data-gap`) or
+     the computation fails (`gate-error`). The snapshot then says `fail`
+     without bands or volumes; a member's `gate_fail_streak` is frozen; a
+     nominee is watched on its score alone (≥ the exit threshold, below it
+     `dropped-low-score`) and never enters. Until then such a nominee was
+     dropped as a gate fail below the entry threshold, and an unpriced session
+     read as `liquidity`: on 2026-12-16 and 12-23 for every US name.
    Record the full snapshot (bands, avg dollar volume, volume ratio) in the
    pool entry regardless of outcome.
 4. **Hysteresis + caps** — apply the contract's lifecycle rules and caps

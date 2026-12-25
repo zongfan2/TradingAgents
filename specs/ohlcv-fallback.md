@@ -26,10 +26,15 @@ A Yahoo OHLCV frame (after the look-ahead filter to the requested date) is
 1. **Priceless tail** — a row dated on or before the requested date, after
    the newest row with a Close, has no Close (the session is listed, its
    prices are missing); or
-2. **Short** — its newest priced row is `INCOMPLETE_MIN_MISSING_WEEKDAYS`
-   (2) or more weekdays before the requested date. A normal pre-market run
-   misses 0 weekdays and a one-day market holiday 1; a longer holiday only
-   costs one fallback attempt that is discarded as not newer (rule 4).
+2. **Short** — it stops too early. A US listing's newest priced row must be
+   that of the last regular NYSE session before the requested date
+   (orchestrator.md "US market holidays"); a one-off closure, which that
+   calendar does not know, only costs one fallback attempt that is discarded
+   as not newer (rule 4). For any other symbol the newest priced row must not
+   be `INCOMPLETE_MIN_MISSING_WEEKDAYS` (2) or more weekdays before the
+   requested date: a normal pre-market run misses 0 weekdays, a one-day
+   holiday 1. Until 2026-12-25 US listings followed the weekday rule too, so
+   a graph could run one session behind without a word.
 
 In `load_ohlcv` only, an empty five-year download (`Yahoo Finance returned
 no rows`) is treated the same way. `get_YFin_data_online` keeps upstream
@@ -123,10 +128,10 @@ fallback rules as `load_ohlcv`, applied to finished sessions only.
   the newest bar must be that of the last regular NYSE session up to that day
   (2026-12-25, orchestrator.md "US market holidays"; the last weekday until
   then, so no BUY plan was valid on the first session after a holiday), or of
-  the last weekday for a symbol of another exchange. One
-  missing session fails, where rule 2 lets the graph run on, and so does a
-  one-off closure, which the calendar does not know. It makes no extra request:
-  one missing weekday is still not a reason to ask the fallback.
+  the last weekday for a symbol of another exchange. A missing session has
+  asked the fallback first (rule 2); when that does not reach the last
+  finished session either, the check fails, where the graph runs on. So it
+  does after a one-off closure, which the calendar does not know.
 - **CN/HK exception.** `.SS`, `.SZ` and `.HK` symbols skip the last-session rule
   only (their markets close for whole weeks): a newest bar up to the stale
   guard's 10 calendar days old is tolerated, so an omitted session can go
@@ -156,13 +161,56 @@ fallback rules as `load_ohlcv`, applied to finished sessions only.
   raises at once.
 - **Adjustment (2026-12-22).** `fetch_daily_ohlcv(..., adjustment=)` takes
   `all` — the default, unchanged: split- and dividend-adjusted bars for this
-  fallback — or `split`; any other value raises before a request. The daily
-  review's SPY read asks `split`, the basis of its Yahoo `auto_adjust=False`
-  closes (specs/daily-review.md R2); deadline and retry are the same.
+  fallback —, `split`, or (2026-12-25) `raw`, the prices as traded; any other
+  value raises before a request. The daily review and the pipeline readers
+  below ask `split`, the basis of their Yahoo `auto_adjust=False` closes
+  (specs/daily-review.md R2); deadline and retry are the same.
 - **One failed read per run.** A process (one analysis run) remembers the
   cache files whose Alpaca read failed and does not read them again: a run
   calls the loader once per indicator, and each call would otherwise wait
   out the same failing request.
+
+### Pipeline readers (2026-12-25)
+
+The price tape and the pool's technical gate read Yahoo themselves
+(`Ticker.history`, `auto_adjust=False`) and had no second source. On
+2026-12-16 and 2026-12-23 Yahoo listed the session before the run without
+prices, or gave only a few weeks of history, for every US name: no brief of
+either slot had a price tape, every gate verdict was `fail`, and five nominees
+(GILD, LITE, MRVL, JBL, WOLF) were dropped for it. Both now read
+`pipeline/daily_bars.py`, under the same switch, keys, deadline and retry. It
+is a second reader, not the loader above, because it needs the prices sources
+quote: adjusted for splits, not for dividends.
+
+- **Same basis.** Yahoo's `auto_adjust=False` bars, or Alpaca's `split` ones.
+  Measured on 19 names × 43 sessions: closes at most 0.5 basis points apart,
+  volumes at most 8 % (median ratio 1.00).
+- **Finished sessions only.** A US listing's bars end at the last regular NYSE
+  session past 16:30 New York.
+- **Incomplete** means, for a US listing: Yahoo raised or gave no rows; one of
+  the 5 newest regular sessions has no row; there are fewer rows than the
+  caller needs (16 for the tape, 100 for the gate); or one of that many newest
+  rows has no price. An older omitted session is no trigger: it may be a
+  one-off closure, and would ask again for months.
+- **One source per series.** The series is then read again from Alpaca. The
+  source whose prices reach the newer session serves all of it; at a tie the
+  one that prices more of the sessions needed; at a full tie Yahoo.
+- **The gap is said, not hidden.** A session only the source *not* served
+  prices is a `gap`; so is Yahoo's own problem when Alpaca could not be read.
+  A session neither prices did not trade, and a short history both agree on is
+  a recent listing. With Yahoo alone (fallback off, or another exchange's
+  symbol) an unpriced row among the last 20 is a gap. The gate gives no
+  verdict across a gap (pool-builder.md stage 3); the tape's own rules cover a
+  missing close (price-tape.md P1).
+- **Splits** are those either source knows: Yahoo's `Stock Splits` column, and
+  where Alpaca was read its `raw` closes against its `split` ones (a second
+  request, for the tape only).
+- **Giving up.** After 2 failed Alpaca reads in a row the process stops
+  asking: a pool build reads up to 30 names, and each failure can take two
+  request deadlines. A symbol Alpaca has no bars for does not count.
+- **Event log:** the lines below, with the New York date of the read, for the
+  outcomes `served`, `not-newer` and `failed` (`off` and `ineligible` are the
+  loader's only).
 
 ### Event log (2026-12-15)
 
@@ -213,9 +261,9 @@ on an incomplete frame is appended to that file as one JSON line:
 
 ## Acceptance criteria
 
-1. A frame with a priceless tail or a 2+-weekday gap is served from Alpaca
-   when the fallback is on and Alpaca's bars are newer; never with bars
-   after the requested date.
+1. A frame with a priceless tail, or a US listing's frame that stops before
+   the last regular session, is served from Alpaca when the fallback is on and
+   Alpaca's bars are newer; never with bars after the requested date.
 2. With the fallback off, `load_ohlcv` and `get_YFin_data_online` return
    what they returned before, with no extra network call (`load_ohlcv`
    logs a warning).
@@ -243,3 +291,6 @@ on an incomplete frame is appended to that file as one JSON line:
 10. The plan validator never reads a Yahoo or Alpaca day file written before
     the finished bar was final, whatever the host's date or the file's age; a
     file written since is reused without a request.
+11. The price tape and the gate read a US listing's incomplete Yahoo series
+    whole from Alpaca, or are told its gap; a complete series and another
+    exchange's symbol make no extra request (`tests/test_daily_bars.py`).

@@ -4,9 +4,9 @@ The 2026-11-02/03 briefs got their own recent price action wrong (INTC's
 Nov 2 −8.8% read as a "bounce", SNDK's post-earnings −13.5% day missing,
 MU's late-October rebound described as a "steady decline"): web search is
 an unreliable source for closes. The collector and the evaluator now get
-the last sessions' closes from market data — the same yfinance source the
-pool builder's gate uses — strictly *before* the brief's ``as_of`` date, so
-no partial day and no look-ahead.
+the last sessions' closes from market data — the same reader as the pool
+builder's gate (:mod:`pipeline.daily_bars`) — strictly *before* the brief's
+``as_of`` date, so no partial day and no look-ahead.
 
 Never raises: an unavailable tape renders as such, and the prompts then
 fall back to today's behaviour.
@@ -20,12 +20,16 @@ import re
 from collections.abc import Callable, Sequence
 from datetime import date, datetime, timedelta
 
+from pipeline import daily_bars
 from pipeline.common import nyse_calendar
 
 logger = logging.getLogger("pipeline.price_tape")
 
 #: Sessions shown (before ``as_of``).
 TAPE_SESSIONS = 10
+#: Sessions the closes must cover: the core-skip check looks back 15 and needs
+#: the close before them.
+READ_SESSIONS = 16
 #: A daily move at least this large in the last BIG_MOVE_LOOKBACK sessions
 #: must be explained by the brief (or marked unverified).
 BIG_MOVE_PCT = 5.0
@@ -56,26 +60,21 @@ UNAVAILABLE = (
 )
 
 
-def fetch_daily_closes(ticker: str, allow_splits: bool = False) -> list[Bar]:
-    """Daily closes for the last ~2 months via yfinance (the pool builder's
-    source). ``auto_adjust=False`` leaves dividends out, but yfinance still
-    split-adjusts every Close before a split: a split on or after a tape
-    session — inside the window, or between a past ``as_of`` and today —
-    would rescale closes away from the prices sources quote, so any split in
-    the fetched history raises (the tape is then unavailable; a split before
-    the window costs one tape, a rare and safe miss)."""
-    import yfinance as yf  # deferred: pipeline components stay import-light
-
-    return closes_from_history(ticker, yf.Ticker(ticker).history(period="2mo", interval="1d", auto_adjust=False),
-                               allow_splits=allow_splits)
+def fetch_daily_closes(ticker: str) -> list[Bar]:
+    """Daily closes for the last ~2 months (:mod:`pipeline.daily_bars`:
+    Yahoo's, or Alpaca's where Yahoo's have a gap). They are adjusted for
+    splits, so every close before a split stands on a scale no source quoted
+    that day: only the closes from the newest split on are returned, whether
+    it lies in the window or between a past ``as_of`` and today."""
+    bars = daily_bars.read(ticker, "2mo", READ_SESSIONS, with_splits=True)
+    since = max(bars.splits, default=date.min)
+    return [(bar[0], bar[4]) for bar in bars.rows if bar[0] >= since]
 
 
-def closes_from_history(ticker: str, frame, allow_splits: bool = False) -> list[Bar]:
+def closes_from_history(ticker: str, frame) -> list[Bar]:
     """``(date, close)`` bars from a yfinance history frame; raises on any
-    split in it (see :func:`fetch_daily_closes`) unless ``allow_splits`` —
-    for a reader that only needs returns, which split-adjusted closes keep
-    right (the daily review)."""
-    if not allow_splits and "Stock Splits" in frame and (frame["Stock Splits"].fillna(0) != 0).any():
+    split in it: for a reader that compares a close with a price paid before."""
+    if "Stock Splits" in frame and (frame["Stock Splits"].fillna(0) != 0).any():
         raise ValueError(f"{ticker}: stock split in the fetched history (split-adjusted closes)")
     bars: list[Bar] = []
     for index, row in frame.iterrows():

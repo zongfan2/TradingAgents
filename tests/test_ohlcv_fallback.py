@@ -95,17 +95,20 @@ def test_a_priceless_row_before_a_priced_one_is_not_a_tail():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(("newest", "curr", "incomplete"), [
-    ("2026-12-03", "2026-12-04", False),  # a normal pre-market run
-    ("2026-12-04", "2026-12-04", False),  # after the close
-    ("2026-11-25", "2026-11-27", False),  # Thanksgiving: one weekday missing
-    ("2026-12-04", "2026-12-07", False),  # a weekend
-    ("2026-12-02", "2026-12-07", True),   # two weekdays missing
-    ("2026-11-19", "2026-11-24", True),   # SNDK 11-24: silently five days stale
+@pytest.mark.parametrize(("newest", "curr", "us", "elsewhere"), [
+    ("2026-12-03", "2026-12-04", False, False),  # a normal pre-market run
+    ("2026-12-04", "2026-12-04", False, False),  # after the close
+    ("2026-11-25", "2026-11-27", False, False),  # Thanksgiving: one weekday missing
+    ("2026-12-04", "2026-12-07", False, False),  # a weekend
+    ("2026-12-02", "2026-12-04", True, False),   # one session missing: only the NYSE's calendar is known
+    ("2026-12-02", "2026-12-07", True, True),    # two weekdays missing
+    ("2026-11-19", "2026-11-24", True, True),    # SNDK 11-24: silently five days stale
 ])
-def test_a_frame_two_or_more_weekdays_short_is_incomplete(newest, curr, incomplete):
+def test_a_frame_that_stops_before_the_last_session_is_incomplete(newest, curr, us, elsewhere):
     priced = pd.DataFrame({"Date": [pd.Timestamp(newest)], "Close": [1.0]})
-    assert (su.incomplete_reason(priced, [], pd.Timestamp(curr)) is not None) is incomplete
+    for symbol, incomplete in (("SNDK", us), ("BRK-B", us), ("0700.HK", elsewhere), ("SHOP.TO", elsewhere),
+                               ("BTC-USD", elsewhere), ("GC=F", elsewhere)):
+        assert (su.incomplete_reason(priced, [], pd.Timestamp(curr), symbol) is not None) is incomplete, symbol
 
 
 # ---------------------------------------------------------------------------
@@ -289,11 +292,12 @@ def test_fetch_asks_split_only_bars_only_when_told_and_refuses_other_adjustments
     monkeypatch.setattr(ab, "_bars_client", lambda key, secret: Client())
     ab.fetch_daily_ohlcv("SPY", datetime(2026, 10, 1))
     ab.fetch_daily_ohlcv("SPY", datetime(2026, 10, 1), adjustment="split")
-    assert [str(r.adjustment.value) for r in requests] == ["all", "split"]  # the fallback's default is unchanged
-    for junk in ("raw", "dividend", "ALL", ""):
+    ab.fetch_daily_ohlcv("SPY", datetime(2026, 10, 1), adjustment="raw")
+    assert [str(r.adjustment.value) for r in requests] == ["all", "split", "raw"]  # the default is unchanged
+    for junk in ("dividend", "ALL", ""):
         with pytest.raises(ValueError, match="adjustment"):
             ab.fetch_daily_ohlcv("SPY", datetime(2026, 10, 1), adjustment=junk)
-    assert len(requests) == 2  # refused before any request
+    assert len(requests) == 3  # refused before any request
 
 
 @pytest.mark.unit
@@ -708,12 +712,19 @@ def test_a_hole_between_priced_rows_changes_nothing_for_the_graph(mu):
 
 
 @pytest.mark.unit
-def test_one_omitted_us_session_fails_without_asking_the_fallback(mu):
-    """The graph's own rule (two weekdays) is unchanged."""
-    mu["fallback"], mu["yahoo"] = "alpaca", _rising(DAYS[:-1])
-    assert su.load_ohlcv_with_source("MU", RUN_DAY.isoformat())[1] == "yahoo"
+def test_one_omitted_us_session_is_read_from_the_fallback(mu):
+    """Until 2026-12-25 the graph ran a session behind, without a word, and
+    the BUY plan failed: one missing weekday could have been a holiday."""
+    mu["yahoo"] = _rising(DAYS[:-1])
+    assert su.load_ohlcv_with_source("MU", RUN_DAY.isoformat())[1] == "yahoo"  # off: nothing changes
     assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=PRE_MARKET) == (None, None)
     assert mu["fetches"] == 0
+    mu["fallback"] = "alpaca"
+    mu["alpaca"] = lambda: _yahoo(_rising(DAYS, first=200.0)).reset_index()
+    frame, source = su.load_ohlcv_with_source("MU", RUN_DAY.isoformat())
+    assert source == "alpaca" and frame["Date"].max() == pd.Timestamp(DAYS[-1])
+    assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=PRE_MARKET) == (200.0 + len(DAYS) - 1, 1.0)
+    assert mu["fetches"] == 1
 
 
 @pytest.mark.unit

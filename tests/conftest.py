@@ -48,14 +48,18 @@ _API_KEY_ENV_VARS = (
 
 @pytest.fixture(autouse=True)
 def _offline_price_tape(monkeypatch):
-    """Tests are offline: the price tape never reaches yfinance (a test that
-    needs a tape injects its own fetch)."""
-    from pipeline import price_tape
+    """Tests are offline: neither the price tape nor the pipeline's shared
+    daily-bar reader reaches yfinance (a test that needs bars injects its own
+    fetch, or a frame as ``daily_bars._history``)."""
+    from pipeline import daily_bars, price_tape
 
-    def offline(ticker):
-        raise RuntimeError("price tape is offline in tests")
+    def offline(*args, **kwargs):
+        raise RuntimeError("daily bars are offline in tests")
 
     monkeypatch.setattr(price_tape, "fetch_daily_closes", offline)
+    monkeypatch.setattr(daily_bars, "_history", offline)
+    monkeypatch.setattr(daily_bars, "_failures", 0)  # one test is one process
+    monkeypatch.setattr(daily_bars, "_logged", set())
 
 
 @pytest.fixture(autouse=True)

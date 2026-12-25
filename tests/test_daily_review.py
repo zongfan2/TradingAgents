@@ -1290,16 +1290,16 @@ def test_the_hk_benchmark_is_the_tracker_fund_and_a_missed_session_is_never_gues
 
 
 @pytest.mark.unit
-def test_the_review_reads_split_adjusted_history():
+def test_the_review_reads_split_adjusted_history(monkeypatch):
     import pandas as pd
 
-    from pipeline import price_tape
+    from pipeline import daily_bars
 
-    frame = pd.DataFrame({"Close": [100.0, 100.5], "Stock Splits": [0.0, 8.0]},  # Yahoo adjusts Close
+    frame = pd.DataFrame({"Open": 1.0, "High": 1.0, "Low": 1.0, "Close": [100.0, 100.5], "Volume": 1.0,
+                          "Stock Splits": [0.0, 8.0]},  # Yahoo adjusts Close
                          index=pd.to_datetime(["2026-11-19", "2026-11-20"]))
-    with pytest.raises(ValueError):
-        price_tape.closes_from_history("SNDK", frame)  # the analysis tape stays strict
-    assert [c for _d, c in price_tape.closes_from_history("SNDK", frame, allow_splits=True)] == [100.0, 100.5]
+    monkeypatch.setattr(daily_bars, "_history", lambda ticker, period: frame)
+    assert [c for _d, c in dr.closes({"SNDK"})["SNDK"]] == [100.0, 100.5]
 
 
 @pytest.mark.unit
@@ -1741,7 +1741,8 @@ def test_spy_falls_back_to_alpacas_split_only_closes():
     stats = {}
     out = dr.closes({"SPY", "NVDA"}, fetch=fetch, first=["SPY"], day=DAY, now=AFTER_ALL_CLOSES, stats=stats,
                     secondary=secondary)
-    assert asked == [("SPY", DAY - timedelta(days=dr.BENCHMARK_HISTORY_DAYS))]
+    # NVDA's two closes lack sessions SPY traded: Alpaca is asked for it too.
+    assert asked == [(t, DAY - timedelta(days=dr.BENCHMARK_HISTORY_DAYS)) for t in ("SPY", "NVDA")]
     assert out["SPY"] == spy_bars() and stats["failed_tickers"] == {}
     read = stats["benchmark"]["SPY"]
     assert (read["source"], read["yahoo_attempts"], read["not_used"]) == ("alpaca", 2, {"yahoo": "ConnectionError"})
@@ -2007,12 +2008,85 @@ def test_only_the_default_read_asks_alpaca_and_it_fills_the_cache(tmp_path, monk
     monkeypatch.setattr(dr, "_alpaca_split_closes", lambda t, start, now: asked.append(t) or spy_bars())
     stats = {}
     prices = dr.history_prices(cfg, DAY, stats=stats)  # Yahoo is offline in tests
-    assert asked == ["SPY"] and prices["SPY"] == spy_bars() and stats["benchmark"]["SPY"]["source"] == "alpaca"
+    assert asked == ["SPY", "FN", "NVDA"] and prices["SPY"] == spy_bars()
+    assert stats["benchmark"]["SPY"]["source"] == "alpaca" and stats["alpaca_tickers"] == ["FN", "NVDA"]
     assert json.loads((dr.benchmark_cache_dir(cfg) / "SPY.json").read_text(encoding="utf-8"))["source"] == "alpaca"
     asked.clear()
     stats = {}
     dr.history_prices(cfg, DAY, fetch=lambda t: [], stats=stats)
     assert asked == [] and stats["benchmark"]["SPY"]["source"] == "cache"  # an injected fetch never asks Alpaca
+
+
+def _yahoo_and_alpaca(names, secondary, **options):
+    """``closes`` for SPY (complete at Yahoo) and ``names`` (ticker -> its
+    Yahoo bars, or the error its read raises): (closes, stats, asked)."""
+    asked, stats = [], {}
+
+    def fetch(ticker):
+        bars = spy_bars() if ticker == "SPY" else names[ticker]
+        if isinstance(bars, Exception):
+            raise bars
+        return bars
+
+    def second(ticker, start, now):
+        asked.append(ticker)
+        return secondary(ticker) if callable(secondary) else secondary
+
+    out = dr.closes({"SPY", *names}, fetch=fetch, first=["SPY", *names], day=DAY, now=AFTER_ALL_CLOSES, stats=stats,
+                    secondary=second, quote=lambda t: (_ for _ in ()).throw(ConnectionError("no quote")), **options)
+    return out, stats, asked
+
+
+@pytest.mark.unit
+def test_a_name_yahoo_lists_with_a_hole_is_read_whole_from_alpaca():
+    """2026-12-23: Yahoo priced the day and not the session before, so 14
+    names had no daily move."""
+    whole = [(d, 2 * c) for d, c in spy_bars()]
+    before = whole[-2][0]
+    names = {
+        "NVDA": [(d, float("nan") if d == before else c) for d, c in spy_bars()],  # listed, no price
+        "AMD": [(d, c) for d, c in spy_bars() if d != before],  # not listed at all
+        "INTC": spy_bars()[:-1],  # the day itself is late
+        "MU": ConnectionError("down"),
+        "MSFT": spy_bars(),  # complete: nothing is asked
+        "0700.HK": spy_bars()[:-1],  # not Alpaca's market
+    }
+    out, stats, asked = _yahoo_and_alpaca(names, whole)
+    assert asked == ["NVDA", "AMD", "INTC", "MU"]
+    assert all(out[t] == whole for t in asked)  # one source per series
+    assert stats["alpaca_tickers"] == sorted(asked) and stats["failed_tickers"] == {}
+    assert set(stats["unfilled"]) == {"0700.HK"}
+    assert out["MSFT"] == spy_bars()
+
+
+@pytest.mark.unit
+def test_only_the_scoreboard_s_sessions_ask_a_second_source():
+    old = spy_bars()[2][0]  # 27 sessions before the day
+    out, stats, asked = _yahoo_and_alpaca({"NVDA": [(d, c) for d, c in spy_bars() if d != old]}, spy_bars())
+    assert asked == [] and "alpaca_tickers" not in stats
+    assert (old, None) in out["NVDA"]  # still never spanned
+
+
+@pytest.mark.unit
+def test_a_hole_alpaca_cannot_fill_is_never_spanned():
+    before = spy_bars()[-2][0]
+    holed = [(d, c) for d, c in spy_bars() if d != before]
+    out, stats, _asked = _yahoo_and_alpaca({"NVDA": holed}, holed)  # no trade that day in either: a halt
+    assert (before, None) in out["NVDA"] and dr.day_change(out["NVDA"], DAY) is None
+    assert stats["unfilled"] == {"NVDA": "previous-close-missing"} and "alpaca_tickers" not in stats
+
+
+@pytest.mark.unit
+def test_alpaca_failures_stop_the_second_reads():
+    def refuse(ticker):
+        raise PermissionError("403")
+
+    late = spy_bars()[:-1]
+    out, stats, asked = _yahoo_and_alpaca(dict.fromkeys(("AAA", "BBB", "CCC"), late), refuse)
+    assert asked == ["AAA", "BBB"] and out["CCC"] == late  # two in a row: the rest keep Yahoo's
+    assert stats["unfilled"].keys() == {"AAA", "BBB", "CCC"}
+    _out, _stats, asked = _yahoo_and_alpaca({"AAA": late}, refuse, budget_s=30.0)
+    assert asked == []  # no room for the adapter's worst case
 
 
 @pytest.mark.unit

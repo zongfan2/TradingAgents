@@ -1407,9 +1407,11 @@ def test_fetch_failure_freezes_member_streak_and_routes_candidates(pool_dir, cap
     # instead of advancing toward the 2-pool exit.
     assert avgo.gate_fail_streak == 0
     assert avgo.technical.gate == "fail" and avgo.technical.boll_daily is None
-    assert [w.ticker for w in pool.watch] == ["HIGH"]  # fail + high score
-    assert not any(e.ticker == "LOWW" for e in pool.watch)  # fail + low: dropped
-    assert "OHLCV fetch failed" in caplog.text
+    # No verdict: a nominee is watched on its score alone (exit threshold 4),
+    # never entered. Until 2026-12-25 LOWW was dropped as a gate fail.
+    assert [w.ticker for w in pool.watch] == ["HIGH", "LOWW"]
+    assert all(w.technical.gate == "fail" and w.technical.boll_daily is None for w in pool.watch)
+    assert "no usable OHLCV for LOWW" in caplog.text
 
 
 @pytest.mark.unit
@@ -1604,39 +1606,48 @@ def test_module_invocable_via_python_dash_m():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.unit
-def test_default_fetch_daily_ohlcv_converts_yfinance_frame(monkeypatch):
+def _yahoo_frame(closes, volumes=None):
     import pandas as pd
-    import yfinance
 
-    frame = pd.DataFrame(
-        {
-            "Open": [10.0, 11.0],
-            "High": [12.0, 13.0],
-            "Low": [9.0, 10.0],
-            "Close": [11.0, 12.0],
-            "Volume": [1000, 2000],
-        },
-        index=pd.to_datetime(["2026-08-06", "2026-08-07"]),
-    )
-    seen = {}
+    bars = make_bars(closes, volumes=volumes)
+    return pd.DataFrame([dict(zip(("Open", "High", "Low", "Close", "Volume"), bar[1:], strict=True)) for bar in bars],
+                        index=pd.to_datetime([bar[0] for bar in bars])), bars
 
-    class FakeTicker:
-        def __init__(self, symbol):
-            seen["symbol"] = symbol
 
-        def history(self, **kwargs):
-            seen["kwargs"] = kwargs
-            return frame
+@pytest.mark.unit
+def test_the_default_fetch_reads_two_years_from_the_shared_reader(monkeypatch):
+    from pipeline import daily_bars
 
-    monkeypatch.setattr(yfinance, "Ticker", FakeTicker)
-    bars = pool_builder.default_fetch_daily_ohlcv("NVDA")
-    assert seen["symbol"] == "NVDA"
-    assert seen["kwargs"]["interval"] == "1d"
-    assert bars == [
-        (date(2026, 8, 6), 10.0, 12.0, 9.0, 11.0, 1000.0),
-        (date(2026, 8, 7), 11.0, 13.0, 10.0, 12.0, 2000.0),
-    ]
+    frame, bars = _yahoo_frame(PASS_CLOSES)
+    asked = []
+    monkeypatch.setattr(daily_bars, "_history", lambda ticker, period: asked.append((ticker, period)) or frame)
+    assert pool_builder.default_fetch_daily_ohlcv("NVDA") == bars
+    assert asked == [("NVDA", "2y")]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ticker", ["AVGO", "0700.HK"])
+def test_a_session_without_prices_is_no_verdict(pool_dir, monkeypatch, tmp_path, ticker):
+    """2026-12-16 and 12-23: Yahoo listed the last session without prices, and
+    every US name read as ``fail: liquidity`` — members one step from leaving,
+    nominees dropped."""
+    from pipeline import daily_bars
+    from pipeline.funnel_events import FunnelEvents
+
+    session = "us" if ticker == "AVGO" else "cn"
+    frame, _bars = _yahoo_frame([*PASS_CLOSES[:-1], float("nan")])
+    monkeypatch.setattr(daily_bars, "_history", lambda t, period: frame)
+    write_prior_pool(pool_dir, FRIDAY.isoformat(), opportunity=[prior_opportunity(ticker, fail=1)], session=session)
+    other = "MRVL" if session == "us" else "9988.HK"
+    events = FunnelEvents(tmp_path / "state", session, RUN_DATE, "pool_builder")
+    build_pool(session, as_of=RUN_DATE, funnel=events,
+               runner=FakeRunner([nomination_json(nominee(ticker, 7.0), nominee(other, 4.0))]))
+    pool = read_written_pool(pool_dir, session)
+    (member,) = pool.opportunity
+    assert member.gate_fail_streak == 1 and pool.removed == []  # frozen, not evicted
+    assert [w.ticker for w in pool.watch] == [other]
+    rules = {e["ticker"]: e["details"].get("gate_rule") for e in events.emitted if e["stage"] == "pool"}
+    assert rules == {ticker: "data-gap", other: "data-gap"}
 
 
 # ---------------------------------------------------------------------------
@@ -1783,14 +1794,17 @@ def test_build_pool_records_every_nominee_and_layer_decision(pool_dir, tmp_path)
                 nominee("AVGO", 7.5),  # pass + high ⇒ enter
                 nominee("MRVL", 5.0),  # pass + [exit, entry) ⇒ watch
                 nominee("LOWW", 3.0),  # pass + < exit ⇒ dropped
-                nominee("DOWN", 5.0),  # fetch error ⇒ gate fail + low ⇒ dropped
+                nominee("DOWN", 5.0),  # fetch error ⇒ no verdict, ≥ exit ⇒ watch
+                nominee("GONE", 3.5),  # fetch error, < exit ⇒ dropped for its score
+                nominee("SAGS", 5.0),  # gate fail + low ⇒ dropped
                 nominee("KEEP", 7.0),
                 nominee("0700.HK", 8.0),  # wrong session
                 nominee("AVGO", 9.9),  # duplicate
             )
         ]
     )
-    fetcher = FakeFetcher({"DOWN": ConnectionError("down")})
+    down = ConnectionError("down")
+    fetcher = FakeFetcher({"DOWN": down, "GONE": down, "SAGS": NEITHER_CLOSES})
     events = FunnelEvents(tmp_path / "state", "us", RUN_DATE, "pool_builder")
     build_pool("us", as_of=RUN_DATE, runner=runner, fetch_ohlcv=fetcher, funnel=events)
 
@@ -1799,6 +1813,8 @@ def test_build_pool_records_every_nominee_and_layer_decision(pool_dir, tmp_path)
         "MRVL": ("passed", "nominated"),
         "LOWW": ("passed", "nominated"),
         "DOWN": ("passed", "nominated"),
+        "GONE": ("passed", "nominated"),
+        "SAGS": ("passed", "nominated"),
         "KEEP": ("passed", "nominated"),
         "0700.HK": ("excluded", "wrong-session"),
     }
@@ -1813,11 +1829,15 @@ def test_build_pool_records_every_nominee_and_layer_decision(pool_dir, tmp_path)
         "OLD": ("excluded", "removed-low-score-streak"),
         "MRVL": ("excluded", "watch"),
         "LOWW": ("excluded", "dropped-low-score"),
-        "DOWN": ("excluded", "dropped-gate-fail"),
+        "DOWN": ("excluded", "watch"),
+        "GONE": ("excluded", "dropped-low-score"),
+        "SAGS": ("excluded", "dropped-gate-fail"),
     }
     by_ticker = {e["ticker"]: e for e in events.emitted if e["stage"] == "pool"}
     assert by_ticker["DOWN"]["details"]["gate_rule"] == "fetch-error"
     assert by_ticker["DOWN"]["details"]["gate"] == "fail"
+    assert by_ticker["DOWN"]["reason"] == "no usable price data, score 5"
+    assert by_ticker["SAGS"]["details"]["gate_rule"] == "bollinger-both"
     assert by_ticker["AVGO"]["details"]["gate_rule"] == "bollinger-pass"
     assert by_ticker["MRVL"]["reason"] == "score 5 in [exit 4, entry 6)"
     assert by_ticker["LOWW"]["details"]["thresholds"] == {"entry": 6.0, "exit": 4.0}
