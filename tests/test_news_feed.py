@@ -94,6 +94,23 @@ def test_news_window_and_limit_never_look_ahead():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(("as_of", "hours"), [
+    (date(2026, 12, 22), 72),  # a Tuesday
+    (date(2026, 12, 21), 72),  # a Monday: back to Friday's slot
+    (date(2026, 12, 28), 96),  # Christmas was that Friday: back to Thursday's
+    (date(2026, 9, 8), 96),    # after Labor Day
+    (date(2026, 11, 27), 72),  # after Thanksgiving: Wednesday is inside
+])
+def test_the_news_reach_back_to_the_slot_before(as_of, hours):
+    now = datetime.combine(as_of, datetime.min.time(), tzinfo=timezone.utc) + timedelta(hours=10, minutes=30)
+    items = [(now - timedelta(hours=hours) + timedelta(minutes=1), "since the last slot", "src", "https://x.test/a"),
+             (now - timedelta(hours=hours, minutes=1), "before it", "src", "https://x.test/b")]
+    feed = render(as_of=as_of, now=now, news_fetch=news(*items))
+    assert f"News (Alpaca, last {hours} h):" in feed
+    assert "since the last slot" in feed and "before it" not in feed
+
+
+@pytest.mark.unit
 def test_filings_window_forms_and_limit(tmp_path):
     recent = submissions([
         ("8-K", "2026-11-29", "2026-11-29T16:05:00.000Z", "0001045810-26-000001", "d1.htm", "2.02,9.01"),

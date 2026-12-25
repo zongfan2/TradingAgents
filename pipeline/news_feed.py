@@ -26,13 +26,14 @@ from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from pipeline.common import atomic_write, to_utc_iso
+from pipeline.common import atomic_write, nyse_calendar, to_utc_iso
 
 logger = logging.getLogger(__name__)
 
 FEED_ENV = "TRADINGAGENTS_US_NEWS_FEED"
 SEC_USER_AGENT_ENV = "TRADINGAGENTS_SEC_USER_AGENT"
 
+#: Back to Friday's slot on a Monday; :func:`news_hours` adds the holidays.
 NEWS_HOURS = 72
 NEWS_LIMIT = 12
 FILING_DAYS = 14
@@ -108,6 +109,14 @@ def cutoff_for(as_of: date, now: datetime) -> datetime:
         now = now.replace(tzinfo=timezone.utc)
     opening = datetime.combine(as_of, MARKET_OPEN, tzinfo=NEW_YORK)
     return min(now, opening).astimezone(timezone.utc)
+
+
+def news_hours(as_of: date) -> int:
+    """How far back the news go: to the us slot before ``as_of``'s, and at
+    least :data:`NEWS_HOURS`. No slot runs on a NYSE holiday, so after a long
+    weekend 72 hours would miss the day of the last one."""
+    previous = nyse_calendar().last_nyse_session(as_of - timedelta(days=1))
+    return max(NEWS_HOURS, 24 * (as_of - previous).days)
 
 
 def _utc(value: datetime) -> datetime:
@@ -361,7 +370,8 @@ def render_feed(ticker: str, session: str, as_of: date, *, now: datetime | None 
         if session != "us" or not feed_enabled(env):
             return ""
         cutoff = cutoff_for(as_of, now or datetime.now(timezone.utc))
-        start = cutoff - timedelta(hours=NEWS_HOURS)
+        hours = news_hours(as_of)
+        start = cutoff - timedelta(hours=hours)
         news_items = _part("news", ticker, lambda: (news_fetch or fetch_alpaca_news)(ticker, start, cutoff))
         filing_items = _part("filings", ticker, lambda: (filings_fetch or default_filings_fetch)(ticker, cutoff))
         news_lines = []
@@ -391,7 +401,7 @@ def render_feed(ticker: str, session: str, as_of: date, *, now: datetime | None 
                     ticker, len(news_lines), len(filing_lines), to_utc_iso(cutoff))
         blocks = ["", "", HEADER, "", INSTRUCTION]
         if news_lines:
-            blocks += ["", f"News (Alpaca, last {NEWS_HOURS} h):", *news_lines]
+            blocks += ["", f"News (Alpaca, last {hours} h):", *news_lines]
         if filing_lines:
             blocks += ["", f"SEC filings (EDGAR, last {FILING_DAYS} days):", *filing_lines]
         block = "\n".join(blocks)

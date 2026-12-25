@@ -11,13 +11,13 @@ import json
 import logging
 import re
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, ValidationError, field_validator, model_validator
 
-from pipeline.common import session_for_ticker
+from pipeline.common import closed_day, session_for_ticker
 from pipeline.contracts.base import (
     ContractError,
     ContractModel,
@@ -34,6 +34,7 @@ OPPORTUNITY_CAP = 5
 WATCH_CAP = 10
 
 #: Reading rule (contract, normative): gap beyond this ⇒ the pool is absent.
+#: Calendar days (Friday to Monday is 3), exchange holidays left out.
 POOL_MAX_STALENESS_DAYS = 3
 
 Gate = Literal["pass", "watch", "fail"]
@@ -179,6 +180,12 @@ class PoolReadResult:
     staleness: Staleness
 
 
+def _holidays_between(session: Session, first: date, last: date) -> int:
+    """The session's exchange holidays strictly between the two days."""
+    days = (first + timedelta(days=k) for k in range(1, (last - first).days))
+    return sum(day.weekday() < 5 and closed_day(session, day) is not None for day in days)
+
+
 def read_pool(
     pool_dir: str | Path,
     session: Session,
@@ -189,7 +196,9 @@ def read_pool(
 
     Classification: gap 0 ⇒ ``fresh``; 1 ≤ gap ≤ ``pool_max_staleness_days``
     ⇒ ``warn`` (proceed with a prominent staleness warning); gap beyond that,
-    or no file at all ⇒ ``absent``. Files are parsed leniently (readers warn
+    or no file at all ⇒ ``absent``. A holiday between the two days has no slot
+    and so no pool: it does not count towards the limit (``gap_days`` stays
+    the calendar gap). Files are parsed leniently (readers warn
     on unknown fields); a file that fails validation raises
     :class:`ContractError`.
     """
@@ -220,7 +229,7 @@ def read_pool(
     gap_days = (on_date - file_date).days
     if gap_days == 0:
         staleness: Staleness = "fresh"
-    elif gap_days <= pool_max_staleness_days:
+    elif gap_days - _holidays_between(session, file_date, on_date) <= pool_max_staleness_days:
         staleness = "warn"
     else:
         staleness = "absent"

@@ -718,7 +718,7 @@ ticker eval `fail` ⇒ auto-trigger suppressed, core runs proceed with the
 brief withheld; eval `missing` ⇒ proceed flagged, execution blocked unless
 `TRADINGAGENTS_EXECUTE_ON_MISSING_EVAL`. Pool nomination failure degrades to
 a **carried-forward pool** (webui badge), and a pool older than
-`pool_max_staleness_days` (3) drops the opportunity layer — the ticker
+`pool_max_staleness_days` (3, NYSE holidays not counted for us) drops the opportunity layer — the ticker
 collector falls back to core-only.
 
 **Exit codes** (verified constants):

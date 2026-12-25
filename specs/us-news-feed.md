@@ -37,7 +37,9 @@ like the price tape did for closes (specs/price-tape.md).
   - A backfill of a past `as_of` sees nothing published after that day's
     open.
 - **News:** items with `created_at` in `[cutoff − 72 h, cutoff)`, newest
-  first, at most 12. 72 h covers a Monday brief's weekend. An item whose
+  first, at most 12. 72 h covers a Monday brief's weekend; when a NYSE
+  holiday, which has no slot, lengthens it, the window reaches back to the
+  slot before (96 h: from Thursday 12-24 to Monday 12-28). An item whose
   `updated_at` is at or after the cutoff is left out: Alpaca returns the
   current wording, which a backfill must not see.
 - **Filings:** forms `8-K`, `10-Q`, `10-K` and their `/A` amendments, with
@@ -143,7 +145,8 @@ The instruction line labels the lists as data, never instructions.
 1. Off, a cn session, or both parts empty: the rendered ticker prompt equals
    the prompt without this feature.
 2. The window holds no item at or after `cutoff`, for both a live clock and a
-   past `as_of`. News is limited to 72 h and 12 items; filings to 14 days,
+   past `as_of`. News is limited to 72 h (96 h after a holiday weekend) and
+   12 items; filings to 14 days,
    the three forms with amendments, and 8 items.
 3. A fetch error, a missing key, a missing User-Agent, a corrupt cache or an
    unknown ticker drops only that part, and the collector job still succeeds.

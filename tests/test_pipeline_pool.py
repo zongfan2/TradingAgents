@@ -154,6 +154,8 @@ def write_pool(base_dir, date_str, session="us"):
     session_dir = base_dir / session
     session_dir.mkdir(parents=True, exist_ok=True)
     payload = pool_dict(as_of_date=date_str, session=session)
+    if session != "us":  # the fixture's tickers are US ones
+        payload.update(core=[], opportunity=[], watch=[], removed=[])
     (session_dir / f"{date_str}.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
@@ -341,6 +343,21 @@ def test_read_pool_gap_equal_to_staleness_limit_is_warn(tmp_path):
     result = pool.read_pool(tmp_path, "us", date(2026, 8, 3))
     assert result.gap_days == 3
     assert result.staleness == "warn"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("newest", "on_date", "us", "cn"), [
+    ("2026-12-24", date(2026, 12, 28), "warn", "absent"),   # Christmas on the Friday between
+    ("2026-09-04", date(2026, 9, 8), "warn", "absent"),     # Labor Day on the Monday between
+    ("2026-12-23", date(2026, 12, 28), "absent", "absent"),  # the 12-24 slot did not write one either
+    ("2026-11-24", date(2026, 11, 27), "warn", "warn"),     # Thanksgiving inside the three days
+])
+def test_a_holiday_without_a_slot_does_not_age_the_pool(tmp_path, newest, on_date, us, cn):
+    for session, expected in (("us", us), ("cn", cn)):
+        write_pool(tmp_path, newest, session)
+        result = pool.read_pool(tmp_path, session, on_date)
+        assert result.staleness == expected, session
+        assert result.gap_days == (on_date - date.fromisoformat(newest)).days
 
 
 @pytest.mark.unit
