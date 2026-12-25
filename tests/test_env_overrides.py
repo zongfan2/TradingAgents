@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import importlib
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -195,3 +199,16 @@ def test_unknown_env_var_is_ignored(monkeypatch):
         TRADINGAGENTS_NONEXISTENT_KEY="oops",
     )
     assert "nonexistent_key" not in dc.DEFAULT_CONFIG
+
+
+def test_the_suite_never_starts_from_the_developers_settings():
+    """conftest must clear them before a test module can import DEFAULT_CONFIG
+    (collection time): one such run wrote to the production fallback log."""
+    code = (
+        "import tests.conftest, tradingagents.default_config as dc;"
+        "print(dc.DEFAULT_CONFIG['ohlcv_fallback'], repr(dc.DEFAULT_CONFIG['ohlcv_fallback_log']))"
+    )
+    env = {**os.environ, "TRADINGAGENTS_OHLCV_FALLBACK": "alpaca", "TRADINGAGENTS_OHLCV_FALLBACK_LOG": "/x/log"}
+    done = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1], env=env,
+                          capture_output=True, text=True, timeout=60)
+    assert done.stdout.split() == ["off", "''"], done.stderr

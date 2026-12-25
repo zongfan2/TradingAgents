@@ -15,6 +15,13 @@ import pytest
 # .env and leaked into the installer tests).
 import tradingagents  # noqa: F401,E402
 
+# DEFAULT_CONFIG reads the environment once, when a test module first imports
+# it: during collection, before any fixture can strip the environment. Until
+# 2026-12-25 it was built from the developer's .env, and a fake read was
+# appended to the production fallback log that file names.
+for _name in [name for name in os.environ if name.startswith("TRADINGAGENTS_")]:
+    del os.environ[_name]
+
 
 def pytest_configure(config):
     for marker in ("unit", "integration", "smoke"):
