@@ -144,6 +144,16 @@ def _around_thanksgiving(*skip):
 
 
 @pytest.mark.unit
+def test_another_exchange_does_not_follow_the_nyse():
+    """Toronto traded on 11-26: without that bar the tape is a session short."""
+    short = _around_thanksgiving(date(2026, 11, 26), date(2026, 11, 27))
+    assert pt.render_tape("SHOP", date(2026, 11, 27), fetch=lambda t: short) != pt.UNAVAILABLE
+    assert pt.render_tape("SHOP.TO", date(2026, 11, 27), fetch=lambda t: short) == pt.UNAVAILABLE
+    full = pt.render_tape("SHOP.TO", date(2026, 11, 30), fetch=lambda t: _around_thanksgiving())
+    assert "| 2026-11-27 | 105.00 | +0.96% |" in full
+
+
+@pytest.mark.unit
 def test_a_nyse_holiday_is_not_a_missing_session():
     """11-27 and 12-28 follow a holiday: until 2026-12-25 neither had a tape."""
     holiday = date(2026, 11, 26)

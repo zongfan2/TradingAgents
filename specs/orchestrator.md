@@ -85,6 +85,9 @@ had a price tape and no core run could be skipped.
   (llm-cost.md R6, analysis-runner.md), the daily review (daily-review.md).
 - Counts of "the next slots" (`slot_days`): settle's rechecks of an inferred
   verdict (trade-plan-ledger-contract.md).
+- Only a US listing follows it (`last_session`: `NVDA`, `BRK-B`). A symbol of
+  another exchange in the us session (`SHOP.TO`) keeps the weekday rule: its
+  market can trade on a NYSE holiday, so that bar missing is missing data.
 - Not known: a **one-off closure** (a day of mourning, a storm) still counts
   as a session. The slot runs, S8 blocks orders, and the readers above miss a
   bar the next day, which they treat as missing data. **cn/hk holidays** are

@@ -122,7 +122,8 @@ fallback rules as `load_ohlcv`, applied to finished sessions only.
 - **Last finished session.** The rule is the price tape's (specs/price-tape.md):
   the newest bar must be that of the last regular NYSE session up to that day
   (2026-12-25, orchestrator.md "US market holidays"; the last weekday until
-  then, so no BUY plan was valid on the first session after a holiday). One
+  then, so no BUY plan was valid on the first session after a holiday), or of
+  the last weekday for a symbol of another exchange. One
   missing session fails, where rule 2 lets the graph run on, and so does a
   one-off closure, which the calendar does not know. It makes no extra request:
   one missing weekday is still not a reason to ask the fallback.

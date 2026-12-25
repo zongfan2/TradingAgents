@@ -51,10 +51,21 @@ def test_the_observance_rules():
 def test_sessions_around_a_holiday():
     assert mc.is_nyse_session(date(2026, 11, 27))  # an early close is a session
     assert not mc.is_nyse_session(date(2026, 11, 26)) and not mc.is_nyse_session(date(2026, 11, 28))
-    assert mc.previous_nyse_session(date(2026, 12, 28)) == date(2026, 12, 24)  # Christmas and a weekend
-    assert mc.last_nyse_session(date(2026, 12, 27)) == date(2026, 12, 24)
+    assert mc.last_nyse_session(date(2026, 12, 27)) == date(2026, 12, 24)  # Christmas and a weekend
     assert mc.last_nyse_session(date(2026, 12, 24)) == date(2026, 12, 24)
-    assert mc.previous_nyse_session(date(2027, 1, 4)) == date(2026, 12, 31)  # across the year
+    assert mc.last_nyse_session(date(2027, 1, 3)) == date(2026, 12, 31)  # across the year
+
+
+@pytest.mark.unit
+def test_only_a_us_listing_follows_the_nyse():
+    from pipeline.settle import _MARKET_HOURS
+
+    thanksgiving, sunday = date(2026, 11, 26), date(2026, 11, 29)
+    for symbol in ("NVDA", "nvda", "BRK-B", "BRK.B", "SPY"):
+        assert mc.last_session(symbol, thanksgiving) == date(2026, 11, 25), symbol
+    for suffix in (*_MARKET_HOURS, ".DE", ".PA"):  # their own markets traded that day
+        assert mc.last_session(f"SHOP{suffix}", thanksgiving) == thanksgiving, suffix
+        assert mc.last_session(f"SHOP{suffix}", sunday) == date(2026, 11, 27), suffix
 
 
 @pytest.mark.unit

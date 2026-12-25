@@ -753,6 +753,15 @@ def test_the_session_after_a_us_holiday_has_a_price_reference(mu, newest, run_da
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(("ticker", "reference"), [("SHOP", (119.0, 1.0)), ("SHOP.TO", (None, None))])
+def test_another_exchange_s_missing_session_is_not_a_us_holiday(mu, ticker, reference):
+    """Toronto traded on 2026-11-26: a frame that ends on 11-25 is short there."""
+    mu["yahoo"] = _rising([day.strftime("%Y-%m-%d") for day in pd.bdate_range(end="2026-11-25", periods=20)])
+    now = datetime(2026, 11, 27, 11, 0, tzinfo=timezone.utc)
+    assert ar.default_ohlcv_fetcher(ticker, date(2026, 11, 27), now=now) == reference
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("ticker", ["0700.HK", "600519.SS", "000001.SZ"])
 def test_cn_and_hk_are_exempt_from_the_newest_session_rule_only(mu, ticker):
     mu["yahoo"] = _rising(DAYS[:-4])  # these markets close for whole weeks

@@ -14,9 +14,15 @@ orchestrator and the web UI, which must stay free of both.
 from __future__ import annotations
 
 import functools
+import re
 from datetime import date, timedelta
 
 _MONDAY, _THURSDAY = 0, 3
+
+#: A US listing as Yahoo or the broker spells it: up to five letters and a
+#: class share (BRK-B, BRK.B). Any other dotted suffix names another exchange
+#: (SHOP.TO, VOD.L, 0700.HK), whose holidays are not known here.
+_US_LISTING = re.compile(r"[A-Z]{1,5}(?:-[A-Z]{1,2}|\.[ABC])?")
 
 
 def _nth(year: int, month: int, weekday: int, n: int) -> date:
@@ -77,6 +83,13 @@ def last_nyse_session(day: date) -> date:
     return day
 
 
-def previous_nyse_session(day: date) -> date:
-    """The latest regular session strictly before ``day``."""
-    return last_nyse_session(day - timedelta(days=1))
+def last_session(symbol: str, day: date) -> date:
+    """The latest day on or before ``day`` on which ``symbol``'s market can
+    have traded: a regular NYSE session for a US listing, a weekday for any
+    other symbol. A holiday this does not know makes a reader see a missing
+    session, never a complete one that is a session short."""
+    if _US_LISTING.fullmatch(symbol.strip().upper()):
+        return last_nyse_session(day)
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return day

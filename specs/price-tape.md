@@ -46,10 +46,10 @@ and its whole market together, with no bar listed at all — so the rule is a
 calendar, not a comparison with the market's own data (a benchmark
 check, tried in review, cannot see a market-wide lag and became redundant).
 
-The calendar is the NYSE's regular one for a us ticker (2026-12-25,
+The calendar is the NYSE's regular one for a US listing (2026-12-25,
 orchestrator.md "US market holidays"; weekdays until then, which cost every
-tape after a holiday: 12 of 12 names on 11-27) and the weekdays for a cn/hk
-one. A closed day the calendar does not know — a one-off closure, a cn/hk
+tape after a holiday: 12 of 12 names on 11-27) and the weekdays for a symbol
+of any other exchange. A closed day the calendar does not know — a one-off closure, a cn/hk
 holiday — still costs the first tape after it: a missed tape, never one a
 session short whose missing session the
 evaluator would later hold the brief to. The tape never raises and never blocks a
