@@ -501,7 +501,7 @@ def format_schedule(
         )
     lines.append(
         "Wrapper gate: each fire runs only within slot_time ± 15 min in the session tz, "
-        "weekdays (session-local); other fires exit 0."
+        "weekdays (session-local), for us without NYSE holidays; other fires exit 0."
     )
     return "\n".join(lines)
 

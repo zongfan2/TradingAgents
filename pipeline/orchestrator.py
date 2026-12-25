@@ -2231,8 +2231,9 @@ def run_watchdog(
     clock: Clock | None = None,
     notifier: Notifier | None = None,
 ) -> int:
-    """Hourly: if a weekday slot has not started by slot_time + 1h (session
-    tz), notify — at most once per session/day (marker file, since each
+    """Hourly: if a trading day's slot has not started by slot_time + 1h
+    (session tz; no slot is expected on a weekend, nor for us on a NYSE
+    holiday), notify — at most once per session/day (marker file, since each
     watchdog fire is a fresh process). A missed slot is never silent."""
     clock = clock or _utc_now
     notifier = notifier or make_notifier(config)
