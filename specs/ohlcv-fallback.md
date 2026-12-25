@@ -200,10 +200,15 @@ quote: adjusted for splits, not for dividends.
   sessions: at most 0.3 %). It is not when only one of them has adjusted for a
   fresh split, or for a spin-off, which Yahoo adjusts for and Alpaca does not
   (HON, 2026-06-29): the step would read as a real move. Such a read is
-  `failed` (`ScaleMismatch`) and Yahoo's bars stand with their gap. Where the
-  sources share no priced session (Yahoo raised, or gave no rows) nothing can
-  be compared and Alpaca serves. The daily review's second read of a US name
-  follows the same rule.
+  `failed` (`ScaleMismatch`) and Yahoo's bars stand with their gap. The daily
+  review's second read of a US name follows the same rule.
+  Accepted limits: only shared sessions can be compared, so a step older than
+  Yahoo's truncated history (2026-12-16: a few weeks of it) goes unseen, and
+  with no shared session (Yahoo raised, or gave no rows) nothing is compared;
+  Alpaca serves in both cases, since refusing would end the fallback on the
+  very days it is for. Alpaca adjusts for splits itself, so what stays unseen
+  is a spin-off of the last 100 sessions. A wrong Yahoo close on the oldest
+  shared session costs the name its verdict that day.
 - **The gap is said, not hidden.** A session only the source *not* served
   prices is a `gap`; so is the last finished session when neither prices it,
   and Yahoo's own problem when Alpaca could not be read. An older session

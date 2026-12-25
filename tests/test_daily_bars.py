@@ -359,6 +359,16 @@ def test_a_split_hides_only_the_closes_before_it(sources, tape, vendor):
 
 
 @pytest.mark.unit
+def test_a_step_older_than_yahoo_s_short_history_goes_unseen(sources):
+    """An accepted limit (the spec's "One scale"): refusing every series that
+    cannot be compared to its start would end the fallback when it is needed."""
+    alpaca = {d: c * (1.2 if d < DAYS[-12] else 1) for d, c in FULL.items()}
+    sources(yahoo_frame({d: FULL[d] for d in DAYS[-9:]}), Alpaca(alpaca))
+    bars = db.read("HON", "2mo", 16, now=NOW)
+    assert closes(bars) == list(alpaca.values()) and bars.gap is None
+
+
+@pytest.mark.unit
 def test_a_split_only_alpaca_knows_cuts_yahoo_s_unadjusted_closes_too(sources, tape):
     """Yahoo's short history is neither adjusted for the split nor lists it:
     its -87 % would be the tape's "authoritative" move of the ex-date."""
