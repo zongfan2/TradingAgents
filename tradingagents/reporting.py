@@ -9,6 +9,7 @@ run produces the same on-disk report tree a CLI run does.
 from datetime import datetime
 from pathlib import Path
 
+from tradingagents.agents.utils.flat_hold import ended_at_trader
 from tradingagents.dataflows.brief_evals import report_header_verdicts
 
 
@@ -95,7 +96,10 @@ def write_report_tree(final_state: dict, ticker: str, save_path) -> Path:
             portfolio_dir = save_path / "5_portfolio"
             portfolio_dir.mkdir(exist_ok=True)
             (portfolio_dir / "decision.md").write_text(risk["judge_decision"], encoding="utf-8")
-            sections.append(f"## V. Portfolio Manager Decision\n\n### Portfolio Manager\n{risk['judge_decision']}")
+            # No Portfolio Manager ran (specs/llm-cost.md R16): the Hold is not one's.
+            heading = ("## V. Final Decision\n\n### Ended at the Trader's HOLD" if ended_at_trader(final_state)
+                       else "## V. Portfolio Manager Decision\n\n### Portfolio Manager")
+            sections.append(f"{heading}\n{risk['judge_decision']}")
 
     # Write consolidated report
     header = f"# Trading Analysis Report: {ticker}\n\nGenerated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"

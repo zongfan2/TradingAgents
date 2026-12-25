@@ -76,8 +76,9 @@ USAGE_SENTINEL = "TRADINGAGENTS_RUN_ONE_USAGE "
 #: as the LAST such block after its free-text reasoning.
 _FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 
+#: The Research Manager's header line; a free-text plan may lack it.
 _RECOMMENDATION_RE = re.compile(
-    r"\bRecommendation\W*(Buy|Overweight|Hold|Underweight|Sell)\b", re.IGNORECASE)
+    r"^\W*Recommendation\W*?:\W*(Buy|Overweight|Hold|Underweight|Sell)(?![\w-])", re.IGNORECASE | re.MULTILINE)
 
 REPAIR_PROMPT = (
     "Your previous trader response was supposed to end with one fenced ```json "

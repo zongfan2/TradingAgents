@@ -430,7 +430,8 @@ Underweight 8 and Hold 17. User decision 2026-12-25.
   when the position state given to the agents is `FLAT`
   (specs/analysis-runner.md "Position state") and the Trader says HOLD
   wherever it states an action: at least one `FINAL TRANSACTION PROPOSAL`
-  line and one fenced JSON block, all of them HOLD. Everything else runs the
+  line and one fenced JSON block, all of them HOLD and naming no other
+  action. Everything else runs the
   full chain — a held or `UNKNOWN` position, a CN/HK run (no position block),
   a BUY or SELL, a missing, unparseable or contradictory statement.
 - After the Trader the graph then goes to a node without a model call
@@ -438,7 +439,8 @@ Underweight 8 and Hold 17. User decision 2026-12-25.
   `**Rating**: Hold`, a sentence that neither the debate nor the Portfolio
   Manager ran, the Research Manager's plan and the Trader's reasoning — the
   memory log keeps it, and its later reflection needs a thesis. The
-  risk-debate histories stay empty.
+  risk-debate histories stay empty, and the saved report heads it "Final
+  Decision", not the Portfolio Manager's.
 - The decision (`HOLD`), the Trader's plan, its validation and the ledger row
   are what they were; no gate or order rule changes.
 - Recorded: the child's payload, the run line and the `decide` event carry

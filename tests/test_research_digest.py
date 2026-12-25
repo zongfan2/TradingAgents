@@ -188,6 +188,7 @@ def test_a_run_that_ended_at_the_trader_shows_the_research_manager_s_view(tmp_pa
     assert f"• NVDA 7.0 财报 11-17 → {shown}" in build(cfg).splitlines()
     assert "Portfolio manager" not in asked[0]["NVDA"] and "The trader proposes no entry" in asked[0]["NVDA"]
     assert ("Research manager's view" in asked[0]["NVDA"]) is (research is not None)
+    assert "portfolio manager" not in rd.SUMMARY_PROMPT.lower()  # the instructions name no manager either
 
 
 @pytest.mark.unit

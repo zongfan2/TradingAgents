@@ -17,6 +17,7 @@ from tradingagents.default_config import DEFAULT_CONFIG, _apply_env_overrides
 from tradingagents.graph import setup
 from tradingagents.graph.conditional_logic import ConditionalLogic
 from tradingagents.graph.propagation import Propagator
+from tradingagents.reporting import write_report_tree
 
 FLAT = pc.render_position_facts(pc.FLAT, ["- qty: 0 (no NVDA shares are held)"])
 LONG = pc.render_position_facts(pc.LONG, ["- qty: 16"])
@@ -46,6 +47,10 @@ def proposal(action="HOLD", said=None, blocks=None):
     ({}, proposal("HOLD", said="BUY"), False),  # its two statements disagree
     ({}, proposal("BUY", said="HOLD"), False),
     ({}, proposal("HOLD", said="BUY/HOLD/SELL"), False),
+    ({}, proposal("HOLD", said="HOLD/SELL"), False),
+    ({}, proposal("HOLD", said="HOLD -> BUY on a pullback"), False),
+    ({}, proposal("HOLD", said="HOLD (no entry before the print)"), True),
+    ({}, proposal("HOLD", said="\nHOLD"), True),  # the action on the next line
     ({}, proposal("HOLD", said=""), False),
     ({}, proposal(blocks=[]), False),
     ({}, proposal(blocks=["{not json"]), False),
@@ -131,6 +136,9 @@ def test_the_graph_ends_after_the_trader_with_a_hold_that_keeps_the_thesis(run_g
     assert state["risk_debate_state"] == {
         **Propagator().create_initial_state("NVDA", "2026-12-28")["risk_debate_state"],
         "judge_decision": decision, "latest_speaker": FLAT_HOLD}
+    report = write_report_tree(state, "NVDA", tmp_path / "report").read_text(encoding="utf-8")
+    assert "## V. Final Decision\n\n### Ended at the Trader's HOLD\n**Rating**: Hold" in report
+    assert "Portfolio Manager Decision" not in report and "### Portfolio Manager" not in report
     log = TradingMemoryLog({"memory_log_path": str(tmp_path / "memory.md")})
     log.store_decision("NVDA", "2026-12-28", decision)
     (entry,) = log.load_entries()
@@ -171,6 +179,8 @@ class Graph:
     ("**Recommendation**: Underweight\n\n**Rationale**: the operating rating: Buy", "Underweight"),
     ("**recommendation**:  **OVERWEIGHT**", "Overweight"),
     ("The debate was balanced; analysts rate it Buy.", None), ("", None),
+    ("The debate precedes any recommendation. Buy-side flows are weak.", None),
+    ("Recommendation: Buy-side flows are weak.", None), ("### Recommendation\n\nStay out: Hold", None),
 ])
 def test_the_child_reports_no_rating_no_manager_gave(speaker, pm_rating, plan, rm_rating):
     hold = {"action": "HOLD", "conviction": 0.7, "add_intent": False, "add_rationale": None, "entry_zone": None,

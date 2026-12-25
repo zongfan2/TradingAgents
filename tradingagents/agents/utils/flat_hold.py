@@ -19,25 +19,26 @@ from tradingagents.agents.utils.position_context import FLAT, position_state
 #: The graph node that closes such a run, and the ``latest_speaker`` it leaves.
 FLAT_HOLD = "Flat Hold"
 
-_PROPOSAL_RE = re.compile(r"FINAL TRANSACTION PROPOSAL\W*(\w+)", re.IGNORECASE)
+_PROPOSAL_RE = re.compile(r"FINAL TRANSACTION PROPOSAL\W*([^\n]*)", re.IGNORECASE)
+_ACTION_RE = re.compile(r"\b(?:BUY|SELL|HOLD)\b", re.IGNORECASE)
 _BLOCK_RE = re.compile(r"```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 
 
 def ends_at_trader(config: Mapping, trader_text: str) -> bool:
     """Whether the run stops here: the switch is on, the runner's snapshot
-    says nothing is held, and the Trader says HOLD wherever it states an
-    action (its closing line and its plan block, both present)."""
+    says nothing is held, and the Trader says HOLD, and names no other action,
+    wherever it states one (its closing line and its plan block, both present)."""
     if not (config.get("skip_flat_hold") and config.get("trade_plan_emit")):
         return False
     if position_state(config.get("position_context")) != FLAT:
         return False
     text = str(trader_text or "")
-    proposals = {word.upper() for word in _PROPOSAL_RE.findall(text)}
+    stated = [{word.upper() for word in _ACTION_RE.findall(line)} for line in _PROPOSAL_RE.findall(text)]
     try:
         plans = [json.loads(block) for block in _BLOCK_RE.findall(text)]
     except json.JSONDecodeError:
         return False
-    return proposals == {"HOLD"} and bool(plans) and all(
+    return bool(stated and plans) and all(words == {"HOLD"} for words in stated) and all(
         isinstance(plan, dict) and plan.get("action") == "HOLD" for plan in plans)
 
 
