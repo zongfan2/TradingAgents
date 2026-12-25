@@ -798,6 +798,14 @@ def test_a_new_listing_is_judged_on_the_sessions_it_has(tmp_path, monkeypatch):
     assert line.endswith("2 只：AAA；另 1 只成交额不足 2000 万美元或无行情")
 
 
+def test_a_session_without_a_bar_counts_as_no_volume(tmp_path, monkeypatch):
+    calendar(monkeypatch, [["AAA", "AAA", pd.Timestamp("2026-11-06"), "AMC"]])
+    finished = list(upto(series(price=100.0, volume=250_000), "2026-11-04").items())  # $25 M a session
+    quotes(monkeypatch, {"SPY": series(price=500.0), "AAA": dict(finished[:-20] + finished[-1:])})
+
+    assert by_symbol(run(tmp_path, prices=True))["AAA"]["avg_dollar_volume"] == 1_250_000
+
+
 def test_a_worse_rerun_keeps_the_days_record(tmp_path, monkeypatch):
     quotes(monkeypatch, {"SPY": series(price=500.0), "APP": series()})
     run(tmp_path, get=sec_get([hit(FIRST)]), prices=True)

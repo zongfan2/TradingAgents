@@ -139,7 +139,8 @@ name), or without bars although no price request failed, is counted and not
 listed: `14 只：PAYX、AFL、KBH；另 11 只成交额不足 2000 万美元或无行情`. The follow-up
 line and the names the trading pool misses leave it out. On 2026-12-25 all 24
 upcoming names and 11 of the 14 disclosed ones were such names, listed before
-the three that could be traded. A new listing is judged on the sessions it has.
+the three that could be traded. A new listing is judged on the sessions since
+its first bar; a session without a bar counts as no volume.
 After a failed price request a name without a volume is unknown and stays
 listed. The pool and its snapshots keep every name.
 

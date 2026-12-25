@@ -480,7 +480,8 @@ class _Ticker:
 
     def mark_earnings(self, report: Any | None) -> None:
         """Say beside the brief's earnings date what Yahoo lists: that it is
-        only expected, that it is set, or another date. No mark: not checked."""
+        only expected, that it is set, or another date. No mark: Yahoo was not
+        read or lists none."""
         if report is None or self.earnings_days is None:
             return
         listed = sorted({report.start.isoformat(), report.end.isoformat()})

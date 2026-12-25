@@ -22,7 +22,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -351,7 +351,9 @@ def next_report(ticker: str, as_of: date, *, now: datetime | None = None,
     if (now or datetime.now(timezone.utc)).astimezone(NEW_YORK).date() != as_of:
         return None
     found = _part("earnings", ticker, lambda: (fetch or fetch_next_report)(ticker))
-    return found[0] if found and found[0].end >= as_of else None
+    if not found or found[0].end < as_of:
+        return None
+    return replace(found[0], start=max(found[0].start, as_of))
 
 
 # ---------------------------------------------------------------------------

@@ -142,7 +142,8 @@ the one Yahoo lists, from the quote facts yfinance reads (`info`):
   `catalyst_window` when that report is the primary catalyst; the type
   `earnings` is the report itself, not delivery or sales figures.
 - Only for a brief dated today in New York: Yahoo tells what it lists now, which
-  a backfill must not see. A date already past is left out.
+  a backfill must not see. A date already past is left out; a range that began
+  before today is given from today on.
 - The research digest reads it too (research-digest.md), whether or not the
   feed is on.
 

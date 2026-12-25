@@ -184,7 +184,8 @@ line) was hard to read: the user asked why a name with no position was
     (us-news-feed.md N6): `财报 01-27（预计）` when it is only expected,
     `财报 01-14（雅虎：已定）` when Yahoo does not mark it as an estimate,
     `财报 01-21（雅虎：01-28，预计）` when it is another date or a day of the
-    brief's range. A date without a mark was not checked. An analysis error reads
+    brief's range, `财报（雅虎：02-04，预计）` when the brief gives none. Without
+    a mark Yahoo was not read or lists no date. An analysis error reads
     `分析出错` and **never** carries the error text (API error bodies).
   - **被拦下**: trigger code `eval-fail` — the brief failed evaluation and
     was not analysed.

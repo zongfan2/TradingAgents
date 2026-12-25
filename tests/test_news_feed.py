@@ -497,6 +497,8 @@ def stamp(month, day, hour=16, year=2027):
     ({"earningsTimestampStart": stamp(1, 21), "earningsTimestampEnd": stamp(1, 26)},  # no mark: not vouched for
      "- 2027-01-21..2027-01-26 — Yahoo's estimate, not announced by the company — "),
     ({"earningsTimestampStart": stamp(11, 17, year=2026), "isEarningsDateEstimate": False}, None),  # already out
+    ({"earningsTimestampStart": stamp(11, 26, year=2026), "earningsTimestampEnd": stamp(12, 2, year=2026)},
+     "- 2026-11-30..2026-12-02 — Yahoo's estimate, not announced by the company — "),  # from today on
     ({"earningsTimestamp": stamp(1, 28)}, None),
     ({}, None),
 ])
