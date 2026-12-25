@@ -808,6 +808,21 @@ def test_a_session_without_a_bar_counts_as_no_volume(tmp_path, monkeypatch):
     assert by_symbol(run(tmp_path, prices=True))["AAA"]["avg_dollar_volume"] == 1_250_000
 
 
+@pytest.mark.parametrize("unread,volume,listed", [((), None, "AAA"), (("BBB",), 100_000_000, "AAA、BBB")])
+def test_a_name_whose_bars_are_gone_loses_its_old_volume(tmp_path, monkeypatch, unread, volume, listed):
+    calendar(monkeypatch, [[s, s, pd.Timestamp("2026-11-06"), "AMC"] for s in ("AAA", "BBB")])
+    bars = {"SPY": series(price=500.0), "AAA": series(), "BBB": series()}
+    quotes(monkeypatch, bars)
+    run(tmp_path, prices=True)
+    quotes(monkeypatch, {s: b for s, b in bars.items() if s != "BBB"}, unread=unread)
+
+    later = run(tmp_path, prices=True, now=NOW + timedelta(hours=1))
+
+    assert by_symbol(later)["BBB"]["avg_dollar_volume"] == volume
+    line = next(x for x in ed.digest_text(later["candidates"], later["coverage"]) if x.startswith("• 待发布"))
+    assert line.split("只：")[1].split("；")[0] == listed
+
+
 def test_a_worse_rerun_keeps_the_days_record(tmp_path, monkeypatch):
     quotes(monkeypatch, {"SPY": series(price=500.0), "APP": series()})
     run(tmp_path, get=sec_get([hit(FIRST)]), prices=True)

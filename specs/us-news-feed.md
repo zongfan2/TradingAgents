@@ -144,6 +144,8 @@ the one Yahoo lists, from the quote facts yfinance reads (`info`):
 - Only for a brief dated today in New York: Yahoo tells what it lists now, which
   a backfill must not see. A date already past is left out; a range that began
   before today is given from today on.
+- A timeout, a connection error or a rate limit is an outage (N4). An HTTP error
+  is not: yfinance (1.5.2) logs it and returns no facts, so the name has no date.
 - The research digest reads it too (research-digest.md), whether or not the
   feed is on.
 

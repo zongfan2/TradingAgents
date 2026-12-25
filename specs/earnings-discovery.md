@@ -141,8 +141,9 @@ line and the names the trading pool misses leave it out. On 2026-12-25 all 24
 upcoming names and 11 of the 14 disclosed ones were such names, listed before
 the three that could be traded. A new listing is judged on the sessions since
 its first bar; a session without a bar counts as no volume.
-After a failed price request a name without a volume is unknown and stays
-listed. The pool and its snapshots keep every name.
+A name whose bars are gone (renamed, delisted) loses the volume of earlier runs.
+After a failed price request the last known volume stands, and a name without
+one is unknown and stays listed. The pool and its snapshots keep every name.
 
 Lines are at most 220 characters. The follow-up line holds up to four whole
 names (`等` marks omitted ones), so a percentage is never cut. The source line
