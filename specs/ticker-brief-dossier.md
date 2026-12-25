@@ -1,7 +1,7 @@
 # Spec: Ticker brief carry-over (cross-day dedup)
 
 **Builder**: Claude Code · **Status**: Tested 2026-12-25, **not adopted**: the
-trial's briefs were cheaper and scored lower. Nothing of it runs; the code and
+trial's briefs scored lower and saved little. Nothing of it runs; the code and
 its tests are on the unmerged branch `feat/brief-carry-over`. Replaces the draft
 of 2026-11-01 (a dossier file per ticker with its own prompt, run and
 evaluation).
@@ -49,7 +49,9 @@ Yahoo's earnings date in its feed (us-news-feed.md N6).
 
 | | A: as today | B: with points |
 |---|---|---|
-| Cost and searches of writing one | $0.105, 7.6 (all 13 of the slot) | $0.062, 4.3 |
+| Writing one: cost, searches | $0.1076, 7.75 | $0.0615, 4.25 |
+| Evaluating it: cost, searches | $0.1850, 2.5 | $0.2157, 3.0 |
+| Both: cost | $0.2926 | $0.2772 |
 | Evaluation `pass` / `warn` / `fail` | 5 / 3 / 0 | 2 / 6 / 0 |
 | Flagged claims, of them major | 40, 5 | 42, 10 |
 | Mean score | 7.60 | 7.20 |
@@ -61,15 +63,16 @@ Yahoo's earnings date in its feed (us-news-feed.md N6).
   evaluator checked about one per brief.
 - Fewer searches are a likely cause. SPCX's writer spent its five and left the
   main news of the window as "could not be checked"; the evaluator's searches
-  confirmed it: two of the ten major flags. B also had later news and Yahoo's
-  date, so the trial does not isolate the cause.
+  confirmed it: two of the ten major flags. B also had later news, Yahoo's date
+  and an evaluator with other instructions, any of which can move flags and
+  scores, so the trial does not isolate the cause.
 - The writer mentioned "the earlier point" to a reader who does not see it, or
   put an id where a phrase belonged: three minor flags.
 
 Eight pairs of single draws do not prove that B is worse (mean score −0.40,
 standard error 0.25). But the rule was set before the run, adopt only if
-verdicts and flags are no worse, and the saving is small: about $0.35 a day for
-the eight names.
+verdicts and flags are no worse. And evaluating took back two thirds of what
+writing saved: $0.015 a brief is left, about $0.12 a day for the eight names.
 
 ## If it is taken up again
 
