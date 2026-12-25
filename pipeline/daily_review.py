@@ -586,7 +586,8 @@ class _SecondSource:
     def series(self, ticker: str, series: list, traded: set[date]) -> list | None:
         """The source's whole series when it prices the day and ``series``
         does not, or else more of the scoreboard's sessions (the newest of
-        ``traded``); None to keep ``series``."""
+        ``traded``); None to keep ``series``, as when the two are not adjusted
+        alike."""
         recent = set(sorted(traded)[-SCOREBOARD_SESSIONS - 1:])
 
         def priced(rows: list) -> tuple[bool, int]:
@@ -609,6 +610,10 @@ class _SecondSource:
             return None
         self.failures = 0
         if priced(other) <= priced(series):
+            return None
+        if not daily_bars.same_scale(*({d: c for d, c in rows if c is not None and d in recent}
+                                       for rows in (series, other))):
+            logger.warning("daily review: Alpaca closes for %s are adjusted differently from Yahoo's", ticker)
             return None
         self.served.append(ticker)
         return other

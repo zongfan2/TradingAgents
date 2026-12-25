@@ -17,6 +17,7 @@ import math
 import os
 import threading
 import time as _time
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -49,7 +50,8 @@ READ_BUDGET_S = 90.0
 #: Days of history per yfinance ``period`` used here.
 _PERIOD_DAYS = {"2mo": 62, "2y": 731}
 #: Two adjustments of one close differ by more than this only across a split
-#: (the smallest are 1 for 100; the prices carry four decimals).
+#: (the smallest are 1 for 100). The prices carry four decimals, and the two
+#: sources' closes of a session were at most 0.3 % apart (26 names, 100 days).
 _SPLIT_STEP = 0.005
 
 Bar = tuple[date, float, float, float, float, float]  # session date, open, high, low, close, volume
@@ -153,8 +155,17 @@ def _incomplete(rows: tuple[Bar, ...], window: list[date]) -> str | None:
     return _unpriced(rows, len(window))
 
 
-def _priced_days(bars: DailyBars, since: date) -> set[date]:
-    return {bar[0] for bar in bars.rows if bar[0] >= since and priced(bar)}
+def _closes(bars: DailyBars, since: date) -> dict[date, float]:
+    return {bar[0]: bar[4] for bar in bars.rows if bar[0] >= since and priced(bar)}
+
+
+def same_scale(ours: Mapping[date, float], theirs: Mapping[date, float]) -> bool:
+    """Whether two sources adjust a ticker's closes alike, as far as the
+    sessions both price can tell. A split one has not adjusted for yet, or a
+    spin-off (Yahoo adjusts for it, Alpaca does not), moves every close before
+    it, so the oldest one shows it."""
+    both = ours.keys() & theirs.keys()
+    return not both or abs(ours[min(both)] / theirs[min(both)] - 1) <= _SPLIT_STEP
 
 
 _LOCK = threading.Lock()
@@ -198,16 +209,20 @@ def read(ticker: str, period: str, sessions: int, *, with_splits: bool = False,
             raise error
         return replace(first, gap=reason)
     second = replace(second, rows=tuple(bar for bar in second.rows if bar[0] <= window[0]))
-    ours, theirs = _priced_days(first, window[-1]), _priced_days(second, window[-1])
+    ours, theirs = _closes(first, window[-1]), _closes(second, window[-1])
+    if not same_scale(ours, theirs):
+        logger.warning("daily bars for %s from Yahoo are incomplete (%s); Alpaca's are adjusted differently",
+                       ticker, reason)
+        _log_event(ticker, now, "failed", reason, detail="ScaleMismatch: the sources adjust the closes differently")
+        return replace(first, gap=reason)
     # The newer end wins, then the fuller window; a tie keeps Yahoo's.
     better = (max(theirs, default=date.min), len(theirs)) > (max(ours, default=date.min), len(ours))
     _log_event(ticker, now, "served" if better else "not-newer", reason, through=max(theirs, default=None))
     if error is not None and not better:
         raise error
     # Both answered: an older session neither prices did not trade. The last
-    # finished one, or one only the source not served prices, is a hole. A split
-    # counts when either knows it: the one served may not have adjusted for it yet.
-    lacks = sorted({window[0], *ours, *theirs} - (theirs if better else ours))
+    # finished one, or one only the source not served prices, is a hole.
+    lacks = sorted({window[0], *ours, *theirs} - (theirs if better else ours).keys())
     return replace(second if better else first, splits=tuple(sorted({*first.splits, *second.splits})),
                    gap=f"no prices for {lacks[-1]}" if lacks else None)
 

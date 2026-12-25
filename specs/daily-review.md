@@ -150,7 +150,8 @@ prompt):
   traded (its read comes first, next item) are the calendar for every US name
   after it: a name whose Yahoo series lacks a close of one of the newest 21
   (the day and the scoreboard's 20 before it) is read again from Alpaca's
-  split-only bars, and that series is used whole when it prices the day and
+  split-only bars, and that series (if adjusted like Yahoo's,
+  specs/ohlcv-fallback.md "One scale") is used whole when it prices the day and
   Yahoo's does not, or else more of the 21. A day close it lacks too is filled
   from the quote or named in `unfilled`, like Yahoo's. Such names are listed in
   `alpaca_tickers`; the prompt says the change of source is no problem. Unlike

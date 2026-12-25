@@ -80,7 +80,7 @@ def sources(monkeypatch, tmp_path):
 
 
 FULL = {day: 100.0 + i for i, day in enumerate(DAYS)}
-SECOND = {day: 200.0 + i for i, day in enumerate(DAYS)}  # told apart by its level
+SECOND = {day: c + 0.25 for day, c in FULL.items()}  # told apart by a quarter: the same scale
 HOLED = {**FULL, DAYS[-1]: NAN}
 
 
@@ -144,7 +144,7 @@ def test_an_unfinished_session_is_never_served(sources):
     sources(yahoo_frame({**FULL, today: 999.0}))
     assert db.read("NVDA", "2mo", 16, now=running).rows[-1][0] == DAYS[-1]
     sources(yahoo_frame({**HOLED, today: 999.0}), Alpaca({**SECOND, today: 998.0}))
-    assert db.read("NVDA", "2mo", 16, now=running).rows[-1][:2] == (DAYS[-1], 239.0)
+    assert db.read("NVDA", "2mo", 16, now=running).rows[-1][:2] == (DAYS[-1], 139.25)
     closed = datetime(2026, 12, 23, 21, 31, tzinfo=timezone.utc)  # 16:31 New York
     sources(yahoo_frame({**FULL, today: 999.0}))
     assert db.read("NVDA", "2mo", 16, now=closed).rows[-1][0] == today
@@ -290,9 +290,26 @@ def test_alpaca_s_splits_are_dated_from_its_own_prices(sources):
     # Before the open of the ex-date every close is rescaled already, the newest too.
     sources(yahoo_frame(HOLED), Alpaca(SECOND, raw={d: 8 * c for d, c in SECOND.items()}))
     assert db.read("SNDK", "2mo", 16, now=NOW, with_splits=True).splits == (date(2026, 12, 23),)
-    # Not adjusted at Alpaca yet: Yahoo's own list still counts.
+    # Yahoo's own list counts too.
     sources(yahoo_frame(HOLED, splits={DAYS[-1]: 8.0}), Alpaca(SECOND))
     assert db.read("SNDK", "2mo", 16, now=NOW, with_splits=True).splits == (DAYS[-1],)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("factor", [8.0, 1 / 10, 1.02])  # a split, a reverse split, a small spin-off
+def test_bars_adjusted_differently_from_yahoo_s_are_not_served(sources, factor):
+    """Served, the step would be a real move to the gate: HON's spin-off of
+    2026-06-29 is in Yahoo's closes and not in Alpaca's."""
+    def install(ex):
+        return sources(yahoo_frame(HOLED), Alpaca({d: c * (factor if d < ex else 1) for d, c in FULL.items()}))
+
+    install(DAYS[-5])
+    bars = db.read("HON", "2mo", 16, now=NOW)
+    assert closes(bars)[:-1] == list(FULL.values())[:-1] and bars.gap == "no prices for 2026-12-22"
+    (event,) = sources.events()
+    assert event["outcome"] == "failed" and event["detail"].startswith("ScaleMismatch")
+    install(DAYS[-20])  # before the sessions needed
+    assert db.read("GILD", "2mo", 16, now=NOW).gap is None and db._failures == 0
 
 
 # ---------------------------------------------------------------------------
@@ -310,7 +327,7 @@ def tape(monkeypatch):
 def test_the_tape_survives_a_yahoo_gap(sources, tape):
     """12 of 12 core and opportunity names had none on 2026-12-16 and 12-23."""
     sources(yahoo_frame(HOLED), Alpaca(SECOND))
-    assert "| 2026-12-22 | 239.00 | +0.42% |" in tape("NVDA")
+    assert "| 2026-12-22 | 139.25 | +0.72% |" in tape("NVDA")
     sources(yahoo_frame(HOLED), Alpaca(error=PermissionError("403")))
     assert tape("AMD") == price_tape.UNAVAILABLE
 

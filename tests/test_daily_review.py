@@ -2103,7 +2103,7 @@ def test_a_day_close_alpaca_lacks_too_is_filled_from_the_quote_or_named(yahoo_an
 def test_a_name_yahoo_lists_with_a_hole_is_read_whole_from_alpaca(yahoo_and_alpaca):
     """2026-12-23: Yahoo priced the day and not the session before, so 14
     names had no daily move."""
-    whole = [(d, 2 * c) for d, c in spy_bars()]
+    whole = [(d, 1.001 * c) for d, c in spy_bars()]  # told apart, on the same scale
     before = whole[-2][0]
     names = {
         "NVDA": [(d, float("nan") if d == before else c) for d, c in spy_bars()],  # listed, no price
@@ -2119,6 +2119,18 @@ def test_a_name_yahoo_lists_with_a_hole_is_read_whole_from_alpaca(yahoo_and_alpa
     assert stats["alpaca_tickers"] == sorted(asked) and stats["failed_tickers"] == {}
     assert set(stats["unfilled"]) == {"0700.HK"}
     assert out["MSFT"] == spy_bars()
+
+
+@pytest.mark.unit
+def test_closes_adjusted_differently_never_replace_yahoo_s(yahoo_and_alpaca):
+    """A split Alpaca has not adjusted for yet, or a spin-off it never does,
+    would be the name's move of that day."""
+    before, ex = spy_bars()[-2][0], spy_bars()[-4][0]
+    holed = [(d, c) for d, c in spy_bars() if d != before]
+    out, stats, asked = yahoo_and_alpaca({"NVDA": holed}, [(d, c * (8 if d < ex else 1)) for d, c in spy_bars()])
+    assert asked == ["NVDA"] and "alpaca_tickers" not in stats
+    assert [bar for bar in out["NVDA"] if bar[1] is not None] == holed and (before, None) in out["NVDA"]
+    assert stats["unfilled"] == {"NVDA": "previous-close-missing"}
 
 
 @pytest.mark.unit
