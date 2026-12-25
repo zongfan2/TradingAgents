@@ -219,14 +219,16 @@ def read(ticker: str, period: str, sessions: int, *, with_splits: bool = False,
         return replace(first, splits=splits, gap=reason)
     # The newer end wins, then the fuller window; a tie keeps Yahoo's.
     better = (max(theirs, default=date.min), len(theirs)) > (max(ours, default=date.min), len(ours))
-    _log_event(ticker, now, "served" if better else "not-newer", reason, through=max(theirs, default=None))
-    if error is not None and not better:
-        raise error
     # Both answered: an older session neither prices did not trade. The last
     # finished one, or one only the source not served prices, is a hole.
     lacks = sorted({window[0], *ours, *theirs} - (theirs if better else ours).keys())
-    return replace(second if better else first, splits=splits,
-                   gap=f"no prices for {lacks[-1]}" if lacks else None)
+    gap = f"no prices for {lacks[-1]}" if lacks else None
+    # "served" tells the daily review the hole is filled.
+    _log_event(ticker, now, "not-newer" if not better else "failed" if gap else "served", reason,
+               through=max(theirs, default=None), detail=f"StillIncomplete: {gap}" if better and gap else None)
+    if error is not None and not better:
+        raise error
+    return replace(second if better else first, splits=splits, gap=gap)
 
 
 def _second_read(ticker: str, period: str, now: datetime, reason: str, with_splits: bool) -> DailyBars | None:

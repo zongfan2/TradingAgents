@@ -228,7 +228,8 @@ quote: adjusted for splits, not for dividends.
   from `fetch_daily_ohlcv` either way), does not count.
 - **Event log:** the lines below, with the New York date of the read, for the
   outcomes `served`, `not-newer` and `failed` (`off` and `ineligible` are the
-  loader's only).
+  loader's only). `served` means complete: Alpaca's bars that price more than
+  Yahoo's and still leave a hole are `failed` (`StillIncomplete`).
 
 ### Event log (2026-12-15)
 

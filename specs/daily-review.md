@@ -80,8 +80,8 @@ prompt):
   lists ^HSI two sessions late at review time and its quote's previous close
   lags a session, so a missing ^HSI close could never be filled safely);
   the review reads split-adjusted history (returns stay right across a
-  split — SNDK split 8:1 on 2026-11-20 — where the analysis price tape still
-  refuses one);
+  split, SNDK's 8:1 on 2026-11-20; the analysis price tape shows only the
+  closes from the newest split on);
 - names without a decision that moved ≥ 5 % that day (missed moves);
 - the macro brief's six Impact words and eval verdict;
 - account equity change, fills, open positions (us); each fill names the

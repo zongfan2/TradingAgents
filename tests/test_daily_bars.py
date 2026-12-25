@@ -206,6 +206,17 @@ def test_two_series_that_end_long_ago_are_a_gap(sources, yahoo):
     """Else the gate judges the empty window as ``insufficient-bars``, a fail."""
     sources(yahoo, Alpaca({d: SECOND[d] for d in DAYS[:3]}))
     assert db.read("NVDA", "2mo", 16, now=NOW).gap == "no prices for 2026-12-22"
+    assert "served" not in [e["outcome"] for e in sources.events()]
+
+
+@pytest.mark.unit
+def test_bars_that_still_lack_the_last_session_are_not_reported_as_filled(sources):
+    sources(yahoo_frame({}), Alpaca(dict(list(FULL.items())[:-1])))
+    bars = db.read("NVDA", "2mo", 16, now=NOW)
+    assert len(bars.rows) == len(FULL) - 1 and bars.gap == "no prices for 2026-12-22"
+    (event,) = sources.events()
+    assert (event["outcome"], event["through"]) == ("failed", str(DAYS[-2]))
+    assert event["detail"] == "StillIncomplete: no prices for 2026-12-22"
 
 
 @pytest.mark.unit
