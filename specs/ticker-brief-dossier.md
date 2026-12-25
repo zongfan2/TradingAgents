@@ -1,9 +1,10 @@
 # Spec: Ticker brief carry-over (cross-day dedup)
 
-**Builder**: Claude Code · **Status**: Tested 2026-12-25, **not adopted**: it
-made briefs cheaper and less accurate. Nothing of it runs; the code and its
-tests are on the unmerged branch `feat/brief-carry-over`. Replaces the draft of
-2026-11-01 (a dossier file per ticker with its own prompt, run and evaluation).
+**Builder**: Claude Code · **Status**: Tested 2026-12-25, **not adopted**: the
+trial's briefs were cheaper and scored lower. Nothing of it runs; the code and
+its tests are on the unmerged branch `feat/brief-carry-over`. Replaces the draft
+of 2026-11-01 (a dossier file per ticker with its own prompt, run and
+evaluation).
 
 ## Why
 
@@ -36,8 +37,8 @@ writer, with no second document, run or refresh schedule.
   word for word with its first date. At most 5 searches instead of 8, for what
   is new and for facts that contradict a point; a new fact replaces the point
   and says whether it strengthens, weakens or overturns the earlier view.
-- **Evaluation**: the evaluator is told how many bullets are kept ones and
-  samples the others.
+- **Evaluation**: the evaluator is told how many bullets are kept ones. It
+  samples the others and, of the kept ones, only the one that matters most.
 
 ## Result
 
@@ -55,11 +56,13 @@ Yahoo's earnings date in its feed (us-news-feed.md N6).
 | factual_accuracy, citation_support | 8.00, 7.44 | 7.31, 6.69 |
 | coverage, timeliness, consistency | 6.69, 7.75, 8.12 | 6.19, 7.94, 7.88 |
 
-- The kept points were not the weak part: 2 of the 37 were flagged, one of them
-  major. The other 40 flags are on what was written that day.
-- Fewer searches cost accuracy. SPCX's writer spent its five and left the main
-  news of the window as "could not be checked"; the evaluator's searches
-  confirmed it: two major flags.
+- 2 of the 37 kept points were flagged (one major) and 40 flags fell on what was
+  written that day. That says little about the kept points, because the
+  evaluator checked about one per brief.
+- Fewer searches are a likely cause. SPCX's writer spent its five and left the
+  main news of the window as "could not be checked"; the evaluator's searches
+  confirmed it: two of the ten major flags. B also had later news and Yahoo's
+  date, so the trial does not isolate the cause.
 - The writer mentioned "the earlier point" to a reader who does not see it, or
   put an id where a phrase belonged: three minor flags.
 
@@ -72,6 +75,8 @@ the eight names.
 
 - Keep the full search cap. That saves nothing, so the points would have to
   earn their place with fewer major flags, on more than eight pairs.
+- Have the evaluator check kept points like any other, at least in the trial:
+  otherwise their accuracy stays unknown.
 - An id only ever alone in a bullet, and no word about earlier points in the
   text. A misused id must never fail a brief: rejecting it cost retries and one
   brief in the first trials.

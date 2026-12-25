@@ -39,9 +39,9 @@ specifies Flash for every model-assisted backup role without activating it.
 | [orchestrator.md](orchestrator.md) | Per-session scheduling, ordering, settle job, status file, notifications | Claude Code | **Implemented** |
 | [webui-pages.md](webui-pages.md) | Status banner, pool/briefs views, A/B aggregates, halt toggle | Claude Code | **Implemented** |
 | [decision-funnel.md](decision-funnel.md) | Per-slot exclusion record (event log, snapshot, webui page) | Claude Code | **Implemented** (P1–P3) |
-| [llm-cost.md](llm-cost.md) | LLM usage ledger, Claude-first routing with a monthly budget, run-volume cuts | Claude Code | **Implemented** (R1–R4, R6–R12; R5 deferred) |
+| [llm-cost.md](llm-cost.md) | LLM usage ledger, Claude-first routing with a monthly budget, run-volume cuts | Claude Code | **Implemented** (R1–R4, R6–R16; R5 deferred) |
 | [price-tape.md](price-tape.md) | Verified recent closes (before as_of) in the ticker collector and evaluator prompts; citation-severity rule | Claude Code | **Implemented** |
-| [us-news-feed.md](us-news-feed.md) | Pre-fetched Alpaca News headlines + SEC EDGAR filing links (before the brief's cutoff) in US ticker collection prompts; fail-open | Claude Code | **Implemented** (off until `TRADINGAGENTS_US_NEWS_FEED=on`) |
+| [us-news-feed.md](us-news-feed.md) | Pre-fetched Alpaca News headlines + SEC EDGAR filing links (before the brief's cutoff) and Yahoo's next earnings date in US ticker collection prompts; fail-open | Claude Code | **Implemented** (off until `TRADINGAGENTS_US_NEWS_FEED=on`) |
 | [trade-notifications.md](trade-notifications.md) | Separate Lark trades group: real-time order/fill/exit messages (Alpaca paper stream, read-only) + hourly reconcile + daily report | Claude Code | **Implemented** |
 | [research-digest.md](research-digest.md) | Each slot's research (macro read, ticker briefs, evals, decisions) as one message in the Lark trades group | Claude Code | **Implemented** |
 | [earnings-discovery.md](earnings-discovery.md) | Research-only US earnings candidate pool beside the trading pool (calendar leads, SEC 8-K 2.02, macro-brief mentions, price follow-up); a few lines in the us research digest | Claude Code | **Implemented**, awaiting independent review |
@@ -49,7 +49,7 @@ specifies Flash for every model-assisted backup role without activating it.
 | [influencer-signals.md](influencer-signals.md) | Influencer calls from public YouTube titles, extracted and shadow-scored after publication in the daily review (no trading path reads them) | Claude Code | **Implemented (shadow)** |
 | [llm-provider-ladder.md](llm-provider-ladder.md) | Claude → OpenAI (GPT, hermetic codex) → DeepSeek routing; monthly OpenAI balance confirmation (`pipeline.llm_budget`) | Claude Code | **Implemented** |
 | [ohlcv-fallback.md](ohlcv-fallback.md) | Incomplete Yahoo OHLCV frames (priceless or missing recent sessions) re-read from Alpaca SIP daily bars when newer | Claude Code | **Implemented** (off until `TRADINGAGENTS_OHLCV_FALLBACK=alpaca`) |
-| [ticker-brief-dossier.md](ticker-brief-dossier.md) | Ticker brief dossier + daily delta (cross-day research dedup) | Claude Code | **Draft** |
+| [ticker-brief-dossier.md](ticker-brief-dossier.md) | Ticker brief carry-over: yesterday's evaluated points offered to today's writer (cross-day research dedup) | Claude Code | **Tested 2026-12-25, not adopted** |
 
 ## System overview
 
