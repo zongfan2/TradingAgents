@@ -20,7 +20,7 @@ import re
 from collections.abc import Callable, Sequence
 from datetime import date, datetime, timedelta
 
-from pipeline.common import session_for_ticker
+from pipeline.common import nyse_calendar, session_for_ticker
 
 logger = logging.getLogger("pipeline.price_tape")
 
@@ -42,9 +42,7 @@ def previous_session(day: date, ticker: str) -> date:
     cn/hk holiday) then makes the next tape unavailable — a missed tape, never
     a tape a session short."""
     if session_for_ticker(ticker) == "us":
-        from tradingagents.dataflows.market_calendar import previous_nyse_session
-
-        return previous_nyse_session(day)
+        return nyse_calendar().previous_nyse_session(day)
     day -= timedelta(days=1)
     while day.weekday() >= 5:
         day -= timedelta(days=1)

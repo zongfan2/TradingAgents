@@ -1,10 +1,14 @@
 """The NYSE's regular calendar — specs/orchestrator.md "US market holidays"."""
 
+import os
+import subprocess
+import sys
 from datetime import date
+from pathlib import Path
 
 import pytest
 
-from pipeline.common import closed_day
+from pipeline.common import closed_day, slot_days
 from tradingagents.dataflows import market_calendar as mc
 
 
@@ -16,6 +20,23 @@ from tradingagents.dataflows import market_calendar as mc
 ])
 def test_the_holidays_are_the_exchanges(year, days):
     assert sorted(mc.nyse_holidays(year)) == [date(year, m, d) for m, d in days]
+
+
+@pytest.mark.unit
+def test_the_rules_agree_with_pandas():
+    from pandas.tseries import holiday as h
+
+    rules = [
+        h.Holiday("New Year's Day", month=1, day=1, observance=h.sunday_to_monday),
+        h.USMartinLutherKingJr, h.USPresidentsDay, h.GoodFriday, h.USMemorialDay,
+        h.Holiday("Juneteenth", month=6, day=19, start_date="2022-01-01", observance=h.nearest_workday),
+        h.Holiday("Independence Day", month=7, day=4, observance=h.nearest_workday),
+        h.USLaborDay, h.USThanksgivingDay,
+        h.Holiday("Christmas", month=12, day=25, observance=h.nearest_workday),
+    ]
+    for year in range(1986, 2101):
+        days = {stamp.date() for rule in rules for stamp in rule.dates(f"{year}-01-01", f"{year}-12-31")}
+        assert mc.nyse_holidays(year) == {d for d in days if d.weekday() < 5}, year
 
 
 @pytest.mark.unit
@@ -34,6 +55,38 @@ def test_sessions_around_a_holiday():
     assert mc.last_nyse_session(date(2026, 12, 27)) == date(2026, 12, 24)
     assert mc.last_nyse_session(date(2026, 12, 24)) == date(2026, 12, 24)
     assert mc.previous_nyse_session(date(2027, 1, 4)) == date(2026, 12, 31)  # across the year
+
+
+@pytest.mark.unit
+def test_slot_days_count_a_session_s_own_days():
+    before, after = date(2026, 11, 25), date(2026, 11, 30)  # around Thanksgiving and a weekend
+    assert slot_days("us", before, after) == 2 and slot_days("cn", before, after) == 3
+    assert slot_days("us", before, before) == slot_days("us", after, before) == 0
+
+
+@pytest.mark.unit
+def test_the_calendar_never_loads_the_package_or_its_env(tmp_path):
+    """The orchestrator and the web UI ask ``closed_day``: importing
+    ``tradingagents`` for it would load .env into their environment."""
+    (tmp_path / ".env").write_text("TRADINGAGENTS_SLOT_TIME_US=01:23\n", encoding="utf-8")
+    code = (
+        "import os, sys\n"
+        "from datetime import date\n"
+        "before = dict(os.environ)\n"
+        "from pipeline.common import closed_day\n"
+        "from pipeline.price_tape import previous_session\n"
+        "assert closed_day('us', date(2026, 12, 28)) is None\n"
+        "assert closed_day('us', date(2026, 12, 25)) == 'a NYSE holiday'\n"
+        "assert previous_session(date(2026, 12, 28), 'NVDA') == date(2026, 12, 24)\n"
+        "assert dict(os.environ) == before\n"
+        "print(sorted(m for m in sys.modules if m.split('.')[0] in ('tradingagents', 'pandas')))\n"
+    )
+    root = Path(__file__).resolve().parents[1]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TRADINGAGENTS_")} | {"PYTHONPATH": str(root)}
+    done = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env, capture_output=True, text=True,
+                          timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "[]"
 
 
 @pytest.mark.unit

@@ -57,13 +57,13 @@ from pipeline.common import (
     LOG_FIELD_SEPARATOR,
     SESSIONS,
     atomic_write,
-    closed_day,
     locked_append,
     position_snapshot_stale,
     session_date,
     session_for_ticker,
     sha256_file,
     sha256_text,
+    slot_days,
     to_utc_iso,
 )
 from pipeline.config import PipelineConfig, core_analysis_sessions, load_config
@@ -1044,12 +1044,8 @@ def load_positions(ledger_dir: str | Path) -> PositionsSnapshot | None:
 
 
 def _slot_days_between(session: str, start: date, end: date) -> int:
-    """The session's slot days (:func:`closed_day`) strictly between two dates."""
-    return sum(
-        1
-        for offset in range(1, max(0, (end - start).days))
-        if closed_day(session, start + timedelta(days=offset)) is None
-    )
+    """The session's slot days strictly between two dates."""
+    return slot_days(session, start, end - timedelta(days=1))
 
 
 def _missed_close(snapshot: PositionsSnapshot, slot_date: date) -> date | None:

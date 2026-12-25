@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import functools
 import hashlib
+import importlib.util
 import os
 import re
 import tempfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import ModuleType
 from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------------------
@@ -204,6 +207,21 @@ def session_for_ticker(ticker: str) -> str:
     return "cn" if ticker.upper().endswith(_CN_SUFFIXES) else "us"
 
 
+@functools.cache
+def nyse_calendar() -> ModuleType:
+    """``tradingagents/dataflows/market_calendar.py`` (standard library only),
+    loaded by its path: importing it through its package would run
+    ``tradingagents/__init__`` — a dotenv load that changes ``os.environ``, and
+    langchain — in the orchestrator and the web UI, which import neither."""
+    path = Path(__file__).resolve().parent.parent / "tradingagents" / "dataflows" / "market_calendar.py"
+    spec = importlib.util.spec_from_file_location("pipeline._nyse_calendar", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def closed_day(session: str, day: date) -> str | None:
     """Why ``session`` has no slot on ``day`` (its local date): a weekend, or
     a regular NYSE holiday for ``us``; None on a trading day. The cn and hk
@@ -211,12 +229,15 @@ def closed_day(session: str, day: date) -> str | None:
     a cn slot still runs on them (specs/orchestrator.md "US market holidays")."""
     if day.weekday() >= 5:
         return "a weekend"
-    if session == "us":
-        from tradingagents.dataflows.market_calendar import is_nyse_session
-
-        if not is_nyse_session(day):
-            return "a NYSE holiday"
+    if session == "us" and not nyse_calendar().is_nyse_session(day):
+        return "a NYSE holiday"
     return None
+
+
+def slot_days(session: str, after: date, through: date) -> int:
+    """How many days ``d`` with ``after < d <= through`` have a slot of
+    ``session`` (:func:`closed_day`)."""
+    return sum(closed_day(session, after + timedelta(days=k)) is None for k in range(1, (through - after).days + 1))
 
 
 # ---------------------------------------------------------------------------

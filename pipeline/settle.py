@@ -88,6 +88,7 @@ from pipeline.common import (
     append_log_line,
     locked_append,
     session_date,
+    slot_days,
     to_utc_iso,
 )
 from pipeline.config import PipelineConfig, load_config
@@ -139,17 +140,13 @@ SCALE_TOLERANCE = 0.12
 #: the replay waits — a vendor hole may still be repaired.
 EXECUTION_GAP_SESSIONS = 5
 #: An inferred verdict (``session_unread`` or ``session_closed``) keeps its
-#: row open until this many weekdays have passed since it was written —
-#: counted in the session's local dates, as the slots run on its weekdays, so
-#: a Friday verdict is re-read Monday and Tuesday whatever the slot clock's
-#: jitter: the one-time backfill draws it on its first read (every legacy row
-#: is weeks old), and that read may be the one with the vendor hole.
-UNREAD_RECHECK_WEEKDAYS = 3
-
-
-def _weekdays_after(start: date, end: date) -> int:
-    """Weekdays ``d`` with ``start < d <= end``."""
-    return sum(1 for k in range(1, (end - start).days + 1) if (start + timedelta(days=k)).weekday() < 5)
+#: row open until this many of the session's slot days have passed since it
+#: was written (``slot_days``: its weekdays, for ``us`` without the NYSE's
+#: regular holidays), so a Friday verdict is re-read Monday and Tuesday
+#: whatever the slot clock's jitter: the one-time backfill draws it on its
+#: first read (every legacy row is weeks old), and that read may be the one
+#: with the vendor hole.
+UNREAD_RECHECK_SLOT_DAYS = 3
 _CLOSE_CID_RE = re.compile(r"-close-[1-9][0-9]*$")
 _EPS = 1e-9
 
@@ -648,7 +645,7 @@ def execution_outcome(
     benchmark bar for it either means a closed day, the order placed
     nothing; else the ticker did not trade it (a suspension, a delisting or
     a hole) — ``session_unread``, unknown, and final once its recheck has
-    passed (:data:`UNREAD_RECHECK_WEEKDAYS`). Each is logged with the run."""
+    passed (:data:`UNREAD_RECHECK_SLOT_DAYS`). Each is logged with the run."""
     # A stored replay names its session: a recompute keeps it, so a later
     # read missing that day can never move the order. A stored closed day
     # is the one exception: it was inferred from both series missing the
@@ -941,7 +938,7 @@ def _fully_settled(record: DecisionRecord, payload: dict, order_rows: list[dict]
     ambiguous — rank 2 — or the entry window elapsed without entry, the
     order unfilled or its session unread or closed — rank 0 — or no replay
     wanted; an inferred one, ``session_unread`` or ``session_closed``, only
-    once :data:`UNREAD_RECHECK_WEEKDAYS` have passed since ``settled_at``,
+    once :data:`UNREAD_RECHECK_SLOT_DAYS` have passed since ``settled_at``,
     which a caller passing no ``settled_at`` / ``now`` skips), and the paper
     block final (closed, or impossible — :func:`_paper_impossible`; an open
     position keeps settling).
@@ -964,11 +961,12 @@ def _fully_settled(record: DecisionRecord, payload: dict, order_rows: list[dict]
     execution = payload["execution_replay"]
     inferred = execution is not None and (execution.get("session_unread") or execution.get("session_closed"))
     if inferred and settled_at is not None and now is not None:
-        # Dates in the session's zone, where the slots' weekday gate counts
-        # (a .AX name settles in the us session): no slot time crosses a day.
+        # Dates in the session's zone, where the slots' day gate counts (a
+        # .AX name settles in the us session): no slot time crosses a day.
         zone = ZoneInfo(SESSION_TZ[record.session])
-        if _weekdays_after(settled_at.astimezone(zone).date(), now.astimezone(zone).date()) < UNREAD_RECHECK_WEEKDAYS:
-            return False  # re-read for a few weekdays: the read that drew it may have had the hole
+        written, today = settled_at.astimezone(zone).date(), now.astimezone(zone).date()
+        if slot_days(record.session, written, today) < UNREAD_RECHECK_SLOT_DAYS:
+            return False  # re-read on a few slot days: the read that drew it may have had the hole
     paper = payload["paper"]
     if paper is not None and paper["closed"]:
         return True

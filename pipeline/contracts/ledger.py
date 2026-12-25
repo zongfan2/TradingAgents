@@ -366,7 +366,7 @@ class ExecutionReplay(ContractModel):
     bar for the order's session (a suspension, a delisting or a vendor hole)
     — nothing is known; ``session_closed``: neither the ticker nor the
     benchmark shows it (a holiday run) — the order placed nothing. Settle
-    re-reads either for a few weekdays before the row is final."""
+    re-reads either on a few slot days before the row is final."""
 
     # The order's session: every later recompute keeps it, except a stored
     # ``session_closed``, whose session is derived afresh on each recheck

@@ -1220,7 +1220,7 @@ def test_a_legacy_row_with_an_unread_session_is_final_after_its_backfill(tmp_pat
 def test_an_unread_session_on_a_backfill_is_rechecked_before_it_is_final(tmp_path):
     """Review round 17: the backfill reads a weeks-old legacy row once; a
     vendor hole in that read must not freeze session_unread — it is re-read
-    for UNREAD_RECHECK_WEEKDAYS, healed if the bar returns, final if not."""
+    for UNREAD_RECHECK_SLOT_DAYS, healed if the bar returns, final if not."""
     config = make_config(tmp_path)
     buy_decision(config)
     full = weekday_bars(JUN1, [101.0 + i for i in range(25)])
@@ -1274,6 +1274,28 @@ def test_a_friday_unread_verdict_is_rechecked_on_the_next_slots_whatever_the_jit
         final = FakeBars({ticker: holed, bench: spy})
         run(config, final, now=friday + timedelta(days=5, seconds=seconds))  # Wednesday
         assert final.calls == [], ticker
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("ticker", "session", "bench", "rereads", "final"), [
+    ("NVDA", "us", "SPY", (date(2026, 11, 27), date(2026, 11, 30)), date(2026, 12, 1)),  # no slot on Thanksgiving
+    ("600519.SS", "cn", "000001.SS", (date(2026, 11, 26), date(2026, 11, 27)), date(2026, 11, 30)),
+])
+def test_the_rechecks_count_the_session_s_own_slot_days(tmp_path, ticker, session, bench, rereads, final):
+    """A verdict of Wed 11-25 is re-read on two slots before it is final."""
+    config = make_config(tmp_path)
+    buy_decision(config, ticker=ticker, session=session, decided_at="2026-06-01T00:30:00Z")
+    holed = weekday_bars(date(2026, 6, 2), [101.0 + i for i in range(25)])
+    benchmark = weekday_bars(JUN1, [50.0 + i for i in range(26)])
+
+    def reads(day):
+        bars = FakeBars({ticker: holed, bench: benchmark})
+        run(config, bars, session=session, now=datetime(day.year, day.month, day.day, 10, 30, tzinfo=timezone.utc))
+        return bars.calls
+
+    assert reads(date(2026, 11, 25)) and latest_outcome(config).execution_replay.session_unread
+    assert all(reads(day) for day in rereads)
+    assert reads(final) == []
 
 
 @pytest.mark.unit

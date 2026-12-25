@@ -70,8 +70,11 @@ had a price tape and no core run could be skipped.
 
 - `tradingagents/dataflows/market_calendar.py` computes the NYSE's regular
   full-day holidays from the exchange's own rules (no table, no network; 2026
-  and 2027 checked against nyse.com). It is the only definition; every reader
-  below uses it.
+  and 2027 checked against nyse.com, 1986–2100 against pandas' rules). It is
+  the only definition; every reader below uses it. Standard library only:
+  `pipeline.common.nyse_calendar()` loads the file by its path, because the
+  orchestrator and the web UI never import `tradingagents` (its `__init__`
+  loads `.env` into the process and imports langchain).
 - `pipeline.common.closed_day(session, day)` says why a session has no slot
   that day: a weekend, or a NYSE holiday for `us`. The slot and `execute`
   wrappers exit 0 on such a day, logging the reason, and the watchdog and the
@@ -80,6 +83,8 @@ had a price tape and no core run could be skipped.
 - Readers of "the last session": the price tape (price-tape.md P1), the plan
   validator (ohlcv-fallback.md), the core-skip and follow-up counts
   (llm-cost.md R6, analysis-runner.md), the daily review (daily-review.md).
+- Counts of "the next slots" (`slot_days`): settle's rechecks of an inferred
+  verdict (trade-plan-ledger-contract.md).
 - Not known: a **one-off closure** (a day of mourning, a storm) still counts
   as a session. The slot runs, S8 blocks orders, and the readers above miss a
   bar the next day, which they treat as missing data. **cn/hk holidays** are

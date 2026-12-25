@@ -318,10 +318,10 @@ runner checks those closes separately (above).
   `session_closed: true` — a closed day, the order placed nothing (so a
   fill rate can leave it out); else ⇒ `session_unread: true` (a suspension,
   a delisting or a vendor hole) — unknown. Both are unfilled with no S8a
-  verdict, and final once 3 weekdays have passed since written
-  with nothing changing — counted in the session's local dates, as the
-  slots run on its weekdays,
-  so every verdict is re-read on at least two slots: the one-time backfill
+  verdict, and final once 3 slot days have passed since written
+  with nothing changing — counted in the session's local dates (its weekdays,
+  for `us` without the NYSE's regular holidays since 2026-12-25: no slot runs
+  on one), so every verdict is re-read on at least two slots: the one-time backfill
   draws it on its first read (every legacy row is weeks old), and a vendor
   hole in that one read gets those slots to heal. Each is logged with the run. An empty
   ticker read (a failed or unparsable fetch) is no evidence: no execution
