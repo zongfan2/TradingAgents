@@ -176,6 +176,15 @@ def test_other_exchanges_have_yahoo_only(sources, ticker):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(("ticker", "switch"), [("0700.HK", "alpaca"), ("NVDA", "off")])
+def test_an_empty_history_is_a_gap_too(sources, monkeypatch, ticker, switch):
+    """yfinance answers many a failed read with an empty frame."""
+    monkeypatch.setenv(db.FALLBACK_ENV, switch)
+    sources(yahoo_frame({}))
+    assert db.read(ticker, "2y", 100, now=NOW) == db.DailyBars(gap="no rows")
+
+
+@pytest.mark.unit
 def test_alpaca_replaces_yahoo_only_when_it_prices_more(sources):
     older = {d: c for d, c in SECOND.items() if d < DAYS[-2]}
     sources(yahoo_frame(HOLED), Alpaca(older))
@@ -240,6 +249,9 @@ def test_alpaca_s_splits_are_dated_from_its_own_prices(sources):
     assert client.requests == [("SNDK", "split"), ("SNDK", "raw")]
     sources(yahoo_frame(HOLED), Alpaca(SECOND))
     assert db.read("SNDK", "2mo", 16, now=NOW, with_splits=True).splits == ()
+    # Before the open of the ex-date every close is rescaled already, the newest too.
+    sources(yahoo_frame(HOLED), Alpaca(SECOND, raw={d: 8 * c for d, c in SECOND.items()}))
+    assert db.read("SNDK", "2mo", 16, now=NOW, with_splits=True).splits == (date(2026, 12, 23),)
     # Not adjusted at Alpaca yet: Yahoo's own list still counts.
     sources(yahoo_frame(HOLED, splits={DAYS[-1]: 8.0}), Alpaca(SECOND))
     assert db.read("SNDK", "2mo", 16, now=NOW, with_splits=True).splits == (DAYS[-1],)
@@ -284,6 +296,9 @@ def test_a_split_hides_only_the_closes_before_it(sources, tape, vendor):
     assert str(DAYS[-4]) not in text
     install(DAYS[-1])  # one session on the new scale is no tape
     assert tape("SNDK") == price_tape.UNAVAILABLE
+    if vendor == "alpaca":  # Yahoo does not list a split before a session has traded on it
+        install(date(2026, 12, 23))
+        assert tape("SNDK") == price_tape.UNAVAILABLE
     install(DAYS[-20])  # a backfill from before the split
     assert tape("SNDK", as_of=DAYS[-21]) == price_tape.UNAVAILABLE
 

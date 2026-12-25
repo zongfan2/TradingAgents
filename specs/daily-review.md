@@ -145,15 +145,17 @@ prompt):
   after it: a name whose Yahoo series lacks a close of one of the newest 21
   (the day and the scoreboard's 20 before it) is read again from Alpaca's
   split-only bars, and that series is used whole when it prices the day and
-  Yahoo's does not, or else more of the 21. Such names are listed in `alpaca_tickers`; the prompt says their data is complete.
-  The read is tried only while the budget covers the adapter's worst case, and
-  no more after 2 failures in a row. A session SPY traded that the series
-  still omits becomes a None row, so no change spans it;
+  Yahoo's does not, or else more of the 21. A day close it lacks too is filled
+  from the quote or named in `unfilled`, like Yahoo's. Such names are listed in
+  `alpaca_tickers`; the prompt says the change of source is no problem. Unlike
+  SPY's own read this one needs the switch `TRADINGAGENTS_OHLCV_FALLBACK=alpaca`
+  (ohlcv-fallback.md); it is tried only while the budget covers the adapter's
+  worst case, and no more after 2 failures in a row. A session SPY traded that
+  the series still omits becomes a None row, so no change spans it;
 - **the US benchmark's read (2026-12-22).** On 2026-12-17 Yahoo returned an
   empty two-month SPY history: no prior close, so every US name's excess and
   all 20 scoreboard sessions were empty. SPY (the review's read of the `us`
-  benchmark, given the day; other tickers and the influencer read are
-  unchanged) now comes from the first of three sources whose series has no
+  benchmark, given the day; the influencer read is unchanged) now comes from the first of three sources whose series has no
   problem, all inside the shared price budget:
   1. **Yahoo**, as before, read again once (`BENCHMARK_YAHOO_ATTEMPTS` = 2,
      3 s apart) when the read raises or its history has a problem;

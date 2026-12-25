@@ -54,7 +54,8 @@ price structure must confirm it.
      market or already priced in; volume alone never hard-fails.
    - `fail` also when price history < 60 trading days.
    - **No verdict (2026-12-25)** when the bars could not be read
-     (`fetch-error`), a session the rules need has no price (`data-gap`) or
+     (`fetch-error`), there are none or a session the rules need has no price
+     (`data-gap`), or
      the computation fails (`gate-error`). The snapshot then says `fail`
      without bands or volumes; a member's `gate_fail_streak` is frozen; a
      nominee is watched on its score alone (≥ the exit threshold, below it

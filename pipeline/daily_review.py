@@ -240,6 +240,24 @@ def fill_day_close(ticker: str, series: list, day: date, now: datetime, quote=No
     return sorted([(d, c) for d, c in series if d != day] + [(day, last)], key=lambda bar: bar[0]), True
 
 
+def _asked_once(quote):
+    """``quote`` (the default one when None), each symbol read once: every
+    source of its closes shares the answer, or the error."""
+    answers: dict = {}
+
+    def ask(symbol: str):
+        if symbol not in answers:
+            try:
+                answers[symbol] = (quote or _yahoo_quote)(symbol)
+            except Exception as exc:  # fill_day_close logs and records it
+                answers[symbol] = exc
+        if isinstance(answers[symbol], Exception):
+            raise answers[symbol]
+        return answers[symbol]
+
+    return ask
+
+
 # ---------------------------------------------------------------------------
 # The US benchmark's read (specs/daily-review.md R2, 2026-12-22): on
 # 2026-12-17 Yahoo returned an empty two-month SPY history, and every US
@@ -433,22 +451,9 @@ def _read_benchmark(ticker: str, read, day: date, now: datetime, *, quote, deadl
     never mixed, and a session a source omitted is a None row in its series.
     With a longer source to turn to (``secondary`` or a cache) a history
     short of the scoreboard's sessions is a problem too; a short one is
-    never cached. Each series gets the day's quote fill (one quote read for
-    all). Returns ``series`` (None: nothing read), ``filled``, ``unfilled``
+    never cached. Each series gets the day's quote fill. Returns ``series`` (None: nothing read), ``filled``, ``unfilled``
     (why the day close was not filled), ``failure`` and ``provenance`` (None
     when Yahoo's first answer served without a problem)."""
-    memo: dict = {}
-
-    def quote_once(symbol):
-        if "answer" not in memo:
-            try:
-                memo["answer"] = (quote or _yahoo_quote)(symbol)
-            except Exception as exc:  # fill_day_close logs and records it
-                memo["answer"] = exc
-        if isinstance(memo["answer"], Exception):
-            raise memo["answer"]
-        return memo["answer"]
-
     tried: dict[str, str | None] = {}  # source -> its problem (None: none) or why it was not read
     reads: list[tuple[str, list]] = []  # every series read, in order
     best: dict | None = None
@@ -464,7 +469,7 @@ def _read_benchmark(ticker: str, read, day: date, now: datetime, *, quote, deadl
         for name, raw in reads:
             series, filled, reasons = _with_slots(raw, closed), False, {}
             if fill_close:
-                series, filled = fill_day_close(ticker, series, day, now, quote_once, reasons)
+                series, filled = fill_day_close(ticker, series, day, now, quote, reasons)
                 series = _with_slots(series, closed)  # a session omitted between the last bar and the filled day
             problem = benchmark_problem(series, day, now, need_history=need_history, closed=closed)
             usable = [d for d, c in series if c is not None]
@@ -608,7 +613,8 @@ def closes(tickers: set[str], fetch=None, budget_s: float = PRICE_BUDGET_S, *, f
     degraded read is described in ``stats["benchmark"]``. Its sessions are
     then the calendar of the US names after it: one a name's series lacks is
     a None row, so no change spans it, and a name lacking any is read again
-    from ``secondary``, whole (``stats["alpaca_tickers"]``)."""
+    from ``secondary``, whole (``stats["alpaca_tickers"]``), while
+    :func:`daily_bars.fallback_on`."""
     import time as _time
 
     order = [t for t in dict.fromkeys(first) if t in tickers] + sorted(set(tickers) - set(first))
@@ -620,7 +626,10 @@ def closes(tickers: set[str], fetch=None, budget_s: float = PRICE_BUDGET_S, *, f
     deadline = _time.monotonic() + budget_s
     read = fetch or _yahoo_closes
     traded: set[date] = set()  # the benchmark's sessions up to the day, once it is read
-    second = None if day is None or secondary is None else _SecondSource(secondary, day, now, deadline, _time.monotonic)
+    second = None
+    if day is not None and secondary is not None and daily_bars.fallback_on():
+        second = _SecondSource(secondary, day, now, deadline, _time.monotonic)
+    quote = _asked_once(quote)
     for i, ticker in enumerate(order):
         if _time.monotonic() > deadline:
             skipped = len(order) - i
@@ -659,8 +668,9 @@ def closes(tickers: set[str], fetch=None, budget_s: float = PRICE_BUDGET_S, *, f
                 other = None if second is None else second.series(ticker, series, traded)
                 if other is not None:
                     series, was_filled = other, False
-                    if any(d == day and c is not None for d, c in series):
-                        unfilled.pop(ticker, None)
+                    unfilled.pop(ticker, None)
+                    if fill_close:
+                        series, was_filled = fill_day_close(ticker, series, day, now, quote, unfilled)
                 listed = {d for d, _c in series}
                 omitted = [(d, None) for d in traded - listed if listed and min(listed) < d < max(listed)]
                 series = sorted([*series, *omitted], key=lambda bar: bar[0])
@@ -1474,7 +1484,7 @@ fills 每笔带 order_kind：entry 为入场，stop 为止损单成交，target 
 other 为其他来源（如人工），unknown 为查不到；止损和止盈是计划内的成交，不是异常；
 failed_tickers / unfilled 列出读取失败和未能补价的股票及原因，提到行情缺失时引用它们；
 unpriced_tickers 是连续多次复盘都读不到任何行情的历史名单股票（多半已退市或被收购），不算读取失败，不要当作问题报告；
-alpaca_tickers 是 Yahoo 收盘价不全、整段改用 Alpaca 收盘价的美股，数据完整，不是问题；
+alpaca_tickers 是 Yahoo 收盘价不全、整段改用 Alpaca 收盘价的美股：换来源不是问题，仍缺的收盘以 unfilled 为准；
 benchmark 只在基准 SPY 不是 Yahoo 第一次读取就完整拿到时出现：source 为 yahoo（重读后拿到）、alpaca（Alpaca SIP 日线，
 只做拆股调整，与 Yahoo 口径一致）、cache（本地缓存的此前完整行情）或 null（都不可用），through 为最新一个收盘日，
 problem 为仍未解决的缺口，not_used 为没有采用的来源及原因；需要 through 之后或 problem 所指缺失交易日的 SPY 收盘的涨跌、超额和滚动统计是缺失（null），不是零，提到时要说明；

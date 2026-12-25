@@ -1626,16 +1626,20 @@ def test_the_default_fetch_reads_two_years_from_the_shared_reader(monkeypatch):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("history", ["unpriced last session", "empty"])
 @pytest.mark.parametrize("ticker", ["AVGO", "0700.HK"])
-def test_a_session_without_prices_is_no_verdict(pool_dir, monkeypatch, tmp_path, ticker):
+def test_a_session_without_prices_is_no_verdict(pool_dir, monkeypatch, tmp_path, ticker, history):
     """2026-12-16 and 12-23: Yahoo listed the last session without prices, and
     every US name read as ``fail: liquidity`` — members one step from leaving,
-    nominees dropped."""
+    nominees dropped. An empty frame, its answer to many a failed read, was
+    ``insufficient-bars``."""
     from pipeline import daily_bars
     from pipeline.funnel_events import FunnelEvents
 
     session = "us" if ticker == "AVGO" else "cn"
     frame, _bars = _yahoo_frame([*PASS_CLOSES[:-1], float("nan")])
+    if history == "empty":
+        frame = frame.iloc[:0]
     monkeypatch.setattr(daily_bars, "_history", lambda t, period: frame)
     write_prior_pool(pool_dir, FRIDAY.isoformat(), opportunity=[prior_opportunity(ticker, fail=1)], session=session)
     other = "MRVL" if session == "us" else "9988.HK"

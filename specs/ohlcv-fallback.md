@@ -199,12 +199,13 @@ quote: adjusted for splits, not for dividends.
   prices is a `gap`; so is Yahoo's own problem when Alpaca could not be read.
   A session neither prices did not trade, and a short history both agree on is
   a recent listing. With Yahoo alone (fallback off, or another exchange's
-  symbol) an unpriced row among the last 20 is a gap. The gate gives no
+  symbol) no rows at all, or an unpriced one among the last 20, is a gap. The gate gives no
   verdict across a gap (pool-builder.md stage 3); the tape's own rules cover a
   missing close (price-tape.md P1).
 - **Splits** are those either source knows: Yahoo's `Stock Splits` column, and
   where Alpaca was read its `raw` closes against its `split` ones (a second
-  request, for the tape only).
+  request, for the tape only). When even the newest bar is rescaled, the split
+  has not traded yet and no close is on a quoted scale.
 - **Giving up.** After 2 failed Alpaca reads in a row the process stops
   asking: a pool build reads up to 30 names, and each failure can take two
   request deadlines. A symbol Alpaca has no bars for does not count.

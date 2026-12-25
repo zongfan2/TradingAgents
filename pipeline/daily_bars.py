@@ -58,12 +58,18 @@ class DailyBars:
     #: Ex-dates of the splits in the history.
     splits: tuple[date, ...] = ()
     #: Why the series is not complete up to the last finished session, None
-    #: when it is (as far as one source can tell when only one was read).
+    #: when it is (one source alone can only tell that it has no rows, or a
+    #: recent one without a price).
     gap: str | None = None
 
 
 def priced(bar: Bar) -> bool:
     return math.isfinite(bar[4]) and bar[4] > 0 and math.isfinite(bar[5])
+
+
+def fallback_on() -> bool:
+    """Whether a US listing's gap may be read from Alpaca."""
+    return os.environ.get(FALLBACK_ENV, "").strip().lower() == "alpaca"
 
 
 def last_final_session(now: datetime) -> date:
@@ -112,14 +118,21 @@ def alpaca(ticker: str, period: str, now: datetime, *, with_splits: bool) -> Dai
 
 
 def _split_dates(adjusted: list[Bar], raw: list[Bar]) -> tuple[date, ...]:
-    """The days from which an unadjusted close stands on a new scale."""
+    """The days from which an unadjusted close stands on a new scale; the day
+    after the last bar when that one is rescaled too (a split no session has
+    traded on yet, before the open of its ex-date)."""
     unadjusted = {bar[0]: bar[4] for bar in raw}
     scale = [(bar[0], unadjusted[bar[0]] / bar[4]) for bar in adjusted if bar[0] in unadjusted and priced(bar)]
+    if not scale:
+        return ()
+    scale.append((scale[-1][0] + timedelta(days=1), 1.0))
     return tuple(day for (_before, old), (day, new) in zip(scale, scale[1:], strict=False)
                  if abs(new / old - 1) > _SPLIT_STEP)
 
 
 def _unpriced(rows: tuple[Bar, ...], window: int) -> str | None:
+    if not rows:
+        return "no rows"
     days = [bar[0].isoformat() for bar in rows[-window:] if not priced(bar)]
     return f"no prices for {', '.join(days[:3])}{' …' if len(days) > 3 else ''}" if days else None
 
@@ -127,13 +140,11 @@ def _unpriced(rows: tuple[Bar, ...], window: int) -> str | None:
 def _incomplete(rows: tuple[Bar, ...], window: list[date]) -> str | None:
     """Why a US listing's rows call for a second source; None when they do
     not. ``window``: the regular sessions the caller needs, newest first."""
-    if not rows:
-        return "no rows"
     listed = {bar[0] for bar in rows}
     for day in window[:RECENT_SESSIONS]:
-        if day not in listed and day > rows[0][0]:
+        if rows and day not in listed and day > rows[0][0]:
             return f"no row for {day}"
-    if len(rows) < len(window):  # a truncated history, or a recent listing
+    if 0 < len(rows) < len(window):  # a truncated history, or a recent listing
         return f"only {len(rows)} of {len(window)} sessions"
     return _unpriced(rows, len(window))
 
@@ -171,7 +182,7 @@ def read(ticker: str, period: str, sessions: int, *, with_splits: bool = False,
     reason = type(error).__name__ if error is not None else _incomplete(first.rows, window)
     if reason is None:
         return first
-    if os.environ.get(FALLBACK_ENV, "").strip().lower() != "alpaca":
+    if not fallback_on():
         if error is not None:
             raise error
         return replace(first, gap=_unpriced(first.rows, UNPRICED_WINDOW))
