@@ -1,112 +1,95 @@
-# Spec: Ticker brief dossier + daily delta (cross-day dedup)
+# Spec: Ticker brief carry-over (cross-day dedup)
 
-**Builder**: Claude Code · **Status**: Draft (2026-11-01) — implement after
-the Haiku-collection comparison (≈2026-11-04) and ≥5 trading days of
-llm-cost R11 query logs as the baseline.
+**Builder**: Claude Code · **Status**: Tested 2026-12-25, **not adopted**: it
+made briefs cheaper and less accurate. Nothing of it runs; the code and its
+tests are on the unmerged branch `feat/brief-carry-over`. Replaces the draft of
+2026-11-01 (a dossier file per ticker with its own prompt, run and evaluation).
 
 ## Why
 
-Measured on 309 ticker briefs (10-16..10-30, Sonnet collection):
+Most of a brief is background, and every day it is researched and evaluated
+again. On the 99 briefs of the ten us core names of 12-14..12-25:
 
-- ≈13.4 web searches per brief (10-30: ≈390 searches / 29 briefs) yield
-  10.3 distinct cited sources;
-- of the 1 246 cited URLs that carry a date, **77 % are older than 7 days**
-  (interim results, financing, listing plans, analyst targets), while the
-  protocol's focus is the trailing 48 hours;
-- only 26 % of those old URLs equal one cited the day before: the same
-  background facts are re-found through *different* pages every day, so
-  URL- or query-level dedup cannot remove the work;
-- the evaluator (Opus, $4.73 on 10-30 — the largest single cost) re-verifies
-  that same background every day.
+- a brief has 19.3 bullets, 4.2 of them on the last 48 hours; the others are
+  the calendar, suppliers and competitors, analyst views and risks;
+- writing one took 7.6 searches and $0.103, evaluating it 2.9 and $0.207
+  (12-17..12-25, billed to the Anthropic API key).
 
-The fix is structural: research the slow-moving background once, then
-research only what changed.
+The same facts come back through other pages (10-16..10-30: 77 % of the dated
+sources were older than 7 days, and only 26 % of those had been cited the day
+before), so skipping known URLs or queries saves nothing.
 
-## Design
+## What was tested
 
-### D1 — Dossier (contract change first: ticker-brief-data-contract)
+The brief of the day before already is the dossier the draft wanted: it was
+researched in full and evaluated. So the program offers its points to today's
+writer, with no second document, run or refresh schedule.
 
-`ticker_briefs/<TICKER>/dossier.md` — the background half of a brief:
-same five sections, same citation rules, frontmatter `as_of_date`,
-`generated_at`, `generator`, `sources_count`, plus `refresh_reason`.
-Revisions are archived like briefs (never overwritten in place). It is
-written by a **dossier run**: today's full research protocol (prompt
-`ticker_dossier.md`, unchanged depth, no 48-hour focus) and evaluated by
-the evaluator like a brief (`dossier.eval.json`). A dossier whose eval is
-`fail` or missing is not usable.
+- **Points**: the one-line bullets with a source of the newest brief of the last
+  7 days that passed its evaluation (`pass` or `warn`). Left out: a point an
+  evaluation has flagged, one that speaks from its own day or names a day that
+  has passed, one first written more than 7 days ago (3 for the 48-hour
+  section). No points at all after a session that moved 8 % or more, after the
+  brief's catalyst, or with fewer than 4 left.
+- **Writing**: the prompt lists them as `[B1] (date) text`. To keep one the
+  writer puts its id alone in a bullet, and the program writes the point there
+  word for word with its first date. At most 5 searches instead of 8, for what
+  is new and for facts that contradict a point; a new fact replaces the point
+  and says whether it strengthens, weakens or overturns the earlier view.
+- **Evaluation**: the evaluator is told how many bullets are kept ones and
+  samples the others.
 
-### D2 — Delta brief
+## Result
 
-A daily brief for a ticker with a usable dossier is a **delta run**: the
-prompt carries the dossier text and asks for searches on the trailing
-48 hours and calendar changes only (cap: R10's `N`, default 5). The output
-is the same five-section brief the analysis reads today:
+Eight core names (AMD, INTC, MSFT, MU, NVDA, SNDK, SPCX, TSLA), brief date
+2026-12-25, writer Haiku 5.5, evaluator Opus 5.5. A is what the slot wrote at
+18:30 Shanghai; B was written with points at 21:51, with the news up to then and
+Yahoo's earnings date in its feed (us-news-feed.md N6).
 
-- new bullets with fresh citations;
-- background bullets copied **verbatim** from the dossier, each suffixed
-  `[dossier YYYY-MM-DD]`;
-- frontmatter `basis: delta`, `dossier_as_of`, and
-  `dossier_conflict: true|false` (a fresh fact contradicts the dossier).
+| | A: as today | B: with points |
+|---|---|---|
+| Cost and searches of writing one | $0.105, 7.6 (all 13 of the slot) | $0.062, 4.3 |
+| Evaluation `pass` / `warn` / `fail` | 5 / 3 / 0 | 2 / 6 / 0 |
+| Flagged claims, of them major | 40, 5 | 42, 10 |
+| Mean score | 7.60 | 7.20 |
+| factual_accuracy, citation_support | 8.00, 7.44 | 7.31, 6.69 |
+| coverage, timeliness, consistency | 6.69, 7.75, 8.12 | 6.19, 7.94, 7.88 |
 
-A ticker without a usable dossier gets today's full run (`basis: full`).
-Downstream readers (`get_ticker_brief`) need no change.
+- The kept points were not the weak part: 2 of the 37 were flagged, one of them
+  major. The other 40 flags are on what was written that day.
+- Fewer searches cost accuracy. SPCX's writer spent its five and left the main
+  news of the window as "could not be checked"; the evaluator's searches
+  confirmed it: two major flags.
+- The writer mentioned "the earlier point" to a reader who does not see it, or
+  put an id where a phrase belonged: three minor flags.
 
-### D3 — Refresh triggers (dossier run instead of delta)
+Eight pairs of single draws do not prove that B is worse (mean score −0.40,
+standard error 0.25). But the rule was set before the run, adopt only if
+verdicts and flags are no worse, and the saving is small: about $0.35 a day for
+the eight names.
 
-1. no usable dossier (new opportunity ticker, failed eval);
-2. dossier older than 7 calendar days;
-3. the previous delta set `dossier_conflict: true`;
-4. a dated catalyst in the dossier's calendar passed since it was written
-   (earnings, AGM, lock-up expiry);
-5. |1-day move| ≥ 8 % (threshold configurable) since the dossier.
+## If it is taken up again
 
-At most one refresh per ticker per day; refreshes are spread so no slot
-refreshes more than ⅓ of its tickers (stagger by ticker hash).
-
-### D4 — Evaluation
-
-- Dossier: full evaluation on each revision.
-- Delta brief: the LLM grades **only the non-carried bullets**. Carried
-  bullets are checked **deterministically**: each must match a dossier
-  bullet byte for byte (after the suffix is stripped); any mismatch fails
-  the brief's `consistency` and is listed as a flagged claim. This removes
-  the daily re-verification of background from the Opus bill.
-
-### D5 — Optional: no-news carry-forward
-
-Before a delta run, a free check (yfinance news for the trailing 48 h) with
-zero items and no calendar event today → the previous brief is carried
-forward as today's (`basis: carried`, no LLM call). Off by default;
-enabled only after D1–D4 have run a week.
-
-## Expected effect (to be measured with llm-cost R11)
-
-Per ticker per day: ≈4–5 delta searches + ≈12 dossier searches / 7 days
-≈ 6–7 searches (from ≈13.4); evaluator input tokens on delta days roughly
-halved. These are estimates; the acceptance gate is the measurement below.
-
-## Risks
-
-- **Error propagation**: a wrong dossier fact is copied daily. Mitigated by
-  D1 (only eval-passed dossiers), D3.2 (7-day expiry), D3.3 (conflict
-  refresh), and the evaluator still seeing carried bullets in context.
-- **Missed slow change**: a background fact changes without a 48-hour news
-  item — bounded by the 7-day expiry.
-- **Quality comparison**: rolled out on half the tickers (hash split) for
-  one week; compare eval verdicts, flagged claims, and catalyst scores with
-  the full-run half before switching all.
+- Keep the full search cap. That saves nothing, so the points would have to
+  earn their place with fewer major flags, on more than eight pairs.
+- An id only ever alone in a bullet, and no word about earlier points in the
+  text. A misused id must never fail a brief: rejecting it cost retries and one
+  brief in the first trials.
+- A wrong fact its evaluation missed would stay for up to a week, where today it
+  is written afresh every day, right or wrong.
 
 ## Prior art (specs/README.md rule 6)
 
-To be completed before implementation (incremental summarisation /
-cache-invalidation designs in maintained projects).
+- **anthropics/financial-services** @ `18162e3` (Apache-2.0), skills
+  `thesis-tracker` and `catalyst-calendar`: a dated log of data points, each
+  saying whether it strengthens or weakens the thesis; disconfirming evidence
+  tracked as carefully as confirming; past catalysts kept with their outcome.
+  Taken as rules for the writer. Not taken: scorecards, conviction and position
+  actions, which are the analysis's work, not a brief's.
+- **tradermonty/claude-trading-skills** @ `3c75788` (MIT), skill
+  `trader-memory-core`: one stored object per thesis with states, provenance
+  and review dates. Taken: a point keeps its first date and must be reviewed by
+  a date. Not taken: a separate store, which would need its own schema, locking
+  and migration beside the briefs that already hold the text.
 
-## Acceptance criteria
-
-1. Contract updated first; dossier and delta briefs validate under the
-   strict models; `basis: full` briefs are unchanged.
-2. Every refresh trigger (D3) has a test; no ticker refreshes twice a day.
-3. Carried bullets that differ from the dossier fail deterministically.
-4. Over the trial week: searches per brief and evaluator tokens per brief
-   fall, with eval `fail` rate and mean flagged claims no worse than the
-   full-run half.
+No code was copied.

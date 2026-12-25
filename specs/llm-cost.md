@@ -297,8 +297,8 @@ U+2029 and U+0085 raw inside strings, where `str.splitlines` would cut an
 event (a successful call would then read as an invalid envelope).
 
 Junk reads as 0 / empty, and logging never raises. Purpose: measure
-duplicate queries within a brief and across days (the baseline for the
-brief-dossier design) and the R10 cap's compliance.
+duplicate queries within a brief and across days (the baseline for
+ticker-brief-dossier.md) and the R10 cap's compliance.
 
 ### R12 — Prompt caching for the analysts' tool loops
 
