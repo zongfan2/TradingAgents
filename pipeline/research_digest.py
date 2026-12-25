@@ -484,7 +484,7 @@ class _Ticker:
         if report is None or self.earnings_days is None:
             return
         listed = sorted({report.start.isoformat(), report.end.isoformat()})
-        if self.earnings_days and self.earnings_days[0] <= listed[-1] and listed[0] <= self.earnings_days[-1]:
+        if self.earnings_days == listed:
             self.catalyst += "（预计）" if report.estimate else "（雅虎：已定）"
         else:
             self.catalyst += f"（雅虎：{'~'.join(day[5:] for day in listed)}{'，预计' if report.estimate else ''}）"

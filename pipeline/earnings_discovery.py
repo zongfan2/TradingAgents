@@ -661,9 +661,9 @@ def read_prices(pool: dict, slot_date: date, now: datetime) -> tuple[dict, dict,
     found = {symbol: bars for symbol, bars in found.items() if bars}
     sessions = _session_calendar(spy, found)
     for symbol, bars in found.items():
-        prior = _prior(bars, sessions, len(sessions))
-        if prior is not None:
-            pool[symbol]["avg_dollar_volume"] = round(prior[0])
+        recent = [bars[day] for day in sessions[-PRIOR_SESSIONS:] if day in bars]
+        if recent:  # a new listing has fewer than the 20
+            pool[symbol]["avg_dollar_volume"] = round(sum(close * volume for close, volume in recent) / len(recent))
     # "outage": the request failed or was never made; "unavailable": no bars.
     outage = len({s for s in unread if s in set(wanted)} - set(found))
     unavailable = len(wanted) - len(found) - outage

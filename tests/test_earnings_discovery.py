@@ -786,6 +786,18 @@ def test_missing_prices_are_counted_by_cause(tmp_path, monkeypatch, unread, stat
     assert "1/2" in ed.digest_lines(tmp_path / "state", TODAY)[-1]
 
 
+def test_a_new_listing_is_judged_on_the_sessions_it_has(tmp_path, monkeypatch):
+    calendar(monkeypatch, [[s, s, pd.Timestamp("2026-11-06"), "AMC"] for s in ("AAA", "BBB")])
+    finished = upto(series(price=100.0, volume=5_000_000), "2026-11-04")
+    quotes(monkeypatch, {"SPY": series(price=500.0), "AAA": dict(list(finished.items())[-12:])})  # BBB: no bars
+
+    names = by_symbol(run(tmp_path, prices=True))
+
+    assert (names["AAA"]["avg_dollar_volume"], names["BBB"]["avg_dollar_volume"]) == (500_000_000, None)
+    line = next(x for x in ed.digest_lines(tmp_path / "state", TODAY) if x.startswith("• 待发布"))
+    assert line.endswith("2 只：AAA；另 1 只成交额不足 2000 万美元或无行情")
+
+
 def test_a_worse_rerun_keeps_the_days_record(tmp_path, monkeypatch):
     quotes(monkeypatch, {"SPY": series(price=500.0), "APP": series()})
     run(tmp_path, get=sec_get([hit(FIRST)]), prices=True)
