@@ -16,6 +16,7 @@ import logging
 import math
 import os
 import threading
+import time as _time
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -42,6 +43,9 @@ UNPRICED_WINDOW = 20
 #: Failed Alpaca reads in a row after which this process stops asking: each
 #: can take two request deadlines, and a run reads up to thirty names.
 MAX_FAILURES = 2
+#: Seconds of Alpaca reads after which it stops too (the last read may still
+#: overrun by its two deadlines): the pool builder has 180 s for its gate.
+READ_BUDGET_S = 90.0
 #: Days of history per yfinance ``period`` used here.
 _PERIOD_DAYS = {"2mo": 62, "2y": 731}
 #: Two adjustments of one close differ by more than this only across a split
@@ -155,6 +159,8 @@ def _priced_days(bars: DailyBars, since: date) -> set[date]:
 
 _LOCK = threading.Lock()
 _failures = 0  # Alpaca reads that failed in a row
+_spent = 0.0  # seconds of Alpaca reads
+_monotonic = _time.monotonic  # test seam
 _logged: set[tuple[str, str, str]] = set()
 
 
@@ -207,14 +213,16 @@ def read(ticker: str, period: str, sessions: int, *, with_splits: bool = False,
 
 
 def _second_read(ticker: str, period: str, now: datetime, reason: str, with_splits: bool) -> DailyBars | None:
-    """Alpaca's bars; None when the read failed (logged), or was not tried
-    because the last :data:`MAX_FAILURES` reads failed."""
-    global _failures
+    """Alpaca's bars; None when the read failed (logged), or was not tried:
+    :data:`MAX_FAILURES` failed in a row, or :data:`READ_BUDGET_S` is spent."""
+    global _failures, _spent
     with _LOCK:
-        gave_up = _failures >= MAX_FAILURES
+        gave_up = ("the reads before it failed" if _failures >= MAX_FAILURES
+                   else "the time budget is spent" if _spent >= READ_BUDGET_S else None)
+    started = _monotonic()
     try:
         if gave_up:
-            raise RuntimeError("not asked: the reads before it failed")
+            raise RuntimeError(f"not asked: {gave_up}")
         bars = alpaca(ticker, period, now, with_splits=with_splits)
     except Exception as exc:
         detail = f"{type(exc).__name__}: {' '.join(str(exc).split())}"[:200]
@@ -226,6 +234,9 @@ def _second_read(ticker: str, period: str, now: datetime, reason: str, with_spli
             with _LOCK:
                 _failures += 1
         return None
+    finally:
+        with _LOCK:
+            _spent += _monotonic() - started
     with _LOCK:
         _failures = 0
     return bars

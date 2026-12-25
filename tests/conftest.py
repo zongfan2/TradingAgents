@@ -59,6 +59,7 @@ def _offline_price_tape(monkeypatch):
     monkeypatch.setattr(price_tape, "fetch_daily_closes", offline)
     monkeypatch.setattr(daily_bars, "_history", offline)
     monkeypatch.setattr(daily_bars, "_failures", 0)  # one test is one process
+    monkeypatch.setattr(daily_bars, "_spent", 0.0)
     monkeypatch.setattr(daily_bars, "_logged", set())
 
 

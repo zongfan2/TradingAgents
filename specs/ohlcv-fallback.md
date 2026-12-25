@@ -207,9 +207,10 @@ quote: adjusted for splits, not for dividends.
   where Alpaca was read its `raw` closes against its `split` ones (a second
   request, for the tape only). When even the newest bar is rescaled, the split
   has not traded yet and no close is on a quoted scale.
-- **Giving up.** After 2 failed Alpaca reads in a row the process stops
-  asking: a pool build reads up to 30 names, and each failure can take two
-  request deadlines. A symbol Alpaca has no bars for, or rejects (`NoMarketDataError`
+- **Giving up.** After 2 failed Alpaca reads in a row, or 90 s of them in all
+  (failures and slow successes alike), the process stops asking: a pool build
+  reads up to 30 names, each can take two request deadlines, and its gate has
+  180 s in all. A symbol Alpaca has no bars for, or rejects (`NoMarketDataError`
   from `fetch_daily_ohlcv` either way), does not count.
 - **Event log:** the lines below, with the New York date of the read, for the
   outcomes `served`, `not-newer` and `failed` (`off` and `ineligible` are the

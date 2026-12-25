@@ -230,6 +230,27 @@ def test_a_failed_second_read_keeps_yahoo_with_its_gap(sources):
         db.read("MU", "2mo", 16, now=NOW)
 
 
+@pytest.mark.unit
+def test_slow_reads_stop_at_the_time_budget(sources, monkeypatch):
+    """Every other read fails, so never two in a row."""
+    clock, client = [0.0], sources(yahoo_frame(HOLED), Alpaca(SECOND))
+    serve = client.get_stock_bars
+
+    def slow(request):
+        clock[0] += 42.0
+        if len(client.requests) % 2:
+            client.requests.append(request.symbol_or_symbols)
+            raise Refused(403, "forbidden")
+        return serve(request)
+
+    client.get_stock_bars = slow
+    monkeypatch.setattr(db, "_monotonic", lambda: clock[0])
+    gaps = [db.read(f"US{chr(65 + i)}", "2y", 16, now=NOW).gap for i in range(6)]
+    assert len(client.requests) == 3 and clock[0] == 126.0 <= db.READ_BUDGET_S + 42
+    assert gaps == [None, "no prices for 2026-12-22", None] + ["no prices for 2026-12-22"] * 3
+    assert sources.events()[-1]["detail"] == "RuntimeError: not asked: the time budget is spent"
+
+
 class Refused(Exception):
     def __init__(self, status, text):
         super().__init__(text)
