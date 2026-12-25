@@ -720,8 +720,8 @@ ticker: the calendar knows only the exchanges' regular holidays.
 **"no 2028 holidays recorded for .SS/.SZ/.HK" in the cn slot's summary.** The
 mainland's and Hong Kong's holidays are a table with one line a year in
 `tradingagents/dataflows/market_calendar.py`; it ends in 2027. Add the year's
-closed weekdays from the exchanges' notices, extend
-`tests/test_market_calendar.py` with the same days, and run the gate:
+closed weekdays from the exchanges' notices, paste the notices' own lines into
+`tests/test_market_calendar.py`, which compares the two, and run the gate:
 
 - `.SS`/`.SZ`: the Shanghai exchange's yearly notice, published in the last ten
   days of December: https://www.sse.com.cn/disclosure/dealinstruc/closed/list/

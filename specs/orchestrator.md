@@ -116,9 +116,10 @@ name would get no price tape (0981.HK on 12-28, after Hong Kong's Christmas).
   `.HK` for 2026 and 2027, copied from the Shanghai exchange's notices of
   2025-12-22 and 2026-12-23 (Shenzhen's calendar has the same days), HKEX's
   circular CT/077/26 (2027) and the Hong Kong government's general holidays
-  (2026). Checked against Yahoo's bars from 2026-01-01 to 12-25: 600519.SS,
-  688981.SS, 000001.SZ, 0700.HK and 0981.HK have a row on every other weekday and
-  none on these.
+  (2026). `tests/test_market_calendar.py` quotes them, with their addresses, and
+  compares every line with the table. Checked against Yahoo's bars from
+  2026-01-01 to 12-25: 600519.SS, 688981.SS, 000001.SZ, 0700.HK and 0981.HK have
+  a row on every other weekday and none on these.
 - **Both closed: no slot.** `closed_day("cn", day)`; in 2027 on 01-01, 02-08,
   02-09, 04-05, 06-09 and 10-01. The watchdog, the web UI, the pool's age and
   every count of slot days follow it, as they do for the us session. The

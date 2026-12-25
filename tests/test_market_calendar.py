@@ -2,9 +2,10 @@
 "Mainland and Hong Kong holidays"."""
 
 import os
+import re
 import subprocess
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -69,31 +70,103 @@ def test_only_a_us_listing_follows_the_nyse():
         assert mc.last_session(f"SHOP{suffix}", sunday) == date(2026, 11, 27), suffix
 
 
+# The notices the two tables were copied from, in their own words (read on 2026-12-26).
+
+SHANGHAI = {
+    # 上证公告〔2025〕45号: https://www.sse.com.cn/disclosure/announcement/general/c/c_20251222_10802507.shtml
+    2026: """
+（一）元旦：1月1日（星期四）至1月3日（星期六）休市，1月5日（星期一）起照常开市。另外，1月4日（星期日）为周末休市。
+（二）春节：2月15日（星期日）至2月23日（星期一）休市，2月24日（星期二）起照常开市。另外，2月14日（星期六）、2月28日（星期六）为周末休市。
+（三）清明节：4月4日（星期六）至4月6日（星期一）休市，4月7日（星期二）起照常开市。
+（四）劳动节：5月1日（星期五）至5月5日（星期二）休市，5月6日（星期三）起照常开市。另外，5月9日（星期六）为周末休市。
+（五）端午节：6月19日（星期五）至6月21日（星期日）休市，6月22日（星期一）起照常开市。
+（六）中秋节：9月25日（星期五）至9月27日（星期日）休市，9月28日（星期一）起照常开市。
+（七）国庆节：10月1日（星期四）至10月7日（星期三）休市，10月8日（星期四）起照常开市。另外，9月20日（星期日）、10月10日（星期六）为周末休市。
+""",
+    # 上证函〔2026〕4229号: https://www.sse.com.cn/disclosure/announcement/general/c/c_20261223_10841920.shtml
+    2027: """
+（一）元旦：1月1日（星期五）至1月3日（星期日）休市，1月4日（星期一）起照常开市。
+（二）春节：2月5日（星期五）至2月13日（星期六）休市，2月15日（星期一）起照常开市。另外，1月31日（星期日）、2月14日（星期日）为周末休市。
+（三）清明节：4月3日（星期六）至4月5日（星期一）休市，4月6日（星期二）起照常开市。
+（四）劳动节：5月1日（星期六）至5月5日（星期三）休市，5月6日（星期四）起照常开市。另外，5月8日（星期六）为周末休市。
+（五）端午节：6月9日（星期三）休市，6月10日（星期四）起照常开市。
+（六）中秋节：9月15日（星期三）休市，9月16日（星期四）起照常开市。
+（七）国庆节：10月1日（星期五）至10月7日（星期四）休市，10月8日（星期五）起照常开市。另外，9月26日（星期日）、10月9日（星期六）为周末休市。
+""",
+}
+HONG_KONG = {
+    # The government's general holidays, date and summary: https://www.1823.gov.hk/common/ical/en.json
+    2026: """
+20260101 The first day of January
+20260217 Lunar New Year’s Day
+20260218 The second day of Lunar New Year
+20260219 The third day of Lunar New Year
+20260403 Good Friday
+20260404 The day following Good Friday
+20260406 The day following Ching Ming Festival
+20260407 The day following Easter Monday
+20260501 Labour Day
+20260525 The day following the Birthday of the Buddha
+20260619 Tuen Ng Festival
+20260701 Hong Kong Special Administrative Region Establishment Day
+20260926 The day following the Chinese Mid-Autumn Festival
+20261001 National Day
+20261019 The day following Chung Yeung Festival
+20261225 Christmas Day
+20261226 The first weekday after Christmas Day
+""",
+    # HKEX circular CT/077/26 of 2026-06-01, "Hong Kong Securities Market Holiday Schedule for Year 2027":
+    # https://www.hkex.com.hk/Services/Circulars-and-Notices/Participant-and-Members-Circulars/SEHK/2026/SEHK_CT_077_2026Jun01162846?sc_lang=en
+    2027: """
+1 January 2027 Friday The first day of January
+8 February 2027 Monday The third day of Lunar New Year
+9 February 2027 Tuesday The fourth day of Lunar New Year
+26 March 2027 Friday Good Friday
+29 March 2027 Monday Easter Monday
+5 April 2027 Monday Ching Ming Festival
+13 May 2027 Thursday The Birthday of the Buddha
+9 June 2027 Wednesday Tuen Ng Festival
+1 July 2027 Thursday Hong Kong Special Administrative Region Establishment Day
+16 September 2027 Thursday The day following the Chinese Mid-Autumn Festival
+1 October 2027 Friday National Day
+8 October 2027 Friday Chung Yeung Festival
+27 December 2027 Monday The first weekday after Christmas Day
+""",
+}
+
+
 @pytest.mark.unit
-@pytest.mark.parametrize(("year", "closures"), [
-    # The Shanghai exchange's notices of 2025-12-22 and 2026-12-23, weekends included as they print them.
-    (2026, ("01-01..01-03", "02-15..02-23", "04-04..04-06", "05-01..05-05", "06-19..06-21", "09-25..09-27",
-            "10-01..10-07")),
-    (2027, ("01-01..01-03", "02-05..02-13", "04-03..04-05", "05-01..05-05", "06-09..06-09", "09-15..09-15",
-            "10-01..10-07")),
-])
-def test_the_mainland_s_holidays_are_the_exchange_s_notices(year, closures):
+@pytest.mark.parametrize("year", SHANGHAI)
+def test_the_mainland_s_holidays_are_the_exchange_s_notices(year):
+    def dates(text):
+        found = [(date(year, int(m), int(d)), name) for m, d, name in re.findall(r"(\d+)月(\d+)日（星期(.)）", text)]
+        assert all("一二三四五六日"[day.weekday()] == name for day, name in found), text
+        return [day for day, _name in found]
+
+    closed = set()
+    for line in SHANGHAI[year].split("\n")[1:-1]:
+        closure, rest = line.split("休市，", 1)
+        reopening, *weekends = rest.split("起照常开市。")
+        first, last, reopens = dates(closure)[0], dates(closure)[-1], dates(reopening)[0]
+        days = {first + timedelta(days=k) for k in range((last - first).days + 1)}
+        closed |= {day for day in days if day.weekday() < 5}
+        assert mc.is_session("600519.SS", reopens) and mc.last_session("600519.SS", reopens - timedelta(days=1)) < first
+        assert all(day.weekday() >= 5 for text in weekends for day in dates(text))
+    assert mc.holidays("600519.SS", year) == mc.holidays("300750.sz", year) == closed
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("year", HONG_KONG)
+def test_hong_kong_s_holidays_are_the_announced_ones(year):
     days = set()
-    for closure in closures:
-        first, last = (date.fromisoformat(f"{year}-{day}") for day in closure.split(".."))
-        days |= {first + timedelta(days=k) for k in range((last - first).days + 1)}
-    expected = {day for day in days if day.weekday() < 5}
-    assert mc.holidays("600519.SS", year) == mc.holidays("300750.sz", year) == expected
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(("year", "general"), [
-    # The government's general holidays (1823.gov.hk, read 2026-12-26), Saturdays included.
-    (2026, "01-01 02-17 02-18 02-19 04-03 04-04 04-06 04-07 05-01 05-25 06-19 07-01 09-26 10-01 10-19 12-25 12-26"),
-    (2027, "01-01 02-06 02-08 02-09 03-26 03-27 03-29 04-05 05-01 05-13 06-09 07-01 09-16 10-01 10-08 12-25 12-27"),
-])
-def test_hong_kong_s_holidays_are_the_general_ones_on_weekdays(year, general):
-    days = {date.fromisoformat(f"{year}-{day}") for day in general.split()}
+    for line in HONG_KONG[year].split("\n")[1:-1]:
+        words = line.split()
+        if len(words[0]) == 8:
+            day = datetime.strptime(words[0], "%Y%m%d").date()
+        else:
+            day = datetime.strptime(" ".join(words[:3]), "%d %B %Y").date()
+            assert day.strftime("%A") == words[3], line
+        days.add(day)
     assert mc.holidays("0700.HK", year) == {day for day in days if day.weekday() < 5}
 
 
