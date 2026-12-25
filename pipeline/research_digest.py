@@ -397,7 +397,7 @@ def _catalyst(meta: dict[str, Any], slot_date: date) -> str:
     """Type and window in Chinese; a window wholly before the slot date is
     stale (the event already happened) and dropped with its type."""
     window = str(meta.get("catalyst_window") or "")
-    days = _WINDOW_DATE.findall(window)
+    days = sorted(set(_WINDOW_DATE.findall(window)))  # a range may be one day
     if days and max(days) < slot_date.isoformat():
         return ""
     kind = CATALYST_NAMES.get(str(meta.get("catalyst_type") or ""), "")
@@ -418,7 +418,7 @@ class _Ticker:
             self.score = None
         self.catalyst = _catalyst(meta, slot_date)
         #: The brief's days of an earnings catalyst still ahead ([]: no date).
-        self.earnings_days = (sorted(_WINDOW_DATE.findall(str(meta.get("catalyst_window") or "")))
+        self.earnings_days = (sorted(set(_WINDOW_DATE.findall(str(meta.get("catalyst_window") or ""))))
                               if self.catalyst and meta.get("catalyst_type") == "earnings" else None)
         self.has_brief = brief is not None
         self.body = body if brief is not None else ""

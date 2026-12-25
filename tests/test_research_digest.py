@@ -196,6 +196,8 @@ def test_a_run_that_ended_at_the_trader_shows_the_research_manager_s_view(tmp_pa
 @pytest.mark.parametrize(("window", "listed", "shown"), [
     ("2026-11-17", ((17, 17), True), "财报 11-17（预计）"),
     ("2026-11-17", ((17, 17), False), "财报 11-17（雅虎：已定）"),
+    ("2026-11-17..2026-11-17", ((17, 17), True), "财报 11-17（预计）"),
+    ("2026-11-17..2026-11-17", ((17, 17), False), "财报 11-17（雅虎：已定）"),
     ("2026-11-16..2026-11-18", ((16, 18), True), "财报 11-16~11-18（预计）"),
     # Inside the brief's range, or only touching it: Yahoo's own date is shown.
     ("2026-11-16..2026-11-20", ((17, 17), False), "财报 11-16~11-20（雅虎：11-17）"),
