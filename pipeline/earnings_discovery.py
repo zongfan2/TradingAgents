@@ -397,7 +397,7 @@ ALIASES = {"Nvidia": "NVDA", "NVIDIA": "NVDA", "Micron": "MU", "Apple": "AAPL", 
 #: matches by ticker.
 _PUBLISHERS = {"new york times", "thomson reuters"}
 #: A citation, ``[Thomson Reuters](https://…)``: its label names the source.
-_CITATION_RE = re.compile(r"\[[^\]\n]*\]\(\s*https?://[^)\s]*\)")
+_CITATION_RE = re.compile(r"\[[^\[\]\n]*\]\(\s*https?://[^)\s]*\)")
 _URL_TEXT_RE = re.compile(r"https?://[^\s)\]>]+")
 _CASHTAG_RE = re.compile(r"(?<![\w$])\$([A-Z]{2,5})\b")
 _EXCHANGE_RE = re.compile(r"\((?:NASDAQ|Nasdaq|NYSE)\s*:\s*([A-Z]{1,5})\)")

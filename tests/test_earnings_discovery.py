@@ -766,6 +766,8 @@ def test_a_publisher_citation_is_not_a_company_mention():
     assert ed.find_mentions(cited, companies) == {}
     named = "WisdomTree cut fees and $NYT fell. AppLovin rose [AppLovin release](https://c.test/2)."
     assert set(ed.find_mentions(named, companies)) == {"WT", "NYT", "APP"}
+    aside = "[Unverified: AppLovin raised guidance, per [Thomson Reuters](https://a.test/1)]"
+    assert set(ed.find_mentions(aside, companies)) == {"APP"}
 
 
 def test_a_calendar_timed_disclosure_is_not_looked_up():
