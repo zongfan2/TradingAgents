@@ -1,7 +1,7 @@
 """Research digest — specs/research-digest.md."""
 
 import json
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -228,6 +228,26 @@ def test_an_earnings_date_says_what_yahoo_lists(tmp_path, live, monkeypatch, win
     lines = build(cfg).splitlines()
     assert f"• NVDA 7.0 {shown} → 不买（PM 中性）" in lines and "• AMD 6.0 监管 → 不买（PM 中性）" in lines
     assert asked == [("NVDA", DAY)]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("window", "listed", "shown"), [
+    ("2026-11-02..2026-11-06", (2, 6), "财报 11-02~11-06（预计）"),
+    ("2026-11-02..2026-11-04", (2, 4), "财报 11-02~11-04（预计）"),  # ends on the slot date
+    ("2026-11-04..2026-11-06", (2, 6), "财报 11-04~11-06（预计）"),  # written from the feed (N6)
+    ("2026-11-02..2026-11-06", (3, 5), "财报 11-02~11-06（雅虎：11-04~11-05，预计）"),
+])
+def test_a_range_that_has_begun_is_compared_from_the_slot_date(tmp_path, live, monkeypatch, window, listed, shown):
+    from pipeline import news_feed
+
+    cfg = config(tmp_path)
+    book(cfg)
+    write_slot(cfg, briefs={"NVDA": ticker_brief("NVDA", 7.0, "mixed — m.", window=window)},
+               tickers=[entry("NVDA", decide=decided(cfg, "NVDA", "HOLD", "Hold", plan=None, eligible=False))])
+    start, end = (datetime(2026, 11, day, 21, tzinfo=timezone.utc).timestamp() for day in listed)
+    monkeypatch.setattr(news_feed, "_yahoo_info", lambda symbol: {
+        "earningsTimestampStart": start, "earningsTimestampEnd": end, "isEarningsDateEstimate": True})
+    assert f"• NVDA 7.0 {shown} → 不买（PM 中性）" in build(cfg).splitlines()
 
 
 @pytest.mark.unit

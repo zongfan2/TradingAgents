@@ -21,7 +21,7 @@ state is created or deleted anywhere.
   tickers.
 - **R2 — Render**: `prompts/ticker_deep_search.md` with `{{DATE}}`,
   `{{TICKER}}`, `{{SESSION}}`, `{{GENERATOR}}` (US names: plus the
-  pre-fetched news and filings block, specs/us-news-feed.md), and the pool entry's
+  pre-fetched news, filings and earnings date block, specs/us-news-feed.md), and the pool entry's
   `catalyst_type`/`rationale` as the investigation seed. The prompt instructs
   the model to score `catalyst_score` per the contract's scale and to prefer
   primary sources / major wires, mirroring the macro prompt's rules —

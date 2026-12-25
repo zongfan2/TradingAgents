@@ -1,4 +1,4 @@
-"""Pre-fetched news and filings for US ticker briefs — specs/us-news-feed.md.
+"""Pre-fetched news, filings and earnings date for US ticker briefs — specs/us-news-feed.md.
 
 Three fail-open sources, rendered as one block under the ticker prompt's price
 tape: Alpaca News headlines (the official SDK, the paper keys `.env` already

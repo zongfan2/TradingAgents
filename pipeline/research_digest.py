@@ -418,7 +418,9 @@ class _Ticker:
             self.score = None
         self.catalyst = _catalyst(meta, slot_date)
         #: The brief's days of an earnings catalyst still ahead ([]: no date).
-        self.earnings_days = (sorted(set(_WINDOW_DATE.findall(str(meta.get("catalyst_window") or ""))))
+        #: A range that has begun starts today, as Yahoo's does (N6).
+        self.earnings_days = (sorted({max(day, slot_date.isoformat())
+                                      for day in _WINDOW_DATE.findall(str(meta.get("catalyst_window") or ""))})
                               if self.catalyst and meta.get("catalyst_type") == "earnings" else None)
         self.has_brief = brief is not None
         self.body = body if brief is not None else ""
