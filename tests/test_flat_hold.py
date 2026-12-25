@@ -126,12 +126,12 @@ AFTER_TRADER = ["aggressive_debator", "conservative_debator", "neutral_debator",
 
 @pytest.mark.unit
 def test_the_graph_ends_after_the_trader_with_a_hold_that_keeps_the_thesis(run_graph, tmp_path):
-    ran, state = run_graph(proposal())
+    ran, state = run_graph("Reason A. " + proposal(said="HOLD (reason B)"))
     assert ran == TO_TRADER and ended_at_trader(state)
     decision = state["final_trade_decision"]
     assert decision.splitlines()[0] == "**Rating**: Hold" and "Portfolio Manager were not run" in decision
-    assert "the thesis" in decision and "No entry before the print." in decision
-    assert "```" not in decision and "FINAL TRANSACTION PROPOSAL" not in decision
+    assert all(part in decision for part in ("the thesis", "Reason A.", "No entry before the print.", "reason B"))
+    assert "```" not in decision  # the plan is recorded on its own
     # Everything the state log and the report read is there, the debate empty.
     assert state["risk_debate_state"] == {
         **Propagator().create_initial_state("NVDA", "2026-12-28")["risk_debate_state"],

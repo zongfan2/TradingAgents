@@ -48,8 +48,7 @@ def create_flat_hold():
     keeps and a later reflection reads, so it carries the thesis."""
 
     def flat_hold_node(state) -> dict:
-        reasoning = _BLOCK_RE.sub("", state["trader_investment_plan"])
-        reasoning = "\n".join(line for line in reasoning.splitlines() if not _PROPOSAL_RE.search(line)).strip()
+        reasoning = _BLOCK_RE.sub("", state["trader_investment_plan"]).strip()
         decision = "\n\n".join([
             "**Rating**: Hold",
             "**Executive Summary**: Stay out. Nothing is held and the Trader proposes no entry, so the risk "
