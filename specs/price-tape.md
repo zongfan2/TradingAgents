@@ -34,21 +34,25 @@ makes the tape unavailable rather than show rescaled closes). Sessions in the la
 3 with |change| ≥ 5% (as shown, to 2 decimals) are marked ⚠; closes below 1
 are shown to 4 decimals, others to 2. Non-positive or NaN closes are left out,
 and the session after one shows no change (a move across the gap spans two
-sessions); so does the session after a weekday with no bar at all (a
-suspension or a holiday, which the weekday calendar cannot tell apart: one
-change figure lost, never a two-session move shown as one).
+sessions); so does the session after one with no bar at all (a suspension:
+one change figure lost, never a two-session move shown as one).
 Any failure, fewer than 2 sessions, or a tape whose newest session is not
-the last weekday before `as_of` renders a fixed "unavailable" line: a tape
+the last one before `as_of` renders a fixed "unavailable" line: a tape
 missing even one session (late data, an outage, a halt) would hide the most
 relevant move behind "authoritative". yfinance lists a finished session with
 a NaN close until its data is complete (measured 2026-11-05 00:28 Shanghai:
 000001.SS and 600256.SS both at 11-04 = NaN), and data can lag for a ticker
-and its whole market together, with no bar listed at all — so the rule is the
-weekday calendar, not a comparison with the market's own data (a benchmark
+and its whole market together, with no bar listed at all — so the rule is a
+calendar, not a comparison with the market's own data (a benchmark
 check, tried in review, cannot see a market-wide lag and became redundant).
-A holiday therefore costs the first tape after it (about ten days a year per
-market): a missed tape, never one a session short whose missing session the
-evaluator would later hold the brief to. It never raises and never blocks a
+
+The calendar is the NYSE's regular one for a us ticker (2026-12-25,
+orchestrator.md "US market holidays"; weekdays until then, which cost every
+tape after a holiday: 12 of 12 names on 11-27) and the weekdays for a cn/hk
+one. A closed day the calendar does not know — a one-off closure, a cn/hk
+holiday — still costs the first tape after it: a missed tape, never one a
+session short whose missing session the
+evaluator would later hold the brief to. The tape never raises and never blocks a
 brief or an evaluation. Tests are offline: an autouse fixture makes the fetch
 fail.
 
@@ -124,7 +128,8 @@ Collector cost per brief ≈ $0.13 with 10 searches (from ≈ $0.25).
 ## Acceptance criteria
 
 1. The tape never includes the `as_of` session or later; ⚠ marks only the
-   last 3 sessions at |change| ≥ 5%; failures render "unavailable".
+   last 3 sessions at |change| ≥ 5%; failures render "unavailable". A NYSE
+   holiday before `as_of` or inside the tape costs a us ticker nothing.
 2. The collector prompt and the ticker evaluation prompt carry the same
    tape when both reads agree (each reads at its own run time); macro evaluation prompts carry none.
 3. The evaluator prompt states the tape and citation severity rules.

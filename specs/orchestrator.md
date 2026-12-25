@@ -29,7 +29,7 @@ state — no schedule entries are ever created or deleted by code.
   - The wrapper runs only when the current time **in the session's timezone**
     is within `slot_time` ± 15 min, else exits 0.
   - **Slot identity is session-local**: the slot's `date` (used for
-    filenames, ledger rows, and the weekday gate) is the current date in the
+    filenames, ledger rows, and the trading-day gate) is the current date in the
     session's timezone at fire time — a cn slot firing Sunday 18:30/19:30
     Chicago time IS Monday's Shanghai session.
   - **Targets**: launchd plists on macOS; on a WSL host (2026-10-15 server
@@ -48,17 +48,43 @@ state — no schedule entries are ever created or deleted by code.
     enumeration. The installer writes the XML and prints the `schtasks`
     commands; it never registers them itself.
   - **watchdog**: fires hourly; if a session's expected slot has not *started*
-    by `slot_time` + 1h on its weekday (per the status file), send one
+    by `slot_time` + 1h on its trading day (per the status file), send one
     notification for that session/day. This catches sleep/wake-coalesced
     launchd fires that land outside the wrapper window — a missed slot is
     never silent.
-- Weekdays only (weekday computed in the session's timezone). Holiday
-  **scheduling** calendars are a non-goal: a holiday run produces briefs and
-  analyses harmlessly, and the adapter's S8 market-state guard skips every
-  new submission on a closed market (D17). Previously placed GTC orders
-  resting at the broker are broker behavior, not new submissions.
+- Weekdays only (weekday computed in the session's timezone), and no us slot
+  on a NYSE holiday (next section). The adapter's S8 market-state guard stays
+  the last word: it skips every new submission on a closed market (D17).
+  Previously placed GTC orders resting at the broker are broker behavior, not
+  new submissions.
 - The user accepted that the cn slot's analysis tail may finish shortly after
   the 09:30 open.
+
+### US market holidays (2026-12-25)
+
+A us slot used to run on every weekday. Thanksgiving 2026-11-26 cost $7.49 for
+briefs and decisions nothing could trade, and Christmas ran too. Worse was the
+session after: every reader that took "the last weekday" for "the last
+session" saw a missing day, so on 11-27 no BUY plan could be valid, no brief
+had a price tape and no core run could be skipped.
+
+- `tradingagents/dataflows/market_calendar.py` computes the NYSE's regular
+  full-day holidays from the exchange's own rules (no table, no network; 2026
+  and 2027 checked against nyse.com). It is the only definition; every reader
+  below uses it.
+- `pipeline.common.closed_day(session, day)` says why a session has no slot
+  that day: a weekend, or a NYSE holiday for `us`. The slot and `execute`
+  wrappers exit 0 on such a day, logging the reason, and the watchdog and the
+  web UI's staleness rule expect no slot. Manual `run` and `execute --now`
+  keep having no gate.
+- Readers of "the last session": the price tape (price-tape.md P1), the plan
+  validator (ohlcv-fallback.md), the core-skip and follow-up counts
+  (llm-cost.md R6, analysis-runner.md), the daily review (daily-review.md).
+- Not known: a **one-off closure** (a day of mourning, a storm) still counts
+  as a session. The slot runs, S8 blocks orders, and the readers above miss a
+  bar the next day, which they treat as missing data. **cn/hk holidays** are
+  announced year by year by the exchanges, so cn slots still run on them.
+- An early close (13:00) is a session.
 
 ## Deferred us execution (2026-10-20)
 
@@ -74,7 +100,7 @@ The guard is correct and stays at 15 min; execution moves instead.
   `--only execution_adapter` records step 7 as `skipped` with error
   `deferred to the execution task (<time> America/New_York)`**, and a
   separate scheduled job runs `orchestrator execute` at that time.
-- `execute` (wrapper): the same ± 15 min window and weekday gate as `slot`,
+- `execute` (wrapper): the same ± 15 min window and trading-day gate as `slot`,
   evaluated against `execution_time` in New York; slot date = today in New
   York. It takes the **same slot lock** (`us-<date>.lock`), so it can never
   overlap the slot or itself. Then:
@@ -102,13 +128,13 @@ The guard is correct and stays at 15 min; execution moves instead.
     and only then sends the execution summary notification. The re-finish **replaces** the slot's existing
     `history` entry (same date + session + `started_at`) instead of
     appending a second one.
-  - `execute --now [--date D]` is the manual path: no window/weekday gate,
+  - `execute --now [--date D]` is the manual path: no window/trading-day gate,
     everything else identical.
 - The step-7 barrier rule is unchanged in substance: a finished slot has
   already recorded the macro-eval outcome.
 - The end-of-slot summary reads `orders deferred to <time>` instead of
   `orders n/a` when step 7 was deferred.
-- Watchdog: when `execution_time` is set, a weekday us slot whose step 7 is
+- Watchdog: when `execution_time` is set, a trading day's us slot whose step 7 is
   still the `deferred …` skip — or that is still re-opened for execution,
   i.e. a killed execute, since the adapter's own timeout is 15 min — at
   `execution_time` + 1h notifies once
@@ -224,8 +250,8 @@ webui reads both.
 - `history` holds the last 20 completed slot objects (same shape as `slot` +
   `components`).
 - Atomic rewrite after every component. The webui renders red/green per
-  component; a session with no slot started by `slot_time` + 1h on a weekday
-  renders red (staleness).
+  component; a session with no slot started by `slot_time` + 1h on a trading
+  day renders red (staleness).
 
 ## Notifications
 
@@ -352,15 +378,17 @@ summary is assembled in planned-job order.
    19:30 CDT previous local day; us: 07:30 both, differing across the
    mismatched DST-transition weeks); the wrapper accepts `slot_time` ± 15 min
    evaluated in the session's tz and rejects other hours; the slot date and
-   weekday gate resolve in the session's tz (Sunday-evening Chicago fire ⇒
-   Monday cn slot); `--print-schedule` matches the generated files;
+   trading-day gate resolve in the session's tz (Sunday-evening Chicago fire ⇒
+   Monday cn slot; on a NYSE holiday the us slot exits 0 and writes nothing
+   while the cn slot runs); `--print-schedule` matches the generated files;
    double-fire dedupe via the lockfile. The Windows-task target emits UTF-16
    task XML (cn 08:30; us 20:30 and 21:30 on an Asia/Shanghai host; hourly
    watchdog), runs `orchestrator slot`/`watchdog` inside the named distro and
    user from the repo root, rejects unsafe distro/user names and quoted
    paths, and never spawns `schtasks`.
 3. Watchdog: a fixture day with no started slot by `slot_time`+1h notifies
-   exactly once; a started slot suppresses it. With `execution_time` set, a
+   exactly once; a started slot suppresses it, and so does a NYSE holiday for
+   us. With `execution_time` set, a
    still-deferred step 7 at `execution_time`+1h notifies exactly once.
 4. Settle: fixture ledger + prices produce contract-valid outcomes rows;
    plan-replay first-touch and ambiguity cases covered; settle performs zero
@@ -369,7 +397,7 @@ summary is assembled in planned-job order.
    cn and us slots running concurrently leave both files intact.
 6. Deferred execution: with `execution_time` set the slot skips step 7 as
    deferred (also via `--from`, never via `--only execution_adapter`);
-   `execute` runs only inside its window on weekdays, runs step 7 only on a
+   `execute` runs only inside its window on trading days, runs step 7 only on a
    finished slot of the same date, re-opens and re-finishes the slot with a
    single history entry, and on an unfinished slot or a held lock never
    calls the adapter or writes the status file; a killed execute is alerted

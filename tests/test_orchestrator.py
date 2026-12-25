@@ -1075,6 +1075,17 @@ def test_watchdog_silent_on_session_weekend_and_before_deadline(tmp_path):
 
 
 @pytest.mark.unit
+def test_watchdog_expects_no_us_slot_on_a_nyse_holiday(tmp_path):
+    """The us slot skips Christmas Friday, so its absence is no miss; the cn
+    slot runs that day, so its absence is."""
+    config = make_config(tmp_path)
+    notifier, sent = recording_notifier()
+    now = datetime(2026, 12, 25, 15, 0, tzinfo=timezone.utc)  # NY 10:00, Shanghai 23:00
+    assert orchestrator.run_watchdog(config, clock=lambda: now, notifier=notifier) == 0
+    assert [" ".join(argv).count("cn slot for 2026-12-25 has not started") for argv in sent] == [1]
+
+
+@pytest.mark.unit
 def test_watchdog_catches_slot_time_within_grace_of_midnight(tmp_path):
     """A slot_time whose +1h deadline lands past midnight (e.g. 23:30) must
     still alert on the NEXT calendar day — a missed slot is never silent."""

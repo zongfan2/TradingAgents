@@ -56,6 +56,7 @@ from pipeline.common import (
     SESSIONS,
     append_log_line,
     atomic_write,
+    closed_day,
     session_date,
     sha256_file,
     to_utc_iso,
@@ -74,7 +75,7 @@ LOG_MAX_BYTES = 10 * 1024 * 1024
 LOG_KEEP = 5
 #: Status files retain the last 20 completed slots.
 HISTORY_LIMIT = 20
-#: Watchdog: alert when a weekday slot has not started by slot_time + 1h.
+#: Watchdog: alert when a trading day's slot has not started by slot_time + 1h.
 WATCHDOG_GRACE = timedelta(hours=1)
 #: Slot field present while a deferred execution has the slot re-opened
 #: (set by reopen_finished_slot, removed by finish_slot). Its presence on an
@@ -2073,10 +2074,11 @@ def run_slot_if_due(
     runner: Runner | None = None,
     notifier: Notifier | None = None,
 ) -> int:
-    """The launchd wrapper entry: window gate + weekday gate, then the slot.
+    """The launchd wrapper entry: window gate + trading-day gate, then the slot.
 
     Exits 0 without side effects outside the window (a DST-shifted fire), on a
-    session-tz weekend, or when the slot lock is already held (double fire).
+    session-tz weekend or a regular NYSE holiday (us), or when the slot lock is
+    already held (double fire).
     """
     clock = clock or _utc_now
     now = clock()
@@ -2091,8 +2093,8 @@ def run_slot_if_due(
         )
         return 0
     slot_day = session_date(session, now)
-    if slot_day.weekday() >= 5:
-        logger.info("%s %s is a weekend in %s — exiting", session, slot_day, SESSION_TZ[session])
+    if (closed := closed_day(session, slot_day)) is not None:
+        logger.info("%s %s is %s in %s — exiting", session, slot_day, closed, SESSION_TZ[session])
         return 0
     orchestrator = Orchestrator(
         config,
@@ -2120,7 +2122,7 @@ def run_execution_if_due(
     notifier: Notifier | None = None,
 ) -> int:
     """The ``execute`` job wrapper: us ``execution_time`` ± 15 min window and
-    weekday gate (New York), then step 7 in the day's finished slot."""
+    trading-day gate (New York), then step 7 in the day's finished slot."""
     clock = clock or _utc_now
     now = clock()
     execution_time = config.sessions["us"].execution_time
@@ -2136,8 +2138,8 @@ def run_execution_if_due(
         )
         return 0
     slot_day = session_date("us", now)
-    if slot_day.weekday() >= 5:
-        logger.info("us %s is a weekend in %s — exiting", slot_day, SESSION_TZ["us"])
+    if (closed := closed_day("us", slot_day)) is not None:
+        logger.info("us %s is %s in %s — exiting", slot_day, closed, SESSION_TZ["us"])
         return 0
     return execute_slot(
         config, slot_day, clock=clock, registry=registry, runner=runner, notifier=notifier
@@ -2305,7 +2307,8 @@ def _daily_review(config: PipelineConfig, now: datetime) -> None:
 
 
 def _alertable_days(session: str, at_time: str, now: datetime) -> list[date]:
-    """Weekday session-local days whose ``at_time`` + grace deadline has passed.
+    """Session-local trading days whose ``at_time`` + grace deadline has passed
+    (a weekend or a NYSE holiday has no slot to miss: :func:`closed_day`).
 
     A time within WATCHDOG_GRACE of midnight has its deadline on the NEXT
     calendar day, so yesterday must be checked too: a day is alertable from
@@ -2318,7 +2321,7 @@ def _alertable_days(session: str, at_time: str, now: datetime) -> list[date]:
     days: list[date] = []
     for day_offset in (0, -1):
         day = local.date() + timedelta(days=day_offset)
-        if day.weekday() >= 5:  # weekday of the SLOT day, session-local
+        if closed_day(session, day) is not None:  # the SLOT day, session-local
             continue
         deadline = (
             datetime(day.year, day.month, day.day, hour, minute, tzinfo=zone) + WATCHDOG_GRACE
@@ -2398,20 +2401,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="start from step N (R3)",
     )
 
-    slot = sub.add_parser("slot", help="launchd wrapper: window + weekday gate, then the slot")
+    slot = sub.add_parser("slot", help="launchd wrapper: window + trading-day gate, then the slot")
     slot.add_argument("--session", required=True, choices=sorted(SESSIONS))
 
     sub.add_parser("watchdog", help="hourly missed-slot check")
 
     execute = sub.add_parser(
         "execute",
-        help="us execution job: execution_time window + weekday gate, then the "
+        help="us execution job: execution_time window + trading-day gate, then the "
         "deferred step 7 in the day's finished slot",
     )
     execute.add_argument(
         "--now",
         action="store_true",
-        help="manual: skip the window/weekday gate (every other rule still applies)",
+        help="manual: skip the window/trading-day gate (every other rule still applies)",
     )
     execute.add_argument(
         "--date", type=date.fromisoformat, default=None,

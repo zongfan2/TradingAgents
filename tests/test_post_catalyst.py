@@ -88,6 +88,20 @@ def test_a_follow_up_is_due_for_k_sessions_after_the_window(window_end, due):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(("slot", "due"), [
+    (date(2026, 11, 27), 1),  # Thanksgiving has no us slot
+    (date(2026, 11, 30), 2),
+    (date(2026, 12, 1), 3),
+    (date(2026, 12, 2), None),
+])
+def test_a_nyse_holiday_does_not_use_up_a_follow_up_session(slot, due):
+    end = date(2026, 11, 25)
+    got = ar.post_catalyst_due("AVGO", _info(end, brief_date=slot), session="us", slot_date=slot,
+                               settings=ON, decision_rows=[_row("2026-11-24", "AVGO")])
+    assert got == (None if due is None else (due, end))
+
+
+@pytest.mark.unit
 def test_a_follow_up_needs_the_rule_on_todays_brief_and_an_earlier_catalyst_run():
     end = date(2026, 8, 6)
     rows = [_row("2026-08-05", "AVGO")]

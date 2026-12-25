@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import csv
-import functools
 import io
 import json
 import logging
@@ -29,7 +28,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from pipeline.common import atomic_write
+from pipeline.common import atomic_write, closed_day
 from pipeline.config import PipelineConfig, load_config
 
 logger = logging.getLogger("pipeline.daily_review")
@@ -301,25 +300,10 @@ def _final_closes(bars, now: datetime) -> list[tuple[date, float | None]]:
             for d, values in sorted(found.items())]
 
 
-@functools.cache
-def _nyse_holidays(year: int) -> frozenset[date]:
-    """The NYSE's regular full-day holidays of ``year``, by its rules (a
-    Saturday New Year's Day is not observed). One-off closures (a day of
-    mourning, a storm) are not here: see :func:`_confirmed_closures`."""
-    from pandas.tseries import holiday as h
-
-    rules = [h.Holiday("New Year's Day", month=1, day=1, observance=h.sunday_to_monday), h.USMartinLutherKingJr,
-             h.USPresidentsDay, h.GoodFriday, h.USMemorialDay,
-             h.Holiday("Juneteenth", month=6, day=19, observance=h.nearest_workday),
-             h.Holiday("Independence Day", month=7, day=4, observance=h.nearest_workday), h.USLaborDay,
-             h.USThanksgivingDay, h.Holiday("Christmas", month=12, day=25, observance=h.nearest_workday)]
-    return frozenset(stamp.date() for rule in rules for stamp in rule.dates(f"{year}-01-01", f"{year}-12-31"))
-
-
 def _sessions_between(after: date, before: date) -> list[date]:
-    """The regular NYSE sessions strictly between two dates."""
-    days = (after + timedelta(days=n) for n in range(1, (before - after).days))
-    return [d for d in days if d.weekday() < 5 and d not in _nyse_holidays(d.year)]
+    """The regular NYSE sessions strictly between two dates (one-off closures
+    are not known by rule: see :func:`_confirmed_closures`)."""
+    return [d for n in range(1, (before - after).days) if closed_day("us", d := after + timedelta(days=n)) is None]
 
 
 def _omitted_sessions(series: list) -> set[date]:
@@ -972,7 +956,7 @@ def _scoreboard(config: PipelineConfig, day: date, prices: dict) -> dict:
     buckets = {h: {kind: defaultdict(list) for kind in kinds} for h in HORIZONS}
     d, seen = day, 0
     while seen < SCOREBOARD_SESSIONS and (day - d).days < 60:
-        if d.weekday() < 5:
+        if closed_day("us", d) is None:  # a us slot run on a holiday (until 2026-12-25) decided nothing to score
             try:
                 names = _names(config, "us", d)
             except Exception as exc:
@@ -1826,7 +1810,9 @@ LOOKBACK_DAYS = 3
 def due(config: PipelineConfig, now: datetime) -> date | None:
     """The oldest New York date whose review is due now, else None: a
     weekday within LOOKBACK_DAYS (today only past REVIEW_AFTER) with a us
-    funnel snapshot, not done, and not started within STUCK_AFTER."""
+    funnel snapshot — on a NYSE holiday, which has no us slot, the cn one is
+    enough: that day is only archived — not done, and not started within
+    STUCK_AFTER."""
     from pipeline.funnel import snapshot_path
 
     local = now.astimezone(NY)
@@ -1834,7 +1820,8 @@ def due(config: PipelineConfig, now: datetime) -> date | None:
         day = local.date() - timedelta(days=back)
         if day.weekday() >= 5 or (back == 0 and local.time() < REVIEW_AFTER):
             continue
-        if not snapshot_path(config.state_dir, "us", day).exists():
+        sessions = ("us",) if closed_day("us", day) is None else ("us", "cn")
+        if not any(snapshot_path(config.state_dir, session, day).exists() for session in sessions):
             continue
         started, done = _marks(config, day)
         if done.exists():
@@ -1867,7 +1854,8 @@ def run(config: PipelineConfig, day: date) -> int:
     """Review ``day`` and deliver it. The done mark is written once the
     message is queued (or no trades channel exists) and the archive was
     written; an unwritable archive leaves the day for the stuck retry. A
-    market holiday (the broker's calendar) is archived, never reviewed."""
+    market holiday (a regular NYSE one, or any closed day of the broker's
+    calendar) is archived, never reviewed."""
     from pipeline import trade_notify
     from pipeline.trade_monitor import make_trades_sender
 
@@ -1875,11 +1863,11 @@ def run(config: PipelineConfig, day: date) -> int:
     with contextlib.suppress(Exception):
         broker = trade_notify.AlpacaReadOnly(*trade_notify.alpaca_keys())
     _started, done = _marks(config, day)
-    trading = True
-    if broker is not None:
+    trading = closed_day("us", day) is None
+    if trading and broker is not None:
         try:
             trading = broker.is_trading_day(day)
-        except Exception as exc:  # no calendar: the weekday rule stands
+        except Exception as exc:  # no broker calendar: the regular one stands
             logger.warning("daily review: calendar unavailable (%s)", type(exc).__name__)
     if not trading:
         logger.info("daily review: %s is a market holiday — archived, not reviewed", day)

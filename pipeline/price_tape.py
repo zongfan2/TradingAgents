@@ -20,6 +20,8 @@ import re
 from collections.abc import Callable, Sequence
 from datetime import date, datetime, timedelta
 
+from pipeline.common import session_for_ticker
+
 logger = logging.getLogger("pipeline.price_tape")
 
 #: Sessions shown (before ``as_of``).
@@ -28,16 +30,26 @@ TAPE_SESSIONS = 10
 #: must be explained by the brief (or marked unverified).
 BIG_MOVE_PCT = 5.0
 BIG_MOVE_LOOKBACK = 3
-def previous_weekday(as_of: date) -> date:
-    """The last weekday before ``as_of``: the tape must reach it. Market data
-    can lag for a ticker and its whole market together (no bar listed at
-    all), which no comparison with the market's own data can see; a holiday
-    then makes the tape unavailable too — a missed tape (about ten days a
-    year per market), never a tape a session short."""
-    day = as_of - timedelta(days=1)
+
+
+def previous_session(day: date, ticker: str) -> date:
+    """The last session before ``day`` in the ticker's market: the tape must
+    reach it. Market data can lag for a ticker and its whole market together
+    (no bar listed at all), which no comparison with the market's own data can
+    see, so the rule is a calendar: the NYSE's regular one for a us ticker,
+    the weekdays for a cn/hk one (those exchanges announce their holidays year
+    by year). A day only the exchange knew to be closed (a one-off closure, a
+    cn/hk holiday) then makes the next tape unavailable — a missed tape, never
+    a tape a session short."""
+    if session_for_ticker(ticker) == "us":
+        from tradingagents.dataflows.market_calendar import previous_nyse_session
+
+        return previous_nyse_session(day)
+    day -= timedelta(days=1)
     while day.weekday() >= 5:
         day -= timedelta(days=1)
     return day
+
 
 Bar = tuple[date, float]  # (session date, close)
 Fetch = Callable[[str], Sequence[Bar]]
@@ -80,20 +92,22 @@ def closes_from_history(ticker: str, frame, allow_splits: bool = False) -> list[
     return bars
 
 
-def tape_rows(bars: Sequence[Bar], as_of: date, sessions: int = TAPE_SESSIONS) -> list[tuple[date, float, float | None]]:
+def tape_rows(bars: Sequence[Bar], as_of: date, ticker: str,
+              sessions: int = TAPE_SESSIONS) -> list[tuple[date, float, float | None]]:
     """``(date, close, % change vs previous session)`` for the last
     ``sessions`` sessions strictly before ``as_of``, oldest first. A session
     listed without a usable close is left out, and the next session's change
     is None: a move across the gap spans two sessions, not one. So is the
-    change after a weekday with no bar at all (a suspension, or a holiday —
-    the weekday calendar cannot tell them apart: one change figure lost)."""
+    change after a session with no bar at all (:func:`previous_session`: a
+    suspension, or a closed day its calendar does not know: one change figure
+    lost)."""
     rows = []
     prev: tuple[date, float] | None = None
     for day, close in sorted(bar for bar in bars if bar[0] < as_of):
         if not (close == close and close > 0):  # NaN or non-positive
             prev = None
             continue
-        contiguous = prev is not None and previous_weekday(day) == prev[0]
+        contiguous = prev is not None and previous_session(day, ticker) == prev[0]
         rows.append((day, close, (close / prev[1] - 1) * 100 if contiguous else None))
         prev = (day, close)
     return rows[-sessions:]
@@ -106,18 +120,18 @@ def render_tape(ticker: str, as_of: date, fetch: Fetch | None = None, *, for_wri
     and states its own rules. :data:`UNAVAILABLE` on any failure."""
     try:
         bars = (fetch or fetch_daily_closes)(ticker)
-        rows = tape_rows(bars, as_of)
+        rows = tape_rows(bars, as_of, ticker)
     except Exception as exc:  # never blocks a brief or an evaluation
         logger.warning("price tape for %s unavailable: %s", ticker, type(exc).__name__)
         return UNAVAILABLE
     if len(rows) < 2:
         return UNAVAILABLE
     newest = rows[-1][0]
-    expected = previous_weekday(as_of)
+    expected = previous_session(as_of, ticker)
     if newest < expected:
-        # The latest session is missing (late data, outage, a halt, or a
-        # holiday): a tape without it would hide the most relevant move
-        # behind "authoritative". yfinance lists a finished session with a NaN
+        # The latest session is missing (late data, an outage, a halt, or a
+        # closed day the calendar does not know): a tape without it would hide
+        # the most relevant move behind "authoritative". yfinance lists a finished session with a NaN
         # close until its data is complete — that session is missing too.
         logger.warning("price tape for %s stale: last session %s, expected %s (before %s)",
                        ticker, newest, expected, as_of)

@@ -60,7 +60,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from pipeline.common import SESSION_TZ, SESSIONS, session_date, session_for_ticker
+from pipeline.common import SESSION_TZ, SESSIONS, closed_day, session_date, session_for_ticker
 from pipeline.config import PipelineConfig, load_config as load_pipeline_config, parse_slot_time
 from webui import aggregates as ledger_aggregates, funnel_view
 
@@ -627,8 +627,9 @@ def _session_staleness(
     session: str, slot_time: str, status: dict | None, now: datetime
 ) -> tuple[bool, str | None]:
     """Staleness rule: red when the session has no slot started by
-    ``slot_time`` + 1h on its local weekday — evaluated in the SESSION
-    timezone (the host tz never participates; orchestrator watchdog rule).
+    ``slot_time`` + 1h on its local trading day (no weekend, no NYSE holiday
+    for us) — evaluated in the SESSION timezone (the host tz never
+    participates; orchestrator watchdog rule).
     Mirrors ``run_watchdog``'s two-day scan: a slot within an hour of
     midnight has its deadline on the NEXT calendar day, so yesterday's
     missed slot must be checked too — each slot day is flagged from its
@@ -638,7 +639,7 @@ def _session_staleness(
     hour, minute = parse_slot_time(slot_time)
     for day_offset in (0, -1):
         slot_day = local.date() + timedelta(days=day_offset)
-        if slot_day.weekday() >= 5:  # weekday of the SLOT day, session-local
+        if closed_day(session, slot_day) is not None:  # the SLOT day, session-local
             continue
         deadline = datetime(
             slot_day.year, slot_day.month, slot_day.day, hour, minute, tzinfo=zone

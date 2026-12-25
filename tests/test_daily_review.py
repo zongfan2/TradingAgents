@@ -528,6 +528,31 @@ def test_a_market_holiday_is_archived_not_reviewed(tmp_path, archive, monkeypatc
 
 
 @pytest.mark.unit
+def test_a_nyse_holiday_with_only_a_cn_slot_is_archived(tmp_path, archive, monkeypatch):
+    """No us slot runs on it (2026-12-25), so there is no us snapshot to wait
+    for; without a broker the regular calendar still says it is a holiday."""
+    from pipeline import trade_monitor, trade_notify
+    from pipeline.funnel import snapshot_path
+
+    cfg = config(tmp_path)
+    thanksgiving = date(2026, 11, 26)
+    evening = datetime(2026, 11, 26, 18, tzinfo=dr.NY)
+    assert dr.due(cfg, evening) is None  # nothing ran at all
+    for day in (thanksgiving, date(2026, 11, 25)):
+        path = snapshot_path(cfg.state_dir, "cn", day)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{"tickers": []}')
+    assert dr.due(cfg, evening) == thanksgiving  # never 11-25: a trading day's review needs its us slot
+    monkeypatch.setattr(dr, "closes", lambda tickers, fetch=None, **k: {})
+    monkeypatch.setattr(trade_monitor, "make_trades_sender", lambda c: pytest.fail("no message on a holiday"))
+    monkeypatch.setattr(trade_notify, "AlpacaReadOnly", lambda *a: (_ for _ in ()).throw(RuntimeError("no keys")))
+    monkeypatch.setattr(dr, "_run_review", lambda *a, **k: pytest.fail("no model call on a holiday"))
+    assert dr.run(cfg, thanksgiving) == 0
+    assert (archive / "funnel" / "2026-11-26" / "cn.json").exists() and dr._marks(cfg, thanksgiving)[1].exists()
+    assert dr.due(cfg, evening) is None
+
+
+@pytest.mark.unit
 def test_an_undone_day_is_picked_up_after_midnight_within_the_look_back(tmp_path):
     cfg = config(tmp_path)
     slot(cfg)  # Wednesday DAY
@@ -1919,13 +1944,6 @@ def test_a_date_listed_twice_with_two_prices_is_no_close():
     assert dr._final_closes([*full, full[-1]], DEC_NOW) == full
     assert dr._final_closes([*full, (DEC_17, float("nan"))], DEC_NOW) == full
     assert dr._final_closes([*full, (DEC_17, 650.0)], DEC_NOW) == [*full[:-1], (DEC_17, None)]
-
-
-@pytest.mark.unit
-def test_the_nyse_holidays_follow_the_exchanges_rules():
-    assert sorted(dr._nyse_holidays(2026)) == [date(2026, m, d) for m, d in (
-        (1, 1), (1, 19), (2, 16), (4, 3), (5, 25), (6, 19), (7, 3), (9, 7), (11, 26), (12, 25))]
-    assert date(2027, 12, 31) not in dr._nyse_holidays(2027)  # New Year's Day 2028 is a Saturday: not observed
 
 
 @pytest.mark.unit

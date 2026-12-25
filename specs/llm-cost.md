@@ -158,8 +158,8 @@ caches common prefixes automatically. Behavior is otherwise unchanged
   neither shares nor open orders for the broker-normalized ticker;
   its latest scheduled brief-arm decision (manual and ERROR rows
   ignored, latest attempt wins) is a HOLD at most 4 trading days old
-  (weekdays since it, slot day included — so every core ticker gets a full
-  run at least weekly) **and was decided on a known position**: a row with the
+  (the session's slot days since it, this one included: no weekend, no NYSE
+  holiday for us — so every core ticker gets a full run at least weekly) **and was decided on a known position**: a row with the
   ledger's `position_unknown` (a HOLD only because the position state was
   `UNKNOWN`, whether held back or answered by the agents) is still the latest
   decision but authorizes no skip, and an older HOLD behind it is not used
@@ -180,7 +180,7 @@ caches common prefixes automatically. Behavior is otherwise unchanged
   total change from the last close before the HOLD stays below
   `CORE_MOVE_TOTAL_PCT` = 8 %; daily closes from the price tape's source
   (`price_tape.fetch_daily_closes`). No data, a read failure, a tape behind
-  the last weekday, no session before the HOLD, a split (the tape refuses
+  the last session, no session before the HOLD, a split (the tape refuses
   one) or a gap among the sessions is doubt. Any doubt runs the
   ticker. Funnel trigger code
   `core-unchanged` (excluded) with the age, score, threshold and the

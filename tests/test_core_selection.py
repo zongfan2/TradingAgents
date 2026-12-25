@@ -329,6 +329,22 @@ def test_price_move_since_reads_the_sessions_after_the_hold(monkeypatch):
 
 
 @pytest.mark.unit
+def test_a_nyse_holiday_neither_hides_the_move_nor_ages_the_hold(monkeypatch):
+    """11-27 follows Thanksgiving: until 2026-12-25 no core name had a known
+    move there, so all of them were run again."""
+    from pipeline import price_tape
+
+    closes = [b for b in bars(100, 100, 100, 103, 0, 0, start=date(2026, 11, 20)) if b[1]]  # 11-20..11-25
+    monkeypatch.setattr(price_tape, "fetch_daily_closes", lambda t: closes)
+    largest, total = ar.price_move_since("AAA", date(2026, 11, 25), date(2026, 11, 27))
+    assert largest == pytest.approx(3.0) and total == pytest.approx(3.0)
+    assert ar.price_move_since("0700.HK", date(2026, 11, 25), date(2026, 11, 27)) is None  # HK traded on 11-26
+    assert ar._slot_days_between("us", date(2026, 11, 25), date(2026, 11, 27)) == 0
+    assert ar._slot_days_between("cn", date(2026, 11, 25), date(2026, 11, 27)) == 1
+    assert ar._slot_days_between("us", date(2026, 11, 20), date(2026, 11, 30)) == 4  # 23, 24, 25, 27
+
+
+@pytest.mark.unit
 def test_by_default_a_core_skip_needs_real_price_data():
     # The offline fixture makes every price read fail: no ticker is skipped.
     out = ar.select_core_runs(

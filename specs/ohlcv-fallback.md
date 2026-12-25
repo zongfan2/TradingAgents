@@ -103,7 +103,7 @@ fallback rules as `load_ohlcv`, applied to finished sessions only.
   later graph reads that day are served it too.
 - **Fails closed.** `load_ohlcv` may serve an incomplete Yahoo frame (rule 3);
   the validator never does. After the fallback had its chance it raises when
-  the newest bar is not the last finished weekday's (below), when fewer than
+  the newest bar is not the last finished session's (below), when fewer than
   15 priced bars exist (ATR14 and its first previous close), or when a listed
   bar inside those 15, or after them, is unusable. The BUY plan is then
   invalid (`reference data unusable`) and never executes.
@@ -119,14 +119,14 @@ fallback rules as `load_ohlcv`, applied to finished sessions only.
   fallback (the two triggers above are unchanged), so the plan is rejected,
   not checked on other bars, even if the run day's own row sent the graph to
   Alpaca.
-- **Last finished weekday.** There is no verified exchange calendar here, so
-  the rule is the price tape's (specs/price-tape.md): the newest bar must be
-  the latest finished weekday's (a weekend rolls back to Friday). A session
-  Yahoo omits altogether cannot be told from a holiday, so one missing weekday
-  fails too, where rule 2 lets the graph run on. The cost: the first session
-  after a US market holiday has no valid BUY plan. It makes no extra request:
+- **Last finished session.** The rule is the price tape's (specs/price-tape.md):
+  the newest bar must be that of the last regular NYSE session up to that day
+  (2026-12-25, orchestrator.md "US market holidays"; the last weekday until
+  then, so no BUY plan was valid on the first session after a holiday). One
+  missing session fails, where rule 2 lets the graph run on, and so does a
+  one-off closure, which the calendar does not know. It makes no extra request:
   one missing weekday is still not a reason to ask the fallback.
-- **CN/HK exception.** `.SS`, `.SZ` and `.HK` symbols skip the weekday rule
+- **CN/HK exception.** `.SS`, `.SZ` and `.HK` symbols skip the last-session rule
   only (their markets close for whole weeks): a newest bar up to the stale
   guard's 10 calendar days old is tolerated, so an omitted session can go
   unseen there. Those plans never reach the execution adapter.
@@ -236,7 +236,7 @@ on an incomplete frame is appended to that file as one JSON line:
    priceless run-day row never selects the source, so the graph's frame and
    vendor may differ, during the session or after a cache refresh. It never
    uses an unfinished bar, a window across a listed hole, or (CN/HK aside) a
-   series that stops before the last finished weekday; without usable data it
+   series that stops before the last finished session; without usable data it
    returns none and the BUY plan is invalid. The graph's own read rules do not
    change.
 10. The plan validator never reads a Yahoo or Alpaca day file written before

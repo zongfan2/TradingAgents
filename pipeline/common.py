@@ -204,6 +204,21 @@ def session_for_ticker(ticker: str) -> str:
     return "cn" if ticker.upper().endswith(_CN_SUFFIXES) else "us"
 
 
+def closed_day(session: str, day: date) -> str | None:
+    """Why ``session`` has no slot on ``day`` (its local date): a weekend, or
+    a regular NYSE holiday for ``us``; None on a trading day. The cn and hk
+    exchanges announce their holidays year by year, so none is known here and
+    a cn slot still runs on them (specs/orchestrator.md "US market holidays")."""
+    if day.weekday() >= 5:
+        return "a weekend"
+    if session == "us":
+        from tradingagents.dataflows.market_calendar import is_nyse_session
+
+        if not is_nyse_session(day):
+            return "a NYSE holiday"
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Prompt templating
 # ---------------------------------------------------------------------------

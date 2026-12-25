@@ -13,6 +13,7 @@ from stockstats import wrap
 from yfinance.exceptions import YFRateLimitError
 
 from .config import get_config
+from .market_calendar import last_nyse_session
 from .symbol_utils import NoMarketDataError, normalize_symbol, session_for_ticker
 from .utils import safe_ticker_component
 
@@ -418,9 +419,9 @@ def load_finished_ohlcv(
     but the source too is chosen on the rows up to ``last_day``: a partial or
     priceless later bar never moves the check to another vendor, so the
     analysis may have been served a different one. Unlike ``load_ohlcv``,
-    never serves a frame that stops before the last finished weekday, a window
-    with a listed but unusable bar in it, or fewer than ``bars`` bars: raises
-    NoMarketDataError instead. ``final_at`` (timezone-aware) is when the
+    never serves a US frame that stops before the last finished session, a
+    window with a listed but unusable bar in it, or fewer than ``bars`` bars:
+    raises NoMarketDataError instead. ``final_at`` (timezone-aware) is when the
     newest of those bars became final: a cache file written before it is
     fetched again.
     """
@@ -435,14 +436,13 @@ def load_finished_ohlcv(
     frame = loaded.frame.sort_values("Date").drop_duplicates(subset="Date", keep="last")
     if frame.empty:
         raise NoMarketDataError(symbol, canonical, f"no priced rows on or before {last_day}")
-    # No exchange calendar here: an omitted weekday may be a holiday or a
-    # missing session, so it fails (the price tape's rule). CN/HK close for
-    # whole weeks and are exempt; the 10-day stale guard covers them.
-    newest, expected = frame["Date"].iloc[-1].normalize(), pd.offsets.BDay().rollback(day)
+    # The price tape's rule: the newest bar must be the last regular NYSE
+    # session's, so a one-off closure fails like a missing session. CN/HK close
+    # for whole weeks and are exempt; the 10-day stale guard covers them.
+    newest, expected = frame["Date"].iloc[-1].date(), last_nyse_session(day.date())
     if session_for_ticker(canonical) == "us" and newest < expected:
         raise NoMarketDataError(
-            symbol, canonical,
-            f"newest finished bar is {newest.date()}, expected {expected.date()} (a missing session or a holiday)",
+            symbol, canonical, f"newest finished bar is {newest}, expected {expected} (a missing session)"
         )
     if len(frame) < bars:
         raise NoMarketDataError(symbol, canonical, f"only {len(frame)} of {bars} finished daily bars")

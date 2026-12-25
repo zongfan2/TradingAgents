@@ -172,8 +172,7 @@ prompt):
   close stays in place as None, and a date listed twice with two different
   closes is unusable. **An omitted session is never a holiday by default:**
   a weekday with no row inside a series' range is a session unless it is one
-  of the NYSE's regular holidays (computed from the exchange's rules, no
-  table to maintain). It becomes a None row — also between the last bar and
+  of the NYSE's regular holidays (orchestrator.md "US market holidays"). It becomes a None row — also between the last bar and
   a quote-filled day — so no day change, name change or scoreboard horizon
   jumps over it (Yahoo omitting only 2026-12-16 read as +4.44 % for 12-17
   instead of +3.30 %). A one-off closure (a day of mourning, a storm) is
@@ -313,7 +312,8 @@ never lost.
 
 The hourly watchdog (`_hourly_trade_notifications`, guarded) calls
 `maybe_start`: once the New York clock is past 17:00 on a weekday whose us
-funnel snapshot exists, it runs the review **inline** (its log is the watchdog's): the
+funnel snapshot exists (a NYSE holiday has no us slot: its cn snapshot is
+enough), it runs the review **inline** (its log is the watchdog's): the
 price reads share a 240 s budget, read benchmarks first, then the day's
 names, then the scoreboard window newest first (tickers left are skipped,
 counted in `price_reads`) and the model call (its one retry included) has its own 300 s budget, inside the watchdog
@@ -323,9 +323,9 @@ call starts after it; one call can run 60 s past it) and a 60 s price read. It r
 `state_dir/daily_review/<date>.started|done`: a started run older than 2 h is
 retried, a done day never re-runs, and a day left undone (the host off all
 evening, the drive missing past midnight) is still picked up for 3 days
-(Monday reaches Friday), oldest first; a weekday the broker's calendar calls
-a market holiday is archived and marked done without a model call or a
-message (no calendar: the weekday rule stands). The read-only broker is
+(Monday reaches Friday), oldest first; a regular NYSE holiday, or a weekday the
+broker's calendar calls closed, is archived and marked done without a model
+call or a message (no broker calendar: the regular one stands). The read-only broker is
 built for the calendar; its account/positions/fills snapshot is taken only
 when the day is today; the done mark is written once the message
 is queued (or when no trades channel is configured — the review is then only

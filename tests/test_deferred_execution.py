@@ -309,10 +309,13 @@ def test_execute_window_is_evaluated_in_new_york(tmp_path, now, runs):
 
 
 @pytest.mark.unit
-def test_execute_wrapper_exits_on_weekend_or_without_execution_time(tmp_path):
+def test_execute_wrapper_exits_on_a_closed_day_or_without_execution_time(tmp_path):
     saturday = datetime(2026, 1, 10, 14, 45, tzinfo=timezone.utc)
+    christmas = datetime(2026, 12, 25, 14, 45, tzinfo=timezone.utc)  # a Friday
     runner = FakeRunner()
     assert run_if_due(deferred_config(tmp_path), saturday, runner) == 0
+    assert run_if_due(deferred_config(tmp_path), christmas, runner) == 0
+    assert not orchestrator.status_file_path(deferred_config(tmp_path), "us").exists()  # no "not finished" report
     assert run_if_due(deferred_config(tmp_path, execution_time=None), IN_WINDOW, runner) == 0
     assert names(runner) == []
 

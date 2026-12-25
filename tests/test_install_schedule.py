@@ -341,6 +341,24 @@ def test_us_slot_window_gate_end_to_end_both_dst(tmp_path):
 
 
 @pytest.mark.unit
+def test_a_nyse_holiday_skips_the_us_slot_only(tmp_path):
+    """Thanksgiving 2026-11-26 ran a whole us slot ($7.49), Christmas too."""
+    config = make_config(tmp_path)
+    for session, now in (("us", datetime(2026, 12, 25, 13, 30, tzinfo=timezone.utc)),   # 08:30 New York
+                         ("cn", datetime(2026, 12, 25, 0, 30, tzinfo=timezone.utc))):  # 08:30 Shanghai
+        assert orchestrator.run_slot_if_due(
+            config, session, clock=lambda now=now: now, registry=placeholder_registry(),
+            runner=forbidden_runner, notifier=orchestrator.Notifier(enabled=False)) == 0
+    assert not orchestrator.status_file_path(config, "us").exists()
+    assert read_status(config, "cn")["slot"]["date"] == "2026-12-25"
+    # The next session runs again.
+    monday = datetime(2026, 12, 28, 13, 30, tzinfo=timezone.utc)
+    orchestrator.run_slot_if_due(config, "us", clock=lambda: monday, registry=placeholder_registry(),
+                                 runner=forbidden_runner, notifier=orchestrator.Notifier(enabled=False))
+    assert read_status(config, "us")["slot"]["date"] == "2026-12-28"
+
+
+@pytest.mark.unit
 def test_custom_slot_time_flows_from_config_to_gate_and_plists(tmp_path):
     sessions = {"cn": SessionSchedule("09:00"), "us": SessionSchedule("09:00")}
     config = make_config(tmp_path, sessions=sessions)

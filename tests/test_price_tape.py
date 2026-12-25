@@ -12,7 +12,7 @@ BARS = [(date(2026, 10, d), c) for d, c in ((27, 93.74), (28, 95.53), (29, 92.07
 
 @pytest.mark.unit
 def test_rows_stop_before_as_of_and_carry_daily_moves():
-    rows = pt.tape_rows(BARS, date(2026, 11, 3))  # the 11-03 brief: no 11-03 bar (partial / look-ahead)
+    rows = pt.tape_rows(BARS, date(2026, 11, 3), "INTC")  # the 11-03 brief: no 11-03 bar (partial / look-ahead)
     assert [r[0] for r in rows][-1] == date(2026, 11, 2)
     assert rows[0][2] is None and rows[-1][2] == pytest.approx(-8.80, abs=0.01)
 
@@ -46,7 +46,7 @@ def test_unavailable_tape_never_raises(fetch):
 @pytest.mark.unit
 def test_bad_closes_are_ignored():
     bars = [(date(2026, 10, 27), float("nan")), (date(2026, 10, 28), 0.0), (date(2026, 10, 29), 10.0), (date(2026, 10, 30), 11.0)]
-    assert [r[0] for r in pt.tape_rows(bars, date(2026, 11, 2))] == [date(2026, 10, 29), date(2026, 10, 30)]
+    assert [r[0] for r in pt.tape_rows(bars, date(2026, 11, 2), "X")] == [date(2026, 10, 29), date(2026, 10, 30)]
 
 
 @pytest.mark.unit
@@ -119,11 +119,11 @@ def test_an_unavailable_tape_leaves_the_evaluator_to_its_own_checks(tmp_path, ca
 
 @pytest.mark.unit
 @pytest.mark.parametrize(("as_of", "available"), [
-    (date(2026, 11, 3), True),    # Tue: newest 11-02 (Mon) is the previous weekday
+    (date(2026, 11, 3), True),    # Tue: newest 11-02 (Mon) is the previous session
     (date(2026, 11, 4), False),   # Wed: Tuesday 11-03 missing for the ticker (and maybe its whole market)
-    (date(2026, 11, 9), False),   # next Mon: Fri 11-06 missing — a holiday too costs the tape
+    (date(2026, 11, 9), False),   # next Mon: Fri 11-06 missing
 ])
-def test_the_tape_must_reach_the_previous_weekday(as_of, available):
+def test_the_tape_must_reach_the_previous_session(as_of, available):
     text = pt.render_tape("INTC", as_of, fetch=lambda t: BARS[:-1])  # through 11-02
     assert (text != pt.UNAVAILABLE) is available
 
@@ -131,9 +131,40 @@ def test_the_tape_must_reach_the_previous_weekday(as_of, available):
 @pytest.mark.unit
 def test_weekends_are_not_missing_sessions():
     friday = [(date(2026, 10, d), 100.0 + d) for d in (28, 29, 30)]
-    assert pt.previous_weekday(date(2026, 11, 2)) == date(2026, 10, 30)
+    assert pt.previous_session(date(2026, 11, 2), "INTC") == date(2026, 10, 30)
+    assert pt.previous_session(date(2026, 11, 2), "600256.SS") == date(2026, 10, 30)
     assert pt.render_tape("INTC", date(2026, 11, 2), fetch=lambda t: friday) != pt.UNAVAILABLE  # Monday's brief
     assert pt.render_tape("INTC", date(2026, 11, 1), fetch=lambda t: friday) != pt.UNAVAILABLE  # a Sunday as_of
+
+
+def _around_thanksgiving(*skip):
+    """Closes 100, 101, … over the weekdays 11-20..11-27, without ``skip``."""
+    days = [date(2026, 11, d) for d in (20, 23, 24, 25, 26, 27)]
+    return [(d, 100.0 + i) for i, d in enumerate(days) if d not in skip]
+
+
+@pytest.mark.unit
+def test_a_nyse_holiday_is_not_a_missing_session():
+    """11-27 and 12-28 follow a holiday: until 2026-12-25 neither had a tape."""
+    holiday = date(2026, 11, 26)
+    friday = pt.render_tape("INTC", date(2026, 11, 27), fetch=lambda t: _around_thanksgiving(holiday))
+    assert "| 2026-11-25 | 103.00 | +0.98% |" in friday
+    # The session after the holiday carries its change: no session lies between.
+    monday = pt.render_tape("INTC", date(2026, 11, 30), fetch=lambda t: _around_thanksgiving(holiday))
+    assert "| 2026-11-27 | 105.00 | +1.94% |" in monday
+    # A session missing next to the holiday is still missing.
+    short = _around_thanksgiving(holiday, date(2026, 11, 25))
+    assert pt.render_tape("INTC", date(2026, 11, 27), fetch=lambda t: short) == pt.UNAVAILABLE
+
+
+@pytest.mark.unit
+def test_cn_and_hk_tapes_keep_the_weekday_rule():
+    """Their exchanges trade on US holidays and close on days no rule gives."""
+    bars = _around_thanksgiving(date(2026, 11, 26))
+    for ticker in ("600256.SS", "000001.SZ", "0700.HK"):
+        assert pt.previous_session(date(2026, 11, 27), ticker) == date(2026, 11, 26)
+        assert pt.render_tape(ticker, date(2026, 11, 27), fetch=lambda t: bars) == pt.UNAVAILABLE
+        assert "| 2026-11-27 | 105.00 | — |" in pt.render_tape(ticker, date(2026, 11, 30), fetch=lambda t: bars)
 
 
 @pytest.mark.unit

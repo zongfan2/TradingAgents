@@ -102,10 +102,11 @@ What the fire times look like on this host (US Eastern —
 - watchdog: every 3600 s.
 
 Each fire runs `pipeline.orchestrator slot`, which only proceeds within
-slot_time ± 15 min **in the session timezone**, on session-local weekdays;
+slot_time ± 15 min **in the session timezone**, on session-local weekdays
+that are no NYSE holiday for us (specs/orchestrator.md "US market holidays");
 any other fire exits 0. **Slot dates are session-local**: the cn slot that
 fires Sunday evening host-time runs Monday's cn slot. The hourly watchdog
-notifies (once per session/day) if a weekday slot has not started by
+notifies (once per session/day) if a trading day's slot has not started by
 slot_time + 1 h. Changing `TRADINGAGENTS_SLOT_TIME_CN/US` requires re-running
 the installer — plists and gate are both generated from config.
 
@@ -427,7 +428,7 @@ ticker still gets a full run at least weekly. A HOLD given while the position
 state was `UNKNOWN` (ledger `position_unknown`) never counts, so the slot after
 a missing or stale positions snapshot runs those names. Unknown price data (a
 yfinance failure, a stale tape, a gap, a split) runs the ticker, so a
-data outage or a holiday raises core run volume. A session outside
+data outage raises core run volume. A session outside
 `TRADINGAGENTS_CORE_ANALYSIS_SESSIONS` also collects and evaluates no core
 briefs (R8). The Claude CLI steps (collection, evaluation) bill the same
 Anthropic key and count toward the same monthly budget; once it is spent
@@ -669,8 +670,9 @@ tasks needs an elevated Windows shell):
 
 ## 8. Troubleshooting
 
-**Missed slot.** The watchdog notifies once per session/day when a weekday
-slot hasn't started by slot_time + 1 h; check
+**Missed slot.** The watchdog notifies once per session/day when a trading
+day's slot hasn't started by slot_time + 1 h (no us slot runs on a NYSE
+holiday, and none is expected); check
 `~/.tradingagents/launchd.<session>.err.log` and `orchestrator.log`. A held
 slot lock (`~/.tradingagents/locks/<session>-<date>.lock`) makes double fires
 exit 0 — normal; locks older than 12 h are auto-broken with a warning. To
@@ -706,8 +708,8 @@ causes: check that ticker's `error` in
 **BUY plans invalid with `reference data unusable`.** The plan check found no
 price series it can trust (specs/ohlcv-fallback.md "Plan validator"); the
 runner's log names the reason per ticker. On the first US session after a
-market holiday this is expected for every ticker: the check has no exchange
-calendar, so it cannot tell the holiday from a missing session.
+one-off market closure (a day of mourning, a storm) this is expected for every
+ticker: the calendar knows only the NYSE's regular holidays.
 
 **Component failure ≠ slot failure.** Every component failure/timeout is
 recorded in the status file and the slot continues, degrading per D12:
@@ -757,7 +759,7 @@ ticker collector likewise, `--tickers CSV` for a subset). Same-day rewrites
 archive the displaced revision (`archive/<name>.<generated_at>`), so ledger
 hashes keep resolving.
 
-**Timezone notes.** Slot dates and weekday gates resolve in the **session**
+**Timezone notes.** Slot dates and trading-day gates resolve in the **session**
 timezone, never host time: the cn slot for Monday fires Sunday evening
 host-local, and its files are dated Monday. The us watchdog deadline is
 09:30 America/New_York. When backfilling, `--date` means the session-local

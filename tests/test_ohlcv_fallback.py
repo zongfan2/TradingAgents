@@ -708,9 +708,8 @@ def test_a_hole_between_priced_rows_changes_nothing_for_the_graph(mu):
 
 
 @pytest.mark.unit
-def test_one_omitted_us_weekday_fails_without_asking_the_fallback(mu):
-    """A holiday or a missing session: without a calendar, the same thing.
-    The graph's own rule (two weekdays) is unchanged."""
+def test_one_omitted_us_session_fails_without_asking_the_fallback(mu):
+    """The graph's own rule (two weekdays) is unchanged."""
     mu["fallback"], mu["yahoo"] = "alpaca", _rising(DAYS[:-1])
     assert su.load_ohlcv_with_source("MU", RUN_DAY.isoformat())[1] == "yahoo"
     assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=PRE_MARKET) == (None, None)
@@ -718,7 +717,7 @@ def test_one_omitted_us_weekday_fails_without_asking_the_fallback(mu):
 
 
 @pytest.mark.unit
-def test_fallback_bars_must_reach_the_last_finished_weekday_too(mu):
+def test_fallback_bars_must_reach_the_last_finished_session_too(mu):
     mu["fallback"], mu["yahoo"] = "alpaca", _rising(DAYS[:-2])
     mu["alpaca"] = lambda: _yahoo(_rising(DAYS[:-1], first=200.0)).reset_index()  # newer, still one short
     assert ar.default_ohlcv_fetcher("MU", RUN_DAY, now=PRE_MARKET) == (None, None)
@@ -736,16 +735,26 @@ def test_a_weekend_rolls_back_to_friday(mu, run_day, newest, expected):
 
 
 @pytest.mark.unit
-def test_the_session_after_a_us_holiday_has_no_price_reference(mu):
-    """The documented cost: Thanksgiving (2026-11-26) reads as a missing bar."""
-    mu["yahoo"] = _rising([day.strftime("%Y-%m-%d") for day in pd.bdate_range(end="2026-11-25", periods=20)])
-    now = datetime(2026, 11, 27, 11, 0, tzinfo=timezone.utc)
-    assert ar.default_ohlcv_fetcher("MU", date(2026, 11, 27), now=now) == (None, None)
+@pytest.mark.parametrize(("newest", "run_day"), [
+    ("2026-11-25", date(2026, 11, 27)),  # Thanksgiving between them
+    ("2026-12-24", date(2026, 12, 28)),  # Christmas (a Friday) and a weekend
+])
+def test_the_session_after_a_us_holiday_has_a_price_reference(mu, newest, run_day):
+    """Until 2026-12-25 the holiday read as a missing bar and every BUY plan
+    of that slot was invalid. A session missing before it still is."""
+    days = [day.strftime("%Y-%m-%d") for day in pd.bdate_range(end=newest, periods=20)]
+    now = datetime(run_day.year, run_day.month, run_day.day, 11, 0, tzinfo=timezone.utc)
+    mu["yahoo"] = _rising(days)
+    assert ar.default_ohlcv_fetcher("MU", run_day, now=now) == (119.0, 1.0)
+    mu["yahoo"] = _rising(days[:-1])
+    for path in mu["dir"].glob("*.csv"):
+        path.unlink()  # the day file of the first read
+    assert ar.default_ohlcv_fetcher("MU", run_day, now=now) == (None, None)
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("ticker", ["0700.HK", "600519.SS", "000001.SZ"])
-def test_cn_and_hk_are_exempt_from_the_weekday_rule_only(mu, ticker):
+def test_cn_and_hk_are_exempt_from_the_newest_session_rule_only(mu, ticker):
     mu["yahoo"] = _rising(DAYS[:-4])  # these markets close for whole weeks
     assert ar.default_ohlcv_fetcher(ticker, RUN_DAY, now=PRE_MARKET) == (115.0, 1.0)
     assert ar.default_ohlcv_fetcher("AMD", RUN_DAY, now=PRE_MARKET) == (None, None)

@@ -57,6 +57,7 @@ from pipeline.common import (
     LOG_FIELD_SEPARATOR,
     SESSIONS,
     atomic_write,
+    closed_day,
     locked_append,
     position_snapshot_stale,
     session_date,
@@ -633,8 +634,8 @@ def post_catalyst_due(
     catalyst window that ended before the slot — today's brief's, or one
     recorded by the brief an earlier catalyst row served (``window_end_of``;
     a brief written after the event may name the next event or ``none``) —
-    ended within ``post_catalyst_sessions`` weekdays (the slot day counted,
-    holidays too)."""
+    ended within ``post_catalyst_sessions`` of the session's slot days (this
+    one counted; a NYSE holiday has no us slot and is not counted)."""
     limit = settings.post_catalyst_sessions
     if limit <= 0 or info.brief_date != slot_date:
         return None
@@ -661,7 +662,7 @@ def post_catalyst_due(
     if not past:
         return None
     ended = max(past)
-    since = _weekdays_between(ended, slot_date) + 1
+    since = _slot_days_between(session, ended, slot_date) + 1
     return (since, ended) if since <= limit else None
 
 
@@ -1042,12 +1043,12 @@ def load_positions(ledger_dir: str | Path) -> PositionsSnapshot | None:
         return None
 
 
-def _weekdays_between(start: date, end: date) -> int:
-    """Weekdays strictly between two dates (both exclusive)."""
+def _slot_days_between(session: str, start: date, end: date) -> int:
+    """The session's slot days (:func:`closed_day`) strictly between two dates."""
     return sum(
         1
         for offset in range(1, max(0, (end - start).days))
-        if (start + timedelta(days=offset)).weekday() < 5
+        if closed_day(session, start + timedelta(days=offset)) is None
     )
 
 
@@ -1099,12 +1100,12 @@ def price_move_since(ticker: str, since: date, slot_date: date) -> tuple[float, 
     """``(largest |session change| %, |total change| %)`` over the sessions
     on or after ``since`` (the HOLD was decided before that day's open) and
     before ``slot_date``; None when the move is unknown — no data, a tape
-    behind the last weekday, no session before ``since``, or a gap (a
+    behind the last session, no session before ``since``, or a gap (a
     missing or unusable close) among them."""
     from pipeline import price_tape
 
-    rows = price_tape.tape_rows(price_tape.fetch_daily_closes(ticker), slot_date, sessions=_MOVE_SESSIONS)
-    if not rows or rows[-1][0] < price_tape.previous_weekday(slot_date):
+    rows = price_tape.tape_rows(price_tape.fetch_daily_closes(ticker), slot_date, ticker, sessions=_MOVE_SESSIONS)
+    if not rows or rows[-1][0] < price_tape.previous_session(slot_date, ticker):
         return None
     base = [r for r in rows if r[0] < since]
     after = [r for r in rows if r[0] >= since]
@@ -1199,7 +1200,7 @@ def select_core_runs(
             run.append(ticker)
             continue
         last = date.fromisoformat(row["date"])
-        age = _weekdays_between(last, slot_date) + 1  # trading days since, slot day included
+        age = _slot_days_between(session, last, slot_date) + 1  # trading days since, slot day included
         info = inspect_ticker(ticker)
         score = info.catalyst_score
         # Only a present, eval-vouched brief of the slot day can show that

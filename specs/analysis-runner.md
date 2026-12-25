@@ -46,8 +46,8 @@ Per session slot, from the day's pool file:
     the slot — named by today's brief, or by the brief one of those earlier
     rows served (`inputs.ticker_brief.path`: a brief written after the event
     may name the next event or `none` instead) — is within
-    `post_catalyst_sessions` weekdays of the slot (the slot day counted, a
-    weekday holiday too — a holiday week ends early).
+    `post_catalyst_sessions` slot days of the slot (the slot day counted; a
+    NYSE holiday has no us slot and is not, orchestrator.md).
 
   It is a `catalyst` job (no new ledger trigger value) flagged
   `post-catalyst`, brief arm only — never paired (a macro `fail` slot runs
@@ -129,7 +129,7 @@ a re-collected brief with a stale predecessor eval — is `missing`.
    the analyst was served (ohlcv-fallback.md "Plan validator"). Unusable data
    fails the plan: a
    listed bar without usable prices, or a US series short of the last
-   finished weekday, a market holiday included.
+   finished session.
 3. `plan_valid: false` ⇒ decision recorded as directional opinion; report
    flagged; never executed. HOLD ⇒ trivially valid, no levels.
 

@@ -49,9 +49,9 @@ the source can differ from the one the analyst was served);
 **ATR14** = 14-period average true range on the finished daily bars of that
 same read. When either cannot be established a BUY plan is invalid: fewer than 15
 finished bars exist, a listed bar among those 15 lacks a usable Open, High, Low
-or Close, or the newest bar is not the latest finished weekday's. No exchange
-calendar is consulted, so a US market holiday fails that last rule as a missing
-session does. CN/HK symbols are exempt from it (week-long closures): their
+or Close, or the newest bar is not the latest finished regular NYSE session's
+(a one-off closure fails that last rule as a missing session does). CN/HK
+symbols are exempt from it (week-long closures): their
 newest bar may be up to 10 calendar days old (specs/ohlcv-fallback.md "Plan
 validator").
 
