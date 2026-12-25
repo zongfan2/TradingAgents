@@ -936,14 +936,16 @@ _GRAPH_CONFIG_KEYS = (
     "anthropic_quick_effort",
     "deepseek_quick_thinking",
     "anthropic_max_tokens",
+    "skip_flat_hold",
 )
 
 
-#: Keys added after the digest format settled: an unset value is left out,
-#: so profiles that never set them keep their digest (ladder L2).
+#: Keys added after the digest format settled: an unset (or off) value is left
+#: out, so profiles that never set them keep their digest (ladder L2).
 _DIGEST_OMIT_WHEN_UNSET = frozenset({
     "openai_deep_reasoning_effort", "openai_quick_reasoning_effort",
     "anthropic_max_tokens",  # llm-cost R15: changes what the models write
+    "skip_flat_hold",  # llm-cost R16: changes who decides
 })
 
 
@@ -977,7 +979,8 @@ def effective_analysis_config(env_overrides: Mapping[str, str] | None = None) ->
         "graph": {
             key: graph_config.get(key)
             for key in _GRAPH_CONFIG_KEYS
-            if key not in _DIGEST_OMIT_WHEN_UNSET or graph_config.get(key) is not None
+            if key not in _DIGEST_OMIT_WHEN_UNSET
+            or not (graph_config.get(key) is None or graph_config.get(key) is False)
         },
         "prompt_templates": {
             "trader.trade_plan_instructions": sha256_text(TRADE_PLAN_INSTRUCTIONS),
@@ -1944,10 +1947,15 @@ def _run_job_impl(
         position_unknown_hold = False
         error = None
         pm_rating: str | None = None
+        rm_rating: str | None = None
+        pm_skipped = False
         if result.returncode == 0 and isinstance(result.payload, dict):
             payload = result.payload
             raw_rating = payload.get("pm_rating")
             pm_rating = raw_rating if isinstance(raw_rating, str) else None
+            raw_rating = payload.get("rm_rating")
+            rm_rating = raw_rating if isinstance(raw_rating, str) else None
+            pm_skipped = payload.get("pm_skipped") is True
             raw_decision = payload.get("decision")
             decision = raw_decision if raw_decision in ("BUY", "SELL", "HOLD") else "HOLD"
             repair_used = bool(payload.get("repair_used"))
@@ -2085,6 +2093,8 @@ def _run_job_impl(
             "plan_valid": line_plan_valid,
             "violations": violations or None,
             "pm_rating": pm_rating,
+            "pm_skipped": pm_skipped,
+            "rm_rating": rm_rating,
             "repair_used": repair_used,
             "profile": profile.name if profile is not None else None,
             "cost_usd": usage_line["cost_usd"] if usage_line else None,
@@ -2348,7 +2358,10 @@ def _emit_decide_funnel(events: FunnelEvents, line: dict) -> None:
     elif not line.get("plan_valid"):
         reason = "plan invalid: " + "; ".join(line.get("violations") or ["?"])
     else:
-        reason = f"{decision}" + (f" (PM: {line['pm_rating']})" if line.get("pm_rating") else "")
+        views = [f"{who}: {line[key]}" for who, key in (("PM", "pm_rating"), ("RM", "rm_rating")) if line.get(key)]
+        if line.get("pm_skipped"):
+            views.append("nothing held, Trader HOLD: PM not run")
+        reason = decision + (f" ({'; '.join(views)})" if views else "")
     actionable = decision in ("BUY", "SELL") and bool(line.get("plan_valid"))
     events.emit(
         "decide", line.get("ticker"), "passed" if actionable else "excluded", decision, reason,
@@ -2356,6 +2369,8 @@ def _emit_decide_funnel(events: FunnelEvents, line: dict) -> None:
         run_id=line.get("run_id"),
         pair_id=line.get("pair_id"),
         pm_rating=line.get("pm_rating"),
+        pm_skipped=line.get("pm_skipped"),
+        rm_rating=line.get("rm_rating"),
         plan_valid=line.get("plan_valid"),
         violations=line.get("violations"),
         error=line.get("error"),

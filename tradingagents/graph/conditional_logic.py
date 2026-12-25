@@ -1,6 +1,8 @@
 # TradingAgents/graph/conditional_logic.py
 
 from tradingagents.agents.utils.agent_states import AgentState
+from tradingagents.agents.utils.flat_hold import FLAT_HOLD, ends_at_trader
+from tradingagents.dataflows.config import get_config
 
 
 class ConditionalLogic:
@@ -59,6 +61,13 @@ class ConditionalLogic:
         if state["investment_debate_state"]["current_response"].startswith("Bull"):
             return "Bear Researcher"
         return "Bull Researcher"
+
+    def should_start_risk_analysis(self, state: AgentState) -> str:
+        """After the Trader: the risk debate, or the end of a run that
+        proposes to stay out of a name that is not held."""
+        if ends_at_trader(get_config(), state["trader_investment_plan"]):
+            return FLAT_HOLD
+        return "Aggressive Analyst"
 
     def should_continue_risk_analysis(self, state: AgentState) -> str:
         """Determine if risk analysis should continue."""

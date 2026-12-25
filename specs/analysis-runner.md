@@ -157,6 +157,9 @@ described. Every US run now states one of three states, read from
 - The Portfolio Manager approves the Trader's proposed action (a rating in
   the same direction) or declines it (Hold); it does not substitute an order
   of its own.
+- With `TRADINGAGENTS_SKIP_FLAT_HOLD` on, a `FLAT` run whose Trader proposes
+  HOLD ends there: no risk debate and no Portfolio Manager, since no order
+  could follow (specs/llm-cost.md R16).
 - `UNKNOWN` is also enforced, not only asked for: `pipeline.run_one` records
   a BUY/SELL result as `HOLD`, keeps the raw `pm_rating` and the Trader's
   plan, and the run line (and its funnel event) carries the flag

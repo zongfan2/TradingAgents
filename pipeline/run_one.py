@@ -76,6 +76,9 @@ USAGE_SENTINEL = "TRADINGAGENTS_RUN_ONE_USAGE "
 #: as the LAST such block after its free-text reasoning.
 _FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 
+_RECOMMENDATION_RE = re.compile(
+    r"\bRecommendation\W*(Buy|Overweight|Hold|Underweight|Sell)\b", re.IGNORECASE)
+
 REPAIR_PROMPT = (
     "Your previous trader response was supposed to end with one fenced ```json "
     "code block containing a single TradePlan JSON object "
@@ -220,6 +223,13 @@ def normalize_decision(raw: object, plan: dict | None) -> str:
     return "HOLD"
 
 
+def research_rating(plan_text: object) -> str | None:
+    """The Research Manager's five-tier recommendation, from the header line of
+    its plan (``**Recommendation**: X``); None when the plan has none."""
+    match = _RECOMMENDATION_RE.search(str(plan_text or ""))
+    return match.group(1).capitalize() if match else None
+
+
 def position_unknown(position_context: str | None) -> bool:
     """Whether the run was given a position text that establishes no position
     (spec "Position state"). No text at all — a CN/HK ticker or a bare manual
@@ -287,6 +297,11 @@ def run_once(args, graph_factory: GraphFactory, usage: UsageCallback | None = No
         logger.warning("%s: %s recorded as HOLD — position state UNKNOWN", args.ticker, decision)
         decision = "HOLD"
 
+    # Lazy like the graph: tradingagents reads the env apply_run_env sets.
+    from tradingagents.agents.utils.flat_hold import ended_at_trader
+
+    pm_skipped = ended_at_trader(final_state)
+
     report_dir = None
     try:
         report_dir = str(graph.save_reports(final_state, args.ticker))
@@ -301,8 +316,12 @@ def run_once(args, graph_factory: GraphFactory, usage: UsageCallback | None = No
         "decision": decision,
         "position_unknown_hold": position_unknown_hold,
         # The raw PM rating (five-tier) before the BUY/SELL/HOLD projection —
-        # for the decision funnel (spec decision-funnel R1).
-        "pm_rating": " ".join(str(getattr(signal, "value", signal) or "").split())[:40] or None,
+        # for the decision funnel (spec decision-funnel R1). None when the run
+        # ended at the Trader's HOLD with nothing held (llm-cost R16).
+        "pm_rating": None if pm_skipped
+        else " ".join(str(getattr(signal, "value", signal) or "").split())[:40] or None,
+        "pm_skipped": pm_skipped,
+        "rm_rating": research_rating(final_state.get("investment_plan")),
         "plan": plan,
         "plan_error": plan_error,
         "repair_used": repair_used,

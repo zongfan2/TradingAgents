@@ -4,7 +4,7 @@
 2026-10-29), Phase 2 implemented (R6, 2026-10-31); R7/R8 implemented (2026-10-31); R9/R10
 implemented (2026-10-31, R10 off until the Haiku-collection comparison); R11 implemented
 (2026-11-01); R12 implemented (2026-11-13); R13/R14 implemented (2026-11-29); R15 implemented
-(2026-12-21); R5 deferred.
+(2026-12-21); R16 implemented (2026-12-25); R5 deferred.
 User decisions recorded below · Contracts: new `llm_usage.jsonl` line schema (this spec);
 the decision ledger is unchanged (`preset` already names the run's profile).
 Changes upstream agent behavior (DeepSeek thinking, prompt order) — this
@@ -413,6 +413,44 @@ Cost: Haiku output is $0.50 / M; longer reports also lengthen the
 downstream prompts (Opus PM ≈ 20 K input tokens). Expected well under
 $0.05 per run; measured from the ledger after the first week.
 
+### R16 — End a run at the Trader's HOLD when nothing is held (2026-12-25)
+
+With no shares there is nothing to sell, and an entry needs the Trader's own
+BUY plan next to the decision (execution-adapter's candidate filter). So once
+the Trader proposes HOLD on a name that is not held, the three risk debaters
+and the Portfolio Manager cannot change what is traded: of the 560 US runs
+with a Trader HOLD since 2026-08-24, none has an order row. They are the
+expensive part. In the 29 brief-arm US runs of 12-17..12-25, all flat and all
+Trader HOLD, the Portfolio Manager rated Hold 29 times and cost $3.13 of
+$4.71; the Research Manager, on the same names, said Overweight 4 times,
+Underweight 8 and Hold 17. User decision 2026-12-25.
+
+- Config `skip_flat_hold` (env `TRADINGAGENTS_SKIP_FLAT_HOLD`, boolean),
+  default off: upstream's chain. It acts only in the runner's TradePlan mode,
+  when the position state given to the agents is `FLAT`
+  (specs/analysis-runner.md "Position state") and the Trader says HOLD
+  wherever it states an action: at least one `FINAL TRANSACTION PROPOSAL`
+  line and one fenced JSON block, all of them HOLD. Everything else runs the
+  full chain — a held or `UNKNOWN` position, a CN/HK run (no position block),
+  a BUY or SELL, a missing, unparseable or contradictory statement.
+- After the Trader the graph then goes to a node without a model call
+  (`tradingagents/agents/utils/flat_hold.py`). It writes the final decision:
+  `**Rating**: Hold`, a sentence that neither the debate nor the Portfolio
+  Manager ran, the Research Manager's plan and the Trader's reasoning — the
+  memory log keeps it, and its later reflection needs a thesis. The
+  risk-debate histories stay empty.
+- The decision (`HOLD`), the Trader's plan, its validation and the ledger row
+  are what they were; no gate or order rule changes.
+- Recorded: the child's payload, the run line and the `decide` event carry
+  `pm_skipped`, a null `pm_rating` when it is true (no rating that no manager
+  gave) and, for **every** run, `rm_rating`: the Research Manager's five-tier
+  recommendation, null when its plan names none. The research digest and the
+  daily review show the Research Manager's view where the PM's is absent.
+- It changes who decides, so it is in the analysis config digest while on and
+  left out while off (every digest stays as it was).
+- What is given up: a second opinion on staying out. Turn it off with
+  `TRADINGAGENTS_SKIP_FLAT_HOLD=false`; the next slot runs the full chain.
+
 ## Prior art (specs/README.md rule 6)
 
 - **LiteLLM** — https://github.com/BerriAI/litellm @ `8d441ebc151c`, license
@@ -485,3 +523,9 @@ and inputs change; new ledger; scheduling of runs).
    its model's `truncated` column, the run line and the slot summary; the
    analysis component is `warn` and the end-of-slot summary names the
    count; a clean or pre-R15 summary stays `ok` and silent.
+12. R16: with the switch on, a run whose position state is `FLAT` and whose
+   Trader says HOLD in every statement makes no risk-debate or Portfolio
+   Manager call and records decision `HOLD`, `pm_skipped`, no PM rating and
+   the Research Manager's; any other position state, action or an unclear
+   reply runs the full chain; with the switch off nothing changes, the config
+   digest included.

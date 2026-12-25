@@ -1899,16 +1899,16 @@ def test_main_emits_per_run_lines_and_final_summary(tmp_path, monkeypatch, capsy
 
 
 class RatedChild(FakeChild):
-    """FakeChild whose payload also carries the raw PM rating."""
+    """FakeChild whose payload also carries the raw PM rating (and ``extra``)."""
 
-    def __init__(self, ratings, **kwargs):
+    def __init__(self, ratings, extra=None, **kwargs):
         super().__init__(**kwargs)
-        self.ratings = ratings
+        self.ratings, self.extra = ratings, extra or {}
 
     def __call__(self, spec, timeout):
         result = super().__call__(spec, timeout)
         if result.payload is not None:
-            result.payload["pm_rating"] = self.ratings.get(spec.ticker)
+            result.payload.update(pm_rating=self.ratings.get(spec.ticker), **self.extra.get(spec.ticker, {}))
         return result
 
 
@@ -1961,6 +1961,29 @@ def test_trigger_and_decide_events_cover_every_ticker(tmp_path):
     assert decide["HLD"]["reason"] == "HOLD (PM: Underweight)"
     assert decide["AAA"]["details"]["pm_rating"] == "Overweight"
     assert decide["AAA"]["details"]["run_id"] == "2026-08-07-us-AAA-brief-1"
+
+
+@pytest.mark.unit
+def test_the_run_line_and_the_event_say_when_no_portfolio_manager_ran(tmp_path):
+    """llm-cost R16; a payload from before it reads as a full run."""
+    from pipeline.funnel_events import FunnelEvents
+
+    config = make_config(tmp_path)
+    write_pool(config, "us", SLOT, core=("AAA", "BBB", "OLD"))
+    child = RatedChild(
+        {"BBB": "Hold", "OLD": "Hold"}, plans=dict.fromkeys(("AAA", "BBB", "OLD")),
+        decisions=dict.fromkeys(("AAA", "BBB", "OLD"), "HOLD"),
+        extra={"AAA": {"pm_skipped": True, "rm_rating": "Underweight"},
+               "BBB": {"pm_skipped": False, "rm_rating": "Overweight"}})
+    events = FunnelEvents(config.state_dir, "us", SLOT, "analysis_runner")
+    _outcome, emitted = run(config, make_resolvers(), child, funnel=events)
+    lines = {line["ticker"]: (line["pm_rating"], line["pm_skipped"], line["rm_rating"]) for line in emitted}
+    assert lines == {"AAA": (None, True, "Underweight"), "BBB": ("Hold", False, "Overweight"), "OLD": ("Hold", False, None)}
+    decide = funnel_by(events, "decide")
+    assert decide["AAA"]["reason"] == "HOLD (RM: Underweight; nothing held, Trader HOLD: PM not run)"
+    assert decide["BBB"]["reason"] == "HOLD (PM: Hold; RM: Overweight)"
+    details = decide["AAA"]["details"]
+    assert (details.get("pm_rating"), details["pm_skipped"], details["rm_rating"]) == (None, True, "Underweight")
 
 
 @pytest.mark.unit

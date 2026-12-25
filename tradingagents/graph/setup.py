@@ -21,6 +21,7 @@ from tradingagents.agents import (
     create_trader,
 )
 from tradingagents.agents.utils.agent_states import AgentState
+from tradingagents.agents.utils.flat_hold import FLAT_HOLD, create_flat_hold
 
 from .analyst_execution import build_analyst_execution_plan
 from .conditional_logic import ConditionalLogic
@@ -39,6 +40,10 @@ RISK_ANALYSIS_PATH_MAP = {
     "Conservative Analyst": "Conservative Analyst",
     "Neutral Analyst": "Neutral Analyst",
     "Portfolio Manager": "Portfolio Manager",
+}
+TRADER_PATH_MAP = {
+    "Aggressive Analyst": "Aggressive Analyst",
+    FLAT_HOLD: FLAT_HOLD,
 }
 
 
@@ -112,6 +117,7 @@ class GraphSetup:
         workflow.add_node("Bear Researcher", bear_researcher_node)
         workflow.add_node("Research Manager", research_manager_node)
         workflow.add_node("Trader", trader_node)
+        workflow.add_node(FLAT_HOLD, create_flat_hold())
         workflow.add_node("Aggressive Analyst", aggressive_analyst)
         workflow.add_node("Neutral Analyst", neutral_analyst)
         workflow.add_node("Conservative Analyst", conservative_analyst)
@@ -149,7 +155,9 @@ class GraphSetup:
                 DEBATE_PATH_MAP,
             )
         workflow.add_edge("Research Manager", "Trader")
-        workflow.add_edge("Trader", "Aggressive Analyst")
+        workflow.add_conditional_edges(
+            "Trader", self.conditional_logic.should_start_risk_analysis, TRADER_PATH_MAP
+        )
         # All three risk edges share the complete RISK_ANALYSIS_PATH_MAP (#1088).
         for risk_node in ("Aggressive Analyst", "Conservative Analyst", "Neutral Analyst"):
             workflow.add_conditional_edges(
@@ -159,5 +167,6 @@ class GraphSetup:
             )
 
         workflow.add_edge("Portfolio Manager", END)
+        workflow.add_edge(FLAT_HOLD, END)
 
         return workflow

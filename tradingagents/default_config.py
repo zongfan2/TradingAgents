@@ -48,6 +48,9 @@ _ENV_OVERRIDES = {
     # DeepSeek V4 thinks by default (effort high); "disabled" turns it off
     # for the quick role only (specs/llm-cost.md R4).
     "TRADINGAGENTS_DEEPSEEK_QUICK_THINKING": "deepseek_quick_thinking",
+    # End a pipeline run at the Trader's HOLD when nothing is held: no risk
+    # debate, no Portfolio Manager (specs/llm-cost.md R16). Off by default.
+    "TRADINGAGENTS_SKIP_FLAT_HOLD": "skip_flat_hold",
     # Opt-in source for an incomplete Yahoo OHLCV frame (specs/ohlcv-fallback.md).
     "TRADINGAGENTS_OHLCV_FALLBACK": "ohlcv_fallback",
     # JSON-lines file each fallback decision is appended to; unset = no log.
@@ -166,6 +169,9 @@ DEFAULT_CONFIG = _apply_env_overrides({
     # Debate and discussion settings
     "max_debate_rounds": 1,
     "max_risk_discuss_rounds": 1,
+    # True ends a TradePlan-mode run at the Trader's HOLD when the runner's
+    # position snapshot says nothing is held (specs/llm-cost.md R16).
+    "skip_flat_hold": False,
     "max_recur_limit": 100,
     # News / data fetching parameters
     # Increase for longer lookback strategies or to broaden macro coverage;

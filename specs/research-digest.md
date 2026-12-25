@@ -173,7 +173,9 @@ line) was hard to read: the user asked why a name with no position was
     decision whose execute stage holds only the feeds arm's outcome reads
     `下单结果待核实` (the brief arm's outcome is unknown). A brief-arm run whose ticker or macro evaluation failed adds
     `；简报未采用（评估 fail）` (the brief was withheld). PM ratings in words: Buy 强烈看多 · Overweight 看多 ·
-    Hold 中性 · Underweight 看淡 · Sell 看空. An analysis error reads
+    Hold 中性 · Underweight 看淡 · Sell 看空. A run that ended at the Trader's
+    HOLD with nothing held had no PM (specs/llm-cost.md R16): it reads
+    `不买（研究经理 看淡，交易员不进场；无持仓，不做空）`. An analysis error reads
     `分析出错` and **never** carries the error text (API error bodies).
   - **被拦下**: trigger code `eval-fail` — the brief failed evaluation and
     was not analysed.

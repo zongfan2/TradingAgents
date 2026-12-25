@@ -998,7 +998,8 @@ def _names(config: PipelineConfig, session: str, day: date) -> list[dict]:
                 # a decision made on an older brief (served stale, contract gap = 1)
                 "brief_used": (used.split("/")[-1].removesuffix(".md")
                                if used and day.isoformat() not in used else None),
-                "decision": (decide or {}).get("code"), "pm_rating": details.get("pm_rating"),
+                "decision": (decide or {}).get("code"), "rm_rating": details.get("rm_rating"),
+                "pm_rating": details.get("pm_rating"),
                 "arm": details.get("arm"), "final": t.final if t is not None else entry.get("final"),
                 "execute": (t.execute or {}).get("code") if t is not None and isinstance(t.execute, dict) else None,
             })
@@ -1042,11 +1043,12 @@ def _scoreboard(config: PipelineConfig, day: date, prices: dict) -> dict:
     snapshot: the excess return after each decision over HORIZONS sessions
     (from the close before the pre-market decision, so the first includes
     the overnight gap before the 09:45 execution), by decision, brief impact
-    word and PM rating. A horizon not yet closed is left out of its bucket
-    (:func:`history_prices` hands over no bar after the reviewed day).
+    word, Research Manager rating and PM rating. A horizon not yet closed is
+    left out of its bucket (:func:`history_prices` hands over no bar after
+    the reviewed day).
     Each bucket has its mean, median, trimmed mean (SCOREBOARD_TRIM_SHARE)
     and distinct tickers next to its count (see :func:`bucket_stats`)."""
-    kinds = ("decision", "impact", "pm_rating")
+    kinds = ("decision", "impact", "rm_rating", "pm_rating")
     buckets = {h: {kind: defaultdict(list) for kind in kinds} for h in HORIZONS}
     d, seen = day, 0
     while seen < SCOREBOARD_SESSIONS and (day - d).days < 60:
@@ -1104,9 +1106,9 @@ def _decide_details(config: PipelineConfig, day: date) -> list[dict]:
 
 
 def trader_pm_funnel(config: PipelineConfig, day: date) -> dict[str, int] | None:
-    """What the PM and the Trader each said in the day's scheduled US
-    brief-arm decisions, before any gate (specs/daily-review.md R2); None
-    when the ledger cannot be read."""
+    """What the Research Manager, the PM and the Trader each said in the
+    day's scheduled US brief-arm decisions, before any gate
+    (specs/daily-review.md R2); None when the ledger cannot be read."""
     from pipeline.execution_adapter import _latest_attempts, load_decision_records
     from pipeline.run_one import normalize_decision
 
@@ -1118,26 +1120,31 @@ def trader_pm_funnel(config: PipelineConfig, day: date) -> dict[str, int] | None
         and r.decided_at.astimezone(NY).date() <= day])
     brief = [r for r in scheduled if r.arm == "brief"]
     details = _decide_details(config, day)
-    ratings = {str(d.get("run_id")): d.get("pm_rating") for d in details}
+    said = {str(d.get("run_id")): d for d in details}
     known = {r.run_id for r in records}
     counts = dict.fromkeys(("pm_buy", "trader_buy", "both_buy_valid", "mismatch", "plan_invalid", "errors",
-                            "incomplete"), 0)
+                            "incomplete", "pm_skipped"), 0)
+    research = [said[r.run_id].get("rm_rating") for r in brief if r.run_id in said]
     for r in brief:
         if r.decision == "ERROR":
             counts["errors"] += 1
             continue
-        rating = ratings.get(r.run_id)
+        views = said.get(r.run_id) or {}
+        rating = views.get("pm_rating")
         pm = normalize_decision(rating, None) if rating else None
         trader = r.plan.action if r.plan is not None else None
         counts["pm_buy"] += pm == "BUY"
         counts["trader_buy"] += trader == "BUY"
         counts["both_buy_valid"] += pm == trader == "BUY" and r.plan_valid
         counts["plan_invalid"] += not r.plan_valid
-        if pm is None or trader is None:
+        if views.get("pm_skipped") is True:  # nothing held, Trader HOLD: no PM by design (llm-cost R16)
+            counts["pm_skipped"] += 1
+        elif pm is None or trader is None:
             counts["incomplete"] += 1
         else:
             counts["mismatch"] += (pm == "BUY") != (trader == "BUY")
-    return {"n": len(brief), **counts,
+    return {"n": len(brief), "rm_buy": sum(r in ("Buy", "Overweight") for r in research) if any(research) else None,
+            **counts,
             "unlinked": sum(1 for d in details if d.get("arm") == "brief" and str(d.get("run_id")) not in known),
             "feeds_only": len({r.ticker for r in scheduled} - {r.ticker for r in brief})}
 
@@ -1501,7 +1508,8 @@ def rules_text(env=None) -> str:
 
 REVIEW_PROMPT = """你是一个交易研究流水线的复盘员。下面是 {date} 这一天的结构化事实（JSON），
 包括：美股（us）与 A股/港股（cn）每只股票的简报方向（impact: 偏多/偏空/中性/分歧）、催化剂分数、
-评估结论、触发代码、分析结论（decision: BUY/SELL/HOLD/ERROR）与 PM 评级、执行结果、
+评估结论、触发代码、分析结论（decision: BUY/SELL/HOLD/ERROR）、研究经理评级 rm_rating 与 PM 评级 pm_rating
+（空仓且 Trader 建议 HOLD 时，风险辩论和 PM 按设计不运行，pm_rating 为 null，不是遗漏）、执行结果、
 当天涨跌（move_pct）和相对基准的超额（excess_pct；为 null 表示没有读到行情，不是零——
 price_reads 记录行情读取被跳过（skipped，时间预算用完）和失败（failed）的股票数，大于 0 时相关统计不完整，要在总结里说明；
 quote_filled 是 Yahoo 日线尚未更新、用收盘后实时报价补上当天收盘的股票数，属正常情况；
@@ -1526,14 +1534,15 @@ core_analysed 为 false 的市场按配置只做催化剂触发的研究，核�
 brief_used 不为空表示分析用的是那一天的旧简报（当天简报缺失时按合约沿用前一天的）；
 未分析却大幅波动的股票（missed_moves）；宏观判断；分析出错的原因分类（unrecorded 表示出错但没有留下用量记录、原因未知，常见于调用前就被拒，如认证失败）；账户、持仓与成交；
 以及最近 {sessions} 个交易日的滚动统计（scoreboard 里的 horizons：决策后 1d/3d/5d 个交易日相对基准的超额收益，
-按分析结论 decision、简报方向 impact、PM 评级 pm_rating 分组；每组有样本数 n、平均 mean_excess_pct、
+按分析结论 decision、简报方向 impact、研究经理评级 rm_rating（2026-12-28 起才有记录）、PM 评级 pm_rating 分组；每组有样本数 n、平均 mean_excess_pct、
 中位数 median_excess_pct、截尾均值 trimmed_mean_excess_pct（两端各去掉 10% 的样本，不足 10 个时不去）
 和不同股票数 tickers（同一只股票连续多天的样本相互重叠）；尚未走完的区间不计入）。
 
 下面三组数字含义不同，不得混用或互相推算：
 - scoreboard 只衡量方向判断：从决策前一日收盘起算（含隔夜跳空，当时还不能成交），简报组与 feeds 组混在一起，
   不是交易盈亏，不要把它说成胜率或交易收益；
-- trader_pm_funnel 是今天美股定时简报组的决策（n 只，不含手动运行）：pm_buy 为 PM 原始评级看多（Buy 或 Overweight），
+- trader_pm_funnel 是今天美股定时简报组的决策（n 只，不含手动运行）：rm_buy 为研究经理评级看多（Buy 或 Overweight；
+  null 为没有记录），pm_buy 为 PM 原始评级看多（同前），pm_skipped 为空仓且 Trader 建议 HOLD、按设计没有运行 PM 的股票数，
   trader_buy 为 Trader 计划是 BUY，both_buy_valid 为双方都是 BUY 且计划有效（还没经过简报评估、行情和风控闸门，不等于下单），
   mismatch 为只有一方是 BUY，plan_invalid 为计划无效，errors 为分析出错，incomplete 为评级或计划没有记录，
   unlinked 为有决策事件但台账没有对应行，feeds_only 为只跑了 feeds 组的股票数（不计入前面各项）；
@@ -1690,9 +1699,12 @@ def _trade_lines(facts: dict) -> list[str]:
     if "trader_pm_funnel" in facts:
         f = facts["trader_pm_funnel"]
         lines.append("今日 Trader/PM：决策台账没有读到" if f is None else (
-            f"今日 Trader/PM（美股定时简报组 {f['n']} 只）：PM 看多 {f['pm_buy']}｜Trader BUY {f['trader_buy']}"
+            f"今日 Trader/PM（美股定时简报组 {f['n']} 只）："
+            + (f"研究经理看多 {f['rm_buy']}｜" if f["rm_buy"] is not None else "")
+            + f"PM 看多 {f['pm_buy']}｜Trader BUY {f['trader_buy']}"
             f"｜双方 BUY 且计划有效 {f['both_buy_valid']}（未过闸门）｜不一致 {f['mismatch']}"
             f"｜计划无效 {f['plan_invalid']}｜出错 {f['errors']}"
+            + (f"｜空仓且不进场，未跑 PM {f['pm_skipped']}" if f["pm_skipped"] else "")
             + (f"｜记录不全 {f['incomplete'] + f['unlinked']}" if f["incomplete"] + f["unlinked"] else "")
             + (f"；另有仅 feeds 组 {f['feeds_only']} 只" if f["feeds_only"] else "")))
     if "closed_paper" in facts:

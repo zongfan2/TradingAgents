@@ -171,6 +171,26 @@ def test_actions_are_the_adapters_outcome_in_plain_words(code, rating, held, kw,
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(("research", "shown"), [
+    ("Overweight", "不买（研究经理 看多，交易员不进场）"),
+    ("Underweight", "不买（研究经理 看淡，交易员不进场；无持仓，不做空）"),
+    (None, "不买（交易员不进场）"),  # its plan named no rating
+])
+def test_a_run_that_ended_at_the_trader_shows_the_research_manager_s_view(tmp_path, live, monkeypatch, research, shown):
+    """llm-cost R16: no PM ran, so none is quoted."""
+    cfg = config(tmp_path)
+    book(cfg)
+    decide = decided(cfg, "NVDA", "HOLD", None, plan=None, eligible=False)
+    decide["details"].update(pm_skipped=True, rm_rating=research)
+    write_slot(cfg, briefs={"NVDA": ticker_brief("NVDA", 7.0, "mixed — m.")}, tickers=[entry("NVDA", decide=decide)])
+    asked = []
+    monkeypatch.setattr(rd, "summaries", lambda macro, inputs: asked.append(inputs) or (None, {}))
+    assert f"• NVDA 7.0 财报 11-17 → {shown}" in build(cfg).splitlines()
+    assert "Portfolio manager" not in asked[0]["NVDA"] and "The trader proposes no entry" in asked[0]["NVDA"]
+    assert ("Research manager's view" in asked[0]["NVDA"]) is (research is not None)
+
+
+@pytest.mark.unit
 def test_an_order_follows_only_what_the_adapter_would_place(tmp_path, live):
     cfg = config(tmp_path)
     book(cfg, held=["MU"])

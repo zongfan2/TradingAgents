@@ -141,7 +141,8 @@ def test_the_graph_hands_the_cached_model_to_the_tool_calling_analysts_only(monk
     quick, analyst, deep = object(), object(), object()
     keys = ("market", "social", "news", "fundamentals")
     logic = SimpleNamespace(**{f"should_continue_{k}": (lambda state: "x") for k in keys},
-                            should_continue_debate=lambda s: "x", should_continue_risk_analysis=lambda s: "x")
+                            should_continue_debate=lambda s: "x", should_start_risk_analysis=lambda s: "x",
+                            should_continue_risk_analysis=lambda s: "x")
     setup = gs.GraphSetup(quick, deep, tool_nodes={k: (lambda state: state) for k in keys},
                           conditional_logic=logic, analyst_llm=analyst)
     setup.setup_graph()

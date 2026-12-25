@@ -228,7 +228,8 @@ prompt):
 - a rolling scoreboard over the last 20 us sessions with a snapshot: the
   excess return over **1, 3 and 5 sessions** from the close before the
   pre-market decision (so it includes the overnight gap before the 09:45
-  execution), by decision, brief impact word and PM rating; a
+  execution), by decision, brief impact word, Research Manager rating
+  (recorded since 2026-12-25) and PM rating; a
   horizon not yet closed, or whose start or end close is missing, is left out
   (only the two end closes are needed: a missing bar inside the span does not
   change the return between them). Each bucket gives its count `n`, mean,
@@ -251,12 +252,15 @@ prompt):
 - `trader_pm_funnel` (2026-12-17): the day's **scheduled US brief-arm**
   decisions only — ledger rows dated the day, no manual run, none decided
   after the day, the latest attempt per ticker — each linked by `run_id` to
-  its decide event for the raw PM rating. Counts: `n`; `pm_buy` (a rating the
+  its decide event for the raw ratings. Counts: `n`; `rm_buy` (Research
+  Manager Buy or Overweight; null when no run recorded one); `pm_buy` (a rating the
   runner projects to BUY: Buy or Overweight); `trader_buy` (the plan's own
   action); `both_buy_valid` (both, with a valid plan — before any gate, quote
   or risk check); `mismatch` (exactly one side says BUY); `plan_invalid`;
-  `errors`; `incomplete` (no rating or no plan recorded: that side is not
-  counted, nor a mismatch); `unlinked` (a brief decide event without a ledger
+  `errors`; `pm_skipped` (the run ended at the Trader's HOLD with nothing
+  held, specs/llm-cost.md R16: no PM rating by design, which the prompt says,
+  so neither incomplete nor a mismatch); `incomplete` (no rating or no plan
+  recorded: that side is not counted, nor a mismatch); `unlinked` (a brief decide event without a ledger
   row, outside `n`); `feeds_only` (names with only a feeds decision, outside
   every other count). Null when the ledger cannot be read;
 - `closed_paper` (2026-12-17): the paper trades recorded closed by the

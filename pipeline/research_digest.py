@@ -284,13 +284,29 @@ def order_blocker(record: Any | None, settings: Any, records: dict[str, Any] | N
     return non_candidate_reason(record) or blocking_reason(record, settings)
 
 
+def _research_view(details: dict[str, Any]) -> str | None:
+    """For a run that ended at the Trader's HOLD with nothing held (llm-cost
+    R16: no PM), the Research Manager's rating, "" when unread; else None."""
+    return str(details.get("rm_rating") or "") if details.get("pm_skipped") is True else None
+
+
+def _view_text(rating: str | None, research: str | None) -> str | None:
+    """Who holds which view, in words (``research``: :func:`_research_view`)."""
+    if rating:
+        return f"PM {RATING_NAMES.get(str(rating), str(rating))}"
+    if research is None:
+        return None
+    view = f"研究经理 {RATING_NAMES.get(str(research), str(research))}，" if research else ""
+    return f"{view}交易员不进场"
+
+
 def executed_text(code: str | None, rating: str | None, *, final: str | None,
-                  execute: dict[str, Any] | None) -> str:
+                  execute: dict[str, Any] | None, research: str | None = None) -> str:
     """After step 7 the trades book holds today's fills, so no line claims a
     pre-order position: the adapter's own outcome for this name is told
-    (its funnel ``final`` and execute stage)."""
-    view = RATING_NAMES.get(str(rating), str(rating)) if rating else None
-    pm = f"PM {view}" if view else None
+    (its funnel ``final`` and execute stage). ``research``:
+    :func:`_research_view`."""
+    pm = _view_text(rating, research)
     lean = {"BUY": "看多", "SELL": "看空"}.get(str(code))
     if final == "order-live" and lean is None:
         # Placed live earlier; a later run of the day decided otherwise.
@@ -314,7 +330,7 @@ def executed_text(code: str | None, rating: str | None, *, final: str | None,
 
 def action_text(code: str | None, rating: str | None, *, session: str, held: bool | None,
                 blocker: str | None, add_intent: bool, mode: str | None,
-                execution_time: str | None) -> tuple[str, bool | None]:
+                execution_time: str | None, research: str | None = None) -> tuple[str, bool | None]:
     """``(the decision in plain words, whether an order is planned)`` —
     None when that is undetermined (positions unknown: the adapter reads
     live broker state, so an order may still follow).
@@ -323,7 +339,7 @@ def action_text(code: str | None, rating: str | None, *, session: str, held: boo
     "持有"; an unknown position is said to be unknown. Whether a BUY/SELL
     becomes an order is the execution adapter's call (``blocker``), and a
     BUY on a held name is an add-on only with the plan's ``add_intent``
-    (otherwise the adapter maintains)."""
+    (otherwise the adapter maintains). ``research``: :func:`_research_view`."""
     if blocker == "later-attempt" and session != "cn":
         # A newer ledger attempt is the decision step 7 reads; this digest
         # only saw the older one — whatever it decided, the order is open.
@@ -332,8 +348,7 @@ def action_text(code: str | None, rating: str | None, *, session: str, held: boo
         return "下单待核实（有更新的分析记录）", None
     if code == "ERROR":
         return "分析出错", False  # never the error text: it carries API error bodies
-    view = RATING_NAMES.get(str(rating), str(rating)) if rating else None
-    pm = f"PM {view}" if view else None
+    pm = _view_text(rating, research)
     at = f"{execution_time} ET " if execution_time else ""
     when = mode or f"{at}下单"
 
@@ -372,7 +387,7 @@ def action_text(code: str | None, rating: str | None, *, session: str, held: boo
             return "不操作" + paren(pm, "持仓未知"), False
         if held:
             return "继续持有" + paren(pm), False
-        bearish = rating in ("Underweight", "Sell")
+        bearish = (rating or research) in ("Underweight", "Sell")
         return "不买" + paren(pm, "无持仓，不做空" if bearish else None), False
     return "无结论", False
 
@@ -466,8 +481,13 @@ class _Ticker:
             if text:
                 parts.append(f"{title}: {text[:SUMMARY_INPUT_CHARS // 2]}")
         if self.decide is not None:
-            rating = str((self.decide.get("details") or {}).get("pm_rating") or "")
-            parts.append(f"Portfolio manager's view: {RATING_NAMES.get(rating, rating)}")
+            details = self.decide.get("details") or {}
+            if (research := _research_view(details)) is not None:
+                parts.append(f"Research manager's view: {RATING_NAMES.get(research, research)}" if research else "")
+                parts.append("The trader proposes no entry")
+            else:
+                rating = str(details.get("pm_rating") or "")
+                parts.append(f"Portfolio manager's view: {RATING_NAMES.get(rating, rating)}")
             if plan is not None:
                 parts.append(f"conviction {plan.conviction}; invalidation: {plan.invalidation}")
         if self.trigger == "eval-fail":
@@ -1081,7 +1101,8 @@ def build_digest(config: PipelineConfig, session: str, slot_date: date, now: dat
             else:
                 text, ordered = "下单待核实（简报一路的记录缺失）", None
         elif executed:
-            text = executed_text(t.decide.get("code"), details.get("pm_rating"), final=t.final, execute=t.execute)
+            text = executed_text(t.decide.get("code"), details.get("pm_rating"), final=t.final, execute=t.execute,
+                                 research=_research_view(details))
             ordered = False
             if t.final == "order-live":
                 planned.append(f"{t.ticker} 已下单")
@@ -1092,7 +1113,7 @@ def build_digest(config: PipelineConfig, session: str, slot_date: date, now: dat
                 t.decide.get("code"), details.get("pm_rating"), session=session,
                 held=None if held is None else t.ticker in held, blocker=blocker,
                 add_intent=bool(record is not None and record.plan is not None and record.plan.add_intent),
-                mode=mode, execution_time=execution_time)
+                mode=mode, execution_time=execution_time, research=_research_view(details))
         if (record is not None and record.arm == "brief"
                 and (record.ticker_eval_verdict == "fail" or record.macro_eval_verdict == "fail")):
             text += "；简报未采用（评估 fail）"

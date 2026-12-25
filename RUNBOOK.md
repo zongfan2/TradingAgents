@@ -418,6 +418,9 @@ limits" (the console's own spend limit), the runner writes
 the next rung — delete the marker to go back to Claude after topping up or
 raising the console limit (otherwise Claude stays off until the next UTC
 month). `python -m pipeline.llm_budget status` shows the marker's reason.
+`TRADINGAGENTS_SKIP_FLAT_HOLD=true` (R16) ends a run at the Trader's HOLD when
+nothing is held: no risk debate and no Portfolio Manager, about two thirds of
+an analysis's cost; no order could follow such a run either way.
 Run-volume cuts (same spec, R6): `TRADINGAGENTS_CORE_ANALYSIS_SESSIONS=us`
 makes cn slots catalyst-only (core tickers carry funnel code
 `core-session-off`); `TRADINGAGENTS_CORE_SKIP_UNCHANGED=on` skips a core

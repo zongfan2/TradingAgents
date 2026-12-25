@@ -1545,8 +1545,8 @@ def test_the_trader_pm_funnel_counts_the_days_scheduled_brief_decisions(tmp_path
         entry("HHH", decide=stage("ERROR", arm="brief", run_id=None)),  # its ledger append failed
         {"ticker": "JUNK", "stages": {"decide": {"code": "BUY", "details": 1, "events": 3}}}])
     funnel = dr.trader_pm_funnel(cfg, DAY)
-    assert funnel == {"n": 6, "pm_buy": 3, "trader_buy": 3, "both_buy_valid": 1, "mismatch": 2, "plan_invalid": 1,
-                      "errors": 1, "incomplete": 1, "unlinked": 1, "feeds_only": 1}
+    assert funnel == {"n": 6, "rm_buy": None, "pm_buy": 3, "trader_buy": 3, "both_buy_valid": 1, "mismatch": 2,
+                      "plan_invalid": 1, "errors": 1, "incomplete": 1, "pm_skipped": 0, "unlinked": 1, "feeds_only": 1}
     text = dr.render(DAY, {"date": iso, "trader_pm_funnel": funnel}, None)
     assert ("今日 Trader/PM（美股定时简报组 6 只）：PM 看多 3｜Trader BUY 3｜双方 BUY 且计划有效 1（未过闸门）｜不一致 2"
             "｜计划无效 1｜出错 1｜记录不全 2；另有仅 feeds 组 1 只") in text
@@ -1555,6 +1555,35 @@ def test_the_trader_pm_funnel_counts_the_days_scheduled_brief_decisions(tmp_path
     rows[0]["decided_at"] = "2026-11-05T13:00:00Z"  # AAA decided after the day
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
     assert dr.trader_pm_funnel(cfg, DAY)["both_buy_valid"] == 0
+
+
+@pytest.mark.unit
+def test_a_run_that_ended_at_the_trader_is_no_missing_rating(tmp_path):
+    """llm-cost R16: nothing held and a Trader HOLD, so no PM ran by design."""
+    cfg = config(tmp_path)
+    hold = {**BUY_PLAN, "action": "HOLD"}
+
+    def ended(ticker, research):
+        decide = decided(cfg, ticker, "HOLD", None, plan=hold)
+        decide["details"].update(pm_skipped=True, rm_rating=research)
+        return entry(ticker, decide=decide)
+
+    full = decided(cfg, "CCC", "BUY", "Overweight")
+    full["details"].update(pm_skipped=False, rm_rating="Buy")
+    write_slot(cfg, briefs={}, tickers=[ended("AAA", "Overweight"), ended("BBB", "Underweight"),
+                                        entry("CCC", decide=full)])
+    funnel = dr.trader_pm_funnel(cfg, DAY)
+    assert (funnel["n"], funnel["rm_buy"], funnel["pm_buy"], funnel["pm_skipped"]) == (3, 2, 1, 2)
+    assert (funnel["incomplete"], funnel["mismatch"], funnel["both_buy_valid"]) == (0, 0, 1)
+    text = dr.render(DAY, {"date": DAY.isoformat(), "trader_pm_funnel": funnel}, None)
+    assert "（美股定时简报组 3 只）：研究经理看多 2｜PM 看多 1｜" in text and "｜空仓且不进场，未跑 PM 2" in text
+    rows = {row["ticker"]: (row["rm_rating"], row["pm_rating"]) for row in dr._names(cfg, "us", DAY)}
+    assert rows == {"AAA": ("Overweight", None), "BBB": ("Underweight", None), "CCC": ("Buy", "Overweight")}
+    prices = {"SPY": [(DAY - timedelta(days=1), 100.0), (DAY, 100.0)]}
+    prices.update({t: [(DAY - timedelta(days=1), 100.0), (DAY, 100.0 + x)] for t, x in (("AAA", 3), ("BBB", -2), ("CCC", 1))})
+    one = dr._scoreboard(cfg, DAY, prices)["horizons"]["1d"]
+    assert {k: v["mean_excess_pct"] for k, v in one["rm_rating"].items()} == {"Buy": 1.0, "Overweight": 3.0, "Underweight": -2.0}
+    assert set(one["pm_rating"]) == {"Overweight"}
 
 
 def _trade(cfg, ticker, pnl, *, closed=True, dry_run=False, filled_at="2026-11-02T15:00:00Z",
