@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from pipeline.common import atomic_write, closed_day
+from pipeline.common import atomic_write, closed_day, nyse_calendar
 from pipeline.config import PipelineConfig, load_config
 
 logger = logging.getLogger("pipeline.daily_review")
@@ -1804,19 +1804,22 @@ def _marks(config: PipelineConfig, day: date) -> tuple[Path, Path]:
 
 #: A day left undone (the host off all evening, the drive missing past
 #: midnight) is still picked up this many days later — Monday reaches Friday.
+#: A holiday weekend is longer: the last session before today always is.
 LOOKBACK_DAYS = 3
 
 
 def due(config: PipelineConfig, now: datetime) -> date | None:
     """The oldest New York date whose review is due now, else None: a
-    weekday within LOOKBACK_DAYS (today only past REVIEW_AFTER) with a us
+    weekday since LOOKBACK_DAYS ago or, if that is earlier, since the last
+    NYSE session before today (today only past REVIEW_AFTER) with a us
     funnel snapshot — on a NYSE holiday, which has no us slot, the cn one is
     enough: that day is only archived — not done, and not started within
     STUCK_AFTER."""
     from pipeline.funnel import snapshot_path
 
     local = now.astimezone(NY)
-    for back in range(LOOKBACK_DAYS, -1, -1):
+    last_session = nyse_calendar().last_nyse_session(local.date() - timedelta(days=1))
+    for back in range(max(LOOKBACK_DAYS, (local.date() - last_session).days), -1, -1):
         day = local.date() - timedelta(days=back)
         if day.weekday() >= 5 or (back == 0 and local.time() < REVIEW_AFTER):
             continue

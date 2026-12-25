@@ -566,6 +566,25 @@ def test_an_undone_day_is_picked_up_after_midnight_within_the_look_back(tmp_path
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(("undone", "today", "reached"), [
+    (date(2026, 12, 18), date(2026, 12, 21), True),   # Friday, from Monday
+    (date(2026, 12, 18), date(2026, 12, 22), False),  # not from Tuesday
+    (date(2026, 12, 24), date(2026, 12, 28), True),   # over Christmas and the weekend
+    (date(2026, 12, 24), date(2026, 12, 29), False),
+    (date(2026, 9, 4), date(2026, 9, 8), True),       # over Labor Day
+])
+def test_the_look_back_reaches_the_session_before_a_holiday_weekend(tmp_path, undone, today, reached):
+    from pipeline.funnel import snapshot_path
+
+    cfg = config(tmp_path)
+    path = snapshot_path(cfg.state_dir, "us", undone)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"tickers": []}')
+    morning = datetime(today.year, today.month, today.day, 9, tzinfo=dr.NY)
+    assert dr.due(cfg, morning) == (undone if reached else None)
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("bad", ["见 360.hk/x", "见 例子.com/x", "见 1.2.3.4/x", "<at id=1>", "</a>", "<!-- x -->",
                                  "<table>", "</table>", "<h1>", "<object data=x>", "<li>", "<at"])
 def test_hosts_and_tags_are_screened(bad):

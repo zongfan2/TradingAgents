@@ -538,7 +538,8 @@ the Lark trades group: summary, issues with evidence, a strategy verdict
 strategy**: act on a proposal yourself. Copies land in
 `reviews/<date>/review.md` and `review.json`. Marks:
 `~/.tradingagents/daily_review/<date>.started|done` (a run stuck 2 h is
-retried; a day left undone is still picked up up to 3 days later; a market
+retried; a day left undone is still picked up up to 3 days later, 4 after a
+holiday weekend; a market
 holiday is archived without a review). The review as queued is kept in
 `<date>.queued.json`, so a retry re-archives that text without a second
 model call — delete it to have `run --date D` write a fresh review. By hand: `python -m pipeline.daily_review run --date D`;

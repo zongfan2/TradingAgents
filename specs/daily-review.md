@@ -323,7 +323,8 @@ call starts after it; one call can run 60 s past it) and a 60 s price read. It r
 `state_dir/daily_review/<date>.started|done`: a started run older than 2 h is
 retried, a done day never re-runs, and a day left undone (the host off all
 evening, the drive missing past midnight) is still picked up for 3 days
-(Monday reaches Friday), oldest first; a regular NYSE holiday, or a weekday the
+(Monday reaches Friday), after a holiday weekend for 4 (Monday 12-28 reaches
+Thursday 12-24), oldest first; a regular NYSE holiday, or a weekday the
 broker's calendar calls closed, is archived and marked done without a model
 call or a message (no broker calendar: the regular one stands). The read-only broker is
 built for the calendar; its account/positions/fills snapshot is taken only
@@ -410,7 +411,8 @@ reads it; the pretest behind it did not support relaxing a safeguard.
    price refetch — closes are merged, never dropped).
 7. Tests are offline (the broker is replaced in every test).
 8. A retry never calls the model again for a queued day; a holiday sends
-   nothing; a day undone at midnight is still reviewed within 3 days.
+   nothing; a day undone at midnight is still reviewed within 3 days, or up
+   to the next session after a holiday weekend.
 9. The directional scoreboard, the day's Trader / PM funnel and the closed
    paper trades are separate facts; no closed trade never reads as a 0 % win
    rate, and no row after the review's day is used. The closed trades are

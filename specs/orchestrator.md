@@ -86,8 +86,13 @@ had a price tape and no core run could be skipped.
 - Counts of "the next slots" (`slot_days`): settle's rechecks of an inferred
   verdict (trade-plan-ledger-contract.md).
 - Limits made to span a weekend span a holiday weekend too: the age up to
-  which an earlier pool is served (pool-data-contract.md "Reading rule") and
-  the news feed's window (us-news-feed.md N2).
+  which an earlier pool is served (pool-data-contract.md "Reading rule"), the
+  news feed's window (us-news-feed.md N2) and the daily review's look-back
+  (daily-review.md R3).
+- Deliberately unchanged: a snapshot of the positions is dated by the broker's
+  own calendar and, without it, by weekdays, which errs to `UNKNOWN`
+  (analysis-runner.md "Position state"); a macro brief more than 3 days old
+  still gets its staleness header.
 - Only a US listing follows it (`last_session`: `NVDA`, `BRK-B`). A symbol of
   another exchange in the us session (`SHOP.TO`) keeps the weekday rule: its
   market can trade on a NYSE holiday, so that bar missing is missing data.
