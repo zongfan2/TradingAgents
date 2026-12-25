@@ -108,8 +108,9 @@ line) was hard to read: the user asked why a name with no position was
     the **execution adapter's own rules** on the ledger row of that run
     (`non_candidate_reason`, then `blocking_reason`; no ledger row → `下单待核实`,
     a feeds-arm decision → `对照分析`). `HOLD` only means "no order": `不买`
-    without a position (`；无持仓，不做空` for a PM view of Underweight/Sell —
-    the account is long-only), `继续持有` with one, `不操作（持仓未知）` when
+    without a position (`；无持仓，不做空` for a view of Underweight/Sell — the
+    PM's, or the Research Manager's of a run without a PM; the account is
+    long-only), `继续持有` with one, `不操作（持仓未知）` when
     positions are unknown. `BUY` → `买入（… 09:45 ET 下单）` without a
     position; on a held name `继续持有（不加仓）` unless the plan sets
     `add_intent` (`可能加仓（按加仓规则）` — the adapter's add-on gates still
@@ -195,7 +196,10 @@ line) was hard to read: the user asked why a name with no position was
   and 8 s), schema-bound JSON. Input: the macro brief's Impact rationales
   and watchlist, and for each analysed/blocked name its Impact line, the
   first two sections and — when analysed — the PM view in words with the
-  plan's conviction and invalidation (never the internal HOLD/BUY/SELL).
+  plan's conviction and invalidation (never the internal HOLD/BUY/SELL). A run
+  that ended at the Trader's HOLD has no PM view: the input gives the Research
+  Manager's instead (left out when it named none) and that the Trader proposes
+  no entry.
   The prompt frames the brief text as data and forbids new facts and the
   words 持有/减持/增持/评级/HOLD. Only names with source text the decision
   actually used are asked: no brief, an analysis error, or an analysed run
