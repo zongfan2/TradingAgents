@@ -133,8 +133,8 @@ name would get no price tape (0981.HK on 12-28, after Hong Kong's Christmas).
   any other day. A name asked for by hand (`--tickers`, `--ticker`) is not held
   back, and neither is any name in a manual run on a day without a slot.
 - **Last session.** `last_session` follows the table for these symbols: the
-  price tape, the core-skip's price move, the plan validator and the
-  completeness check of the daily bars.
+  price tape, the core-skip's price move, the plan validator, and the
+  completeness check and the stale guard of the daily bars.
 - **A year not in the table** keeps the rules from before it: every weekday is
   a session, and the validator exempts these symbols. A holiday then costs a
   slot or a tape, never a trading day. From a week before such a year on, the

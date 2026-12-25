@@ -6,6 +6,7 @@ existing try-next-vendor + single-sentinel handling applies and the sentinel
 surfaces the reason.
 """
 import copy
+import tempfile
 import unittest
 from unittest import mock
 
@@ -15,7 +16,7 @@ import pytest
 import tradingagents.dataflows.config as config_module
 import tradingagents.dataflows.y_finance as y_finance
 import tradingagents.default_config as default_config
-from tradingagents.dataflows import interface
+from tradingagents.dataflows import interface, stockstats_utils
 from tradingagents.dataflows.config import set_config
 from tradingagents.dataflows.stockstats_utils import _assert_ohlcv_not_stale
 from tradingagents.dataflows.symbol_utils import NoMarketDataError
@@ -57,6 +58,14 @@ class StaleGuardUnitTests(unittest.TestCase):
     def test_long_holiday_gap_within_threshold_is_accepted(self):
         _assert_ohlcv_not_stale(_frame("2026-06-02"), "2026-06-11", "X")  # 9 days
 
+    def test_the_last_session_before_a_longer_closure_is_accepted(self):
+        # The mainland is closed from 2027-02-05 to 02-12: 11 days between two sessions.
+        _assert_ohlcv_not_stale(_frame("2027-02-04"), "2027-02-15", "600519.SS")
+        for symbol, newest in (("600519.SS", "2027-02-03"), ("0700.HK", "2027-02-04"), ("CB", "2027-02-04"),
+                               ("7203.T", "2027-02-04")):
+            with self.subTest(symbol), self.assertRaises(NoMarketDataError):
+                _assert_ohlcv_not_stale(_frame(newest), "2027-02-15", symbol)
+
 
 @pytest.mark.unit
 class StaleGuardPropagationTests(unittest.TestCase):
@@ -79,6 +88,18 @@ class StaleGuardPropagationTests(unittest.TestCase):
         with mock.patch.object(y_finance.yf, "Ticker", DummyTicker), \
                 self.assertRaises(NoMarketDataError):
             y_finance.get_YFin_data_online("CB", "2026-06-01", "2026-06-11")
+
+    def test_both_readers_serve_the_last_session_before_lunar_new_year(self):
+        frame = _frame("2027-02-04").set_index("Date")
+        ticker = mock.Mock(return_value=mock.Mock(history=mock.Mock(return_value=frame)))
+        with tempfile.TemporaryDirectory() as cache, \
+                mock.patch.object(stockstats_utils, "get_config", lambda: {"data_cache_dir": cache}), \
+                mock.patch.object(stockstats_utils.yf, "download", lambda *a, **k: frame.copy()), \
+                mock.patch.object(y_finance.yf, "Ticker", ticker):
+            loaded = stockstats_utils.load_ohlcv("600519.SS", "2027-02-15")
+            report = y_finance.get_YFin_data_online("600519.SS", "2027-01-15", "2027-02-15")
+        self.assertEqual(loaded["Date"].max(), pd.Timestamp("2027-02-04"))
+        self.assertIn("2027-02-04", report)
 
 
 @pytest.mark.unit

@@ -19,9 +19,10 @@ from .utils import safe_ticker_component
 
 logger = logging.getLogger(__name__)
 
-# A vendor's latest OHLCV row this many calendar days before the requested date
-# is treated as stale. Generous enough to span long holiday weekends, tight
-# enough to catch the year-old frames yfinance occasionally returns (#1021).
+# A vendor's latest OHLCV row more than this many calendar days before the
+# requested date is treated as stale, unless the exchange has not traded since
+# (Lunar New Year). Generous enough to span long holiday weekends, tight enough
+# to catch the year-old frames yfinance occasionally returns (#1021).
 MAX_OHLCV_STALE_DAYS = 10
 
 # How long a same-day cache that does not yet reach the requested day may be
@@ -118,7 +119,8 @@ def _assert_ohlcv_not_stale(
     *,
     max_stale_days: int = MAX_OHLCV_STALE_DAYS,
 ) -> None:
-    """Reject OHLCV whose latest row is far older than curr_date.
+    """Reject OHLCV whose latest row is far older than curr_date and not of the
+    exchange's last session before it.
 
     Raises NoMarketDataError (with a stale-specific detail) so the router treats
     it like any other "no usable data from this vendor" — try the next vendor,
@@ -138,7 +140,8 @@ def _assert_ohlcv_not_stale(
         return
     latest = dates.max().normalize()
     stale_days = (requested - latest).days
-    if stale_days > max_stale_days:
+    last = last_session(canonical or symbol, requested.date() - timedelta(days=1))
+    if stale_days > max_stale_days and latest.date() < last:
         raise NoMarketDataError(
             symbol,
             canonical,

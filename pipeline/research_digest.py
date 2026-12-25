@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from pipeline.common import atomic_write, exchange_closed, market_calendar, session_for_ticker
+from pipeline.common import atomic_write, market_calendar, session_for_ticker
 from pipeline.config import PipelineConfig
 from pipeline.contracts.briefs import MACRO_IMPACT_SECTIONS, split_frontmatter
 
@@ -407,6 +407,12 @@ def _catalyst(meta: dict[str, Any], slot_date: date) -> str:
     return " ".join(part for part in (kind, span) if part)
 
 
+def _left_out(stages: dict[str, Any]) -> bool:
+    """Whether the collector or the runner left the name out because its
+    exchange was closed (either says so: the other may have failed)."""
+    return any(isinstance(stage, dict) and stage.get("code") == "exchange-closed" for stage in stages.values())
+
+
 class _Ticker:
     def __init__(self, ticker: str, stages: dict[str, Any], brief: str | None, slot_date: date,
                  entry_final: str | None = None) -> None:
@@ -442,7 +448,8 @@ class _Ticker:
             # A reconstructed stage with no code (no trigger event: the runner
             # failed early, or a core name without a decision row).
             code = trigger.get("code")
-            self.trigger = code if isinstance(code, str) and code else ("unrecorded" if trigger else None)
+            missing = "exchange-closed" if _left_out(stages) else "unrecorded" if trigger else None
+            self.trigger = code if isinstance(code, str) and code else missing
         self.final = entry_final
         execute = stages.get("execute")
         execute = execute if isinstance(execute, dict) else None
@@ -953,12 +960,21 @@ def continuity_line(previous: Any | None, code: str | None) -> str | None:
 def previous_slot(config: PipelineConfig, session: str, slot_date: date, ticker: str) -> date | None:
     """The ticker's slot before this one: the latest earlier date (since
     :func:`_continuity_start`) the session has a funnel snapshot for, but for
-    the days the ticker was left out because its exchange was closed."""
+    those that left the ticker out because its exchange was closed. One that no
+    longer had the ticker in its pool counts, closed or not: it listed the drop."""
     from pipeline.funnel import snapshot_path
+
+    def left_out(snapshot: Path) -> bool:
+        try:
+            rows = json.loads(snapshot.read_text(encoding="utf-8"))["tickers"]
+            return any(row["ticker"] == ticker and _left_out(row["stages"]) for row in rows)
+        except (OSError, ValueError, LookupError, TypeError, AttributeError):
+            return False  # it does not say so
 
     for back in range(1, (slot_date - _continuity_start(ticker, slot_date)).days + 1):
         day = slot_date - timedelta(days=back)
-        if not exchange_closed(ticker, day) and snapshot_path(config.state_dir, session, day).exists():
+        path = snapshot_path(config.state_dir, session, day)
+        if path.exists() and not left_out(path):
             return day
     return None
 

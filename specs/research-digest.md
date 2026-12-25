@@ -85,10 +85,11 @@ line) was hard to read: the user asked why a name with no position was
   name's exchange after a longer closure (manual reruns and the feeds arm
   excluded; no line when there is none). A `停止跟踪（N）` section lists the
   names analysed in the slot just before (the latest earlier date with a
-  funnel snapshot, but for the days the name was left out because its exchange
-  was closed) and not analysed now — so once, on the first slot after
-  the drop — with why: `催化剂 X 分，低于 T` (or `未达触发线`), `简报评估 fail`, `今日不
-  在股票池（无简报）`, or the not-analysed group's own label. A
+  funnel snapshot, but for those that record the name as left out because its
+  exchange was closed) and not analysed now — so once, on the first slot after
+  the drop, which the pool can make on such a day too — with why: `催化剂 X
+  分，低于 T` (or `未达触发线`), `简报评估 fail`, `今日不在股票池（无简报）`, or the
+  not-analysed group's own label. A
   post-catalyst follow-up (its trigger stage flags `post-catalyst`,
   specs/analysis-runner.md "Trigger rules") carries `（事件后跟踪）` after its
   catalyst, since its score alone would not explain the analysis. Held names

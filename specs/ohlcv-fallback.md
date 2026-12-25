@@ -48,8 +48,11 @@ When a frame is incomplete:
 
 3. With `ohlcv_fallback = "off"` (the default, upstream behavior) nothing
    changes: the priceless rows are dropped and the 10-day stale guard still
-   raises. `load_ohlcv` adds a warning log naming the reason;
-   `get_YFin_data_online` does not even run the check.
+   raises. Since 2026-12-26 the guard passes a frame that reaches the exchange's
+   last session before the requested date however long ago that was: the
+   mainland's Lunar New Year leaves 11 days between two sessions.
+   `load_ohlcv` adds a warning log naming the reason; `get_YFin_data_online`
+   does not even run the check.
 4. With `ohlcv_fallback = "alpaca"`, a plain US equity symbol (1-5 letters,
    optional class suffix; Yahoo `BRK-B` = Alpaca `BRK.B`) is re-read from
    Alpaca's consolidated (SIP) daily bars, split- and dividend-adjusted like
