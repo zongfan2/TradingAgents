@@ -168,7 +168,8 @@ it: mainland investors' net selling of about HK$1bn on 12-23, and the raise to
   list, its order, its length and its language, nothing else.
   - Three requests per name: news, exchange notices, broker notes (`news_type` 1,
     2, 3), 50 each, newest first. One name at a time in the process and 0.5 s after
-    each request, since it states no limit. A slot has a few such names.
+    each request, whatever came of it, since it states no limit. A slot has a few
+    such names.
   - It is a search, not a complete list: on 12-26 it gave two items of the last
     72 hours for 0700.HK and none for 600519.SS.
 - **Window:** only for a brief dated today in Shanghai: it lists what it has now,
@@ -189,11 +190,12 @@ it: mainland investors' net selling of about HK$1bn on 12-23, and the raise to
   million, for a billion. Two briefs of early November have such amounts, ten
   times too large (301308.SZ on 11-02, 688099.SS on 11-03), and so had two of the
   first six written with this block, one of them although it was told what 亿 is.
-- **Failure:** one part of N4, `headlines`, with a deadline of 30 s: a request takes
-  about a second, and up to three names wait for one another. A request the
-  service fails (a timeout, a 429, a 5xx) is tried once more: one of 66 failed on
-  12-26, and the pause after it would have cost the slot's other names their
-  headlines. A reply whose `code` is not 0 is a data error.
+- **Failure:** one part of N4, `headlines`, with a deadline of 30 s. A request takes
+  about a second, so a name takes about five, and its deadline starts when the
+  names before it are done. A request the service fails (a timeout, a 429, a 5xx)
+  is tried once more: one of 66 failed on 12-26, and the pause after it would have
+  cost the slot's other names their headlines. When the second try fails too, the
+  names still waiting ask nothing. A reply whose `code` is not 0 is a data error.
 - Not for US names: Alpaca and EDGAR cover them, and there the search lists mostly
   automatic option notes.
 - **Trial** (2026-12-26; 0981.HK, 688981.SS and 300750.SZ, one brief each way, on

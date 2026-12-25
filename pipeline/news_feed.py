@@ -245,7 +245,7 @@ _down_until: dict[str, float] = {}
 
 
 def _http_get(url: str, headers: Mapping[str, str], timeout: float) -> object:
-    """The network seam for EDGAR (tests replace it): parsed JSON or raise."""
+    """The network seam for EDGAR and Futu (tests replace it): parsed JSON or raise."""
     import requests
 
     response = requests.get(url, headers=dict(headers), timeout=timeout)
@@ -399,37 +399,35 @@ def next_report(ticker: str, as_of: date, *, now: datetime | None = None,
 # Headlines for mainland and Hong Kong names (N7)
 # ---------------------------------------------------------------------------
 
-_HEADLINES_LOCK = threading.Lock()
+_HEADLINES_LOCK = threading.Lock()  # one name at a time
 
 
-def _search_headlines(query: Mapping[str, object]) -> Mapping:
-    """One request; one the service fails is tried once more (N7: about one in
-    66 did), a refused one is not."""
-    url = f"{HEADLINES_URL}?{urlencode(query)}"
+def _search_headlines(query: Mapping[str, object], tries: int = 2) -> Mapping:
+    """One request, and a pause whatever came of it. One the service fails is
+    tried once more (N7: about one in 66 did), a refused one is not."""
     try:
-        return _http_get(url, {}, HTTP_TIMEOUT_S)  # type: ignore[return-value]
+        return _http_get(f"{HEADLINES_URL}?{urlencode(query)}", {}, HTTP_TIMEOUT_S)  # type: ignore[return-value]
     except Exception as exc:  # noqa: BLE001 — a foreign client's own errors
-        if not _is_outage(exc):
+        if tries == 1 or not _is_outage(exc):
             raise
-    time.sleep(HEADLINE_PAUSE_S)
-    return _http_get(url, {}, HTTP_TIMEOUT_S)  # type: ignore[return-value]
+    finally:
+        time.sleep(HEADLINE_PAUSE_S)
+    return _search_headlines(query, tries - 1)
 
 
 def fetch_headlines(ticker: str) -> list[Headline]:
     """What Futu's public news search lists for the name now. The requests
-    carry its stock code and the list wanted, and never overlap."""
+    carry its stock code and the list wanted."""
     code, _dot, suffix = ticker.upper().partition(".")
     query = {"keyword": code.zfill(5) if suffix == "HK" else code, "size": 50, "sort_type": 2, "lang": "zh-CN"}
     found = []
-    with _HEADLINES_LOCK:
-        for kind in HEADLINE_LISTS:
-            reply = _search_headlines({**query, "news_type": kind})
-            time.sleep(HEADLINE_PAUSE_S)
-            if reply["code"] != 0:
-                raise ValueError("the search refused the request")
-            for row in reply.get("data") or []:  # no such field when nothing is found
-                title = re.sub(r"</?em>", "", str(row["title"]))
-                found.append(Headline(kind, datetime.fromtimestamp(int(row["publish_time"]), SHANGHAI), title))
+    for kind in HEADLINE_LISTS:
+        reply = _search_headlines({**query, "news_type": kind})
+        if reply["code"] != 0:
+            raise ValueError("the search refused the request")
+        for row in reply.get("data") or []:  # no such field when nothing is found
+            title = re.sub(r"</?em>", "", str(row["title"]))
+            found.append(Headline(kind, datetime.fromtimestamp(int(row["publish_time"]), SHANGHAI), title))
     return found
 
 
@@ -440,7 +438,11 @@ def _headlines_block(ticker: str, as_of: date, now: datetime) -> str:
     if now.astimezone(SHANGHAI).date() != as_of:
         return ""
     cutoff = min(now, datetime.combine(as_of, MARKET_OPEN, tzinfo=SHANGHAI))
-    found = sorted(_part("headlines", ticker, lambda: fetch_headlines(ticker)), key=lambda h: h.at, reverse=True)
+    # Queued before the part starts: the wait is not this name's deadline, and
+    # an outage the name before it met is known by then.
+    with _HEADLINES_LOCK:
+        found = _part("headlines", ticker, lambda: fetch_headlines(ticker))
+    found.sort(key=lambda h: h.at, reverse=True)
     blocks, seen = [], set()
     for kind, (label, days, limit) in HEADLINE_LISTS.items():
         hours = news_hours(as_of, ticker) if days is None else 24 * days

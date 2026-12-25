@@ -660,23 +660,47 @@ def test_a_request_the_service_fails_once_is_tried_again(monkeypatch, error, kep
     assert ("— news" in feed and "— note" in feed) is kept
 
 
-@pytest.mark.unit
-def test_headline_requests_never_overlap_and_pause(monkeypatch):
-    running, most, pauses = 0, 0, []
+def three_names_at_once(monkeypatch, answer):
+    """Their blocks, and what the process did: a "request" per request, a "pause" after it."""
+    did, feeds = [], {}
 
     def get(url, headers, timeout):
-        nonlocal running, most
-        running += 1
-        most = max(most, running)
-        threading.Event().wait(0.01)
-        running -= 1
-        return {"code": 0}
+        did.append("request")
+        return answer()
 
     monkeypatch.setattr(nf, "_http_get", get)
-    monkeypatch.setattr(nf.time, "sleep", pauses.append)
-    threads = [threading.Thread(target=nf.fetch_headlines, args=(t,)) for t in ("0981.HK", "0700.HK", "688981.SS")]
+    monkeypatch.setattr(nf.time, "sleep", lambda s: did.append("pause" if s == nf.HEADLINE_PAUSE_S else s))
+    threads = [threading.Thread(target=lambda t=t: feeds.update({t: cn_feed(t)}))
+               for t in ("0981.HK", "0700.HK", "688981.SS")]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join(10)
-    assert most == 1 and pauses == [nf.HEADLINE_PAUSE_S] * 9
+    return feeds, did
+
+
+@pytest.mark.unit
+def test_names_wait_for_one_another_outside_their_deadline(monkeypatch):
+    monkeypatch.setitem(nf.PART_TIMEOUT_S, "headlines", 1.2)  # one name takes 0.45 s, the last is done after 1.35 s
+
+    def slow():
+        threading.Event().wait(0.15)
+        return {"code": 0, "data": [{"title": "news", "publish_time": int(CN_LIVE.timestamp()) - 60}]}
+
+    feeds, did = three_names_at_once(monkeypatch, slow)
+    assert [feed.count("— news") for feed in feeds.values()] == [1, 1, 1]
+    assert did == ["request", "pause"] * 9  # never two requests at once
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("status", "requests"), [
+    (429, 2),  # tried again, then the names waiting ask nothing
+    (404, 3),  # refused: each name's own matter
+])
+def test_every_failed_request_is_followed_by_a_pause(monkeypatch, status, requests):
+    def refuse():
+        threading.Event().wait(0.05)  # the other names are waiting by then
+        raise _HTTPError(status)
+
+    feeds, did = three_names_at_once(monkeypatch, refuse)
+    assert list(feeds.values()) == ["", "", ""] and did == ["request", "pause"] * requests
