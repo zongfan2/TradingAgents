@@ -95,10 +95,10 @@ prompt):
 - analysis errors by kind (`llm_usage.error_kind`), with ERROR decisions
   that left no usage row (a run refused before any call, such as a 401)
   counted as `unrecorded`, and the day's fills;
-- `ohlcv_fallback` (2026-12-15, only when the day has any): the analysis
-  slot's OHLCV fallback outcomes from the event log the analysis children
-  write (`TRADINGAGENTS_OHLCV_FALLBACK_LOG`, specs/ohlcv-fallback.md "Event
-  log") for the review's date — `served` and `not_newer` symbol lists and
+- `ohlcv_fallback` (2026-12-15, only when the day has any): the slot's OHLCV
+  fallback outcomes from the event log that the analysis children and, since
+  2026-12-25, the pool's technical gate and the price tape write
+  (`TRADINGAGENTS_OHLCV_FALLBACK_LOG`, specs/ohlcv-fallback.md "Event log") for the review's date — `served` and `not_newer` symbol lists and
   `failed` (symbol → the exception class of its latest failure, never its
   text — a host name in it would fail the review's own check; a symbol served by a run
   after that failure, by the events' `ts`, is not failed). The log is read
@@ -106,7 +106,8 @@ prompt):
   review. While the post-catalyst follow-up is on
   (`TRADINGAGENTS_POST_CATALYST_SESSIONS` > 0), the prompt's rules in force
   name it as the exception to the below-threshold rule. The message gets a line `行情兜底：Alpaca 补了 …；补数失败：X（类型）`,
-  prefixed ⚠️ when anything failed; the prompt says only `failed` is an issue.
+  prefixed ⚠️ when anything failed; the prompt says only `failed` is an issue,
+  and that it means a missing gate verdict or tape for a name not analysed.
 - `price_reads`: how many price reads were skipped (budget spent) or
   failed, and how many closes were filled from the quote (`quote_filled`,
   named in `quote_filled_tickers`) — so an archived close from the quote is

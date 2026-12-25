@@ -433,14 +433,14 @@ def _client(*outcomes):
 OK = SimpleNamespace(data={"SNDK": [_bar(datetime(2026, 12, 4, 5, 0, tzinfo=timezone.utc), 102.46)]})
 
 
-def _api_error(status):
+def _api_error(status, message="x"):
     """alpaca-py's own APIError around a requests HTTPError with ``status``."""
     import requests
     from alpaca.common.exceptions import APIError
 
     response = requests.Response()
     response.status_code = status
-    return APIError('{"message": "x"}', requests.exceptions.HTTPError(response=response))
+    return APIError(json.dumps({"message": message}), requests.exceptions.HTTPError(response=response))
 
 
 @pytest.mark.unit
@@ -463,6 +463,21 @@ def test_a_transient_failure_is_retried_once(keys, monkeypatch, transient):
     monkeypatch.setattr(ab, "_bars_client", lambda *a: client)
     frame = ab.fetch_daily_ohlcv("SNDK", datetime(2021, 12, 5))
     assert len(calls) == 2 and frame["Close"].iloc[-1] == 102.46
+
+
+@pytest.mark.unit
+def test_a_rejected_symbol_is_no_data_but_an_outage_naming_it_is_not(keys, monkeypatch):
+    client, calls = _client(_api_error(400, "invalid symbol: XYZW"))
+    monkeypatch.setattr(ab, "_bars_client", lambda *a: client)
+    with pytest.raises(NoMarketDataError, match="rejects the symbol"):
+        ab.fetch_daily_ohlcv("XYZW", datetime(2021, 12, 5))
+    assert len(calls) == 1
+    outage = ConnectionError("Max retries exceeded with url: /v2/stocks/bars?symbols=SNDK")
+    client, calls = _client(outage, outage)
+    monkeypatch.setattr(ab, "_bars_client", lambda *a: client)
+    with pytest.raises(ConnectionError):
+        ab.fetch_daily_ohlcv("SNDK", datetime(2021, 12, 5))
+    assert len(calls) == 2
 
 
 @pytest.mark.unit

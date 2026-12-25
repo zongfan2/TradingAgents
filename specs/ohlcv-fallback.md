@@ -158,7 +158,7 @@ fallback rules as `load_ohlcv`, applied to finished sessions only.
   run nor block the process's exit. A transient failure — a timeout, an
   unreachable host (requests' errors are `OSError`s) or a 5xx — is retried
   once after `RETRY_PAUSE_S` (2 s); anything else (a 403 refusal, no keys)
-  raises at once.
+  raises at once, a rejected symbol as `NoMarketDataError`.
 - **Adjustment (2026-12-22).** `fetch_daily_ohlcv(..., adjustment=)` takes
   `all` — the default, unchanged: split- and dividend-adjusted bars for this
   fallback —, `split`, or (2026-12-25) `raw`, the prices as traded; any other
@@ -196,9 +196,10 @@ quote: adjusted for splits, not for dividends.
   source whose prices reach the newer session serves all of it; at a tie the
   one that prices more of the sessions needed; at a full tie Yahoo.
 - **The gap is said, not hidden.** A session only the source *not* served
-  prices is a `gap`; so is Yahoo's own problem when Alpaca could not be read.
-  A session neither prices did not trade, and a short history both agree on is
-  a recent listing. With Yahoo alone (fallback off, or another exchange's
+  prices is a `gap`; so is the last finished session when neither prices it,
+  and Yahoo's own problem when Alpaca could not be read. An older session
+  neither prices did not trade, and a short history both agree on is a recent
+  listing. With Yahoo alone (fallback off, or another exchange's
   symbol) no rows at all, or an unpriced one among the last 20, is a gap. The gate gives no
   verdict across a gap (pool-builder.md stage 3); the tape's own rules cover a
   missing close (price-tape.md P1).
@@ -208,7 +209,8 @@ quote: adjusted for splits, not for dividends.
   has not traded yet and no close is on a quoted scale.
 - **Giving up.** After 2 failed Alpaca reads in a row the process stops
   asking: a pool build reads up to 30 names, and each failure can take two
-  request deadlines. A symbol Alpaca has no bars for does not count.
+  request deadlines. A symbol Alpaca has no bars for, or rejects (`NoMarketDataError`
+  from `fetch_daily_ohlcv` either way), does not count.
 - **Event log:** the lines below, with the New York date of the read, for the
   outcomes `served`, `not-newer` and `failed` (`off` and `ineligible` are the
   loader's only).

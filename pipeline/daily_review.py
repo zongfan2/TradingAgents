@@ -586,7 +586,7 @@ class _SecondSource:
             other = _final_closes(self.secondary(ticker, start, self.now), self.now)
         except Exception as exc:
             logger.warning("daily review: Alpaca closes for %s unavailable (%s)", ticker, type(exc).__name__)
-            # A symbol it has no bars for says nothing about the next one.
+            # A symbol it has no bars for, or does not know, says nothing about the next one.
             self.failures += type(exc).__name__ != "NoMarketDataError"
             return None
         self.failures = 0
@@ -1488,8 +1488,9 @@ alpaca_tickers 是 Yahoo 收盘价不全、整段改用 Alpaca 收盘价的美�
 benchmark 只在基准 SPY 不是 Yahoo 第一次读取就完整拿到时出现：source 为 yahoo（重读后拿到）、alpaca（Alpaca SIP 日线，
 只做拆股调整，与 Yahoo 口径一致）、cache（本地缓存的此前完整行情）或 null（都不可用），through 为最新一个收盘日，
 problem 为仍未解决的缺口，not_used 为没有采用的来源及原因；需要 through 之后或 problem 所指缺失交易日的 SPY 收盘的涨跌、超额和滚动统计是缺失（null），不是零，提到时要说明；
-ohlcv_fallback 是盘前分析时 Yahoo 日线不完整、改用 Alpaca 日线补数的记录：served 为已补上，
-not_newer 为 Alpaca 也没有更新的数据（沿用 Yahoo），failed 为补数失败（该股当天的分析可能出错或用了旧价），只有 failed 需要当作问题；
+ohlcv_fallback 是当天股票池技术门、简报价格表和分析遇到 Yahoo 日线不完整、改读 Alpaca 日线的记录：served 为已补上，
+not_newer 为 Alpaca 也没有更新的数据（沿用 Yahoo），failed 为补数失败：该股当天可能没有技术门结论或价格表，
+分析过的也可能出错或用了旧价（没有分析的股票不要说成分析有误），只有 failed 需要当作问题；
 A股/港股的基准（510300.SS、2800.HK）的 unfilled 原因是 no-session，或 quote-trade-date 且日期早于当天的，
 多半是该市场当天休市，同市场个股的同类原因随之视为休市；基准正常时个股的这类原因多半是停牌或缺数据；
 美股（复盘只在美股交易日运行）出现这类原因则是数据故障；previous-close-missing 表示当天收盘有但前一日收盘缺失，涨跌算不出）；

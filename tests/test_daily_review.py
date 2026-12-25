@@ -1487,6 +1487,8 @@ def test_a_failure_detail_naming_a_host_reaches_the_review_as_its_class_only(tmp
     facts = dr.ohlcv_fallback_facts(DAY, str(log))
     assert facts["failed"] == {"AMD": "unknown", "MU": "ConnectionError"}
     assert not rd._DOMAIN.search(json.dumps(facts))
+    # The gate and the tape write here too: a name not analysed has no wrong analysis.
+    assert "股票池技术门、简报价格表和分析" in dr.REVIEW_PROMPT and "没有分析的股票不要说成分析有误" in dr.REVIEW_PROMPT
 
 
 @pytest.mark.unit

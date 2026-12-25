@@ -198,10 +198,10 @@ def read(ticker: str, period: str, sessions: int, *, with_splits: bool = False,
     _log_event(ticker, now, "served" if better else "not-newer", reason, through=max(theirs, default=None))
     if error is not None and not better:
         raise error
-    # Both answered: a session neither prices did not trade; one that only the
-    # source not served prices is a hole in the series served. A split counts
-    # when either knows it: the one served may not have adjusted for it yet.
-    lacks = sorted(ours - theirs if better else theirs - ours)
+    # Both answered: an older session neither prices did not trade. The last
+    # finished one, or one only the source not served prices, is a hole. A split
+    # counts when either knows it: the one served may not have adjusted for it yet.
+    lacks = sorted({window[0], *ours, *theirs} - (theirs if better else ours))
     return replace(second if better else first, splits=tuple(sorted({*first.splits, *second.splits})),
                    gap=f"no prices for {lacks[-1]}" if lacks else None)
 
@@ -221,7 +221,7 @@ def _second_read(ticker: str, period: str, now: datetime, reason: str, with_spli
         logger.warning("daily bars for %s from Yahoo are incomplete (%s); Alpaca failed (%s)", ticker, reason,
                        type(exc).__name__)
         _log_event(ticker, now, "failed", reason, detail=detail)
-        # A symbol Alpaca has no bars for says nothing about the next one.
+        # A symbol Alpaca has no bars for, or does not know, says nothing about the next one.
         if not gave_up and type(exc).__name__ != "NoMarketDataError":
             with _LOCK:
                 _failures += 1

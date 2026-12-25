@@ -125,8 +125,8 @@ def fetch_daily_ohlcv(canonical: str, start: datetime, *, now: datetime | None =
 
     Returns a frame with ``Date`` (naive, the New York session date) and
     ``Open``/``High``/``Low``/``Close``/``Volume``, sorted by date. Raises
-    ``NoMarketDataError`` for an ineligible symbol or no bars, and
-    ``VendorNotConfiguredError`` when no Alpaca keys are set. Each request
+    ``NoMarketDataError`` for an ineligible symbol, one Alpaca rejects or no
+    bars, and ``VendorNotConfiguredError`` when no Alpaca keys are set. Each request
     has a ``REQUEST_DEADLINE_S`` deadline; a transient failure (timeout,
     unreachable host, 5xx) is retried once, anything else raises at once.
     ``adjustment`` is one of :data:`ADJUSTMENTS` (else ValueError, before
@@ -162,9 +162,13 @@ def fetch_daily_ohlcv(canonical: str, start: datetime, *, now: datetime | None =
             result = _within_deadline(lambda: client.get_stock_bars(request), REQUEST_DEADLINE_S)
             break
         except Exception as exc:
-            if attempt == 2 or not _transient(exc):
-                raise
-            _sleep(RETRY_PAUSE_S)
+            transient = _transient(exc)  # first: an unreachable host's text names the URL, symbols included
+            if attempt == 1 and transient:
+                _sleep(RETRY_PAUSE_S)
+                continue
+            if not transient and _bad_symbol(exc):
+                raise NoMarketDataError(canonical, symbol, "Alpaca rejects the symbol") from exc
+            raise
     data = getattr(result, "data", None) or {}
     frame = _frame(data.get(symbol) or [])
     if frame is None:

@@ -190,12 +190,22 @@ def test_alpaca_replaces_yahoo_only_when_it_prices_more(sources):
     sources(yahoo_frame(HOLED), Alpaca(older))
     bars = db.read("NVDA", "2mo", 16, now=NOW)
     assert closes(bars)[0] == 100.0 and sources.events()[-1]["outcome"] == "not-newer"
-    # 12-22 is priced by neither: a session without a trade is no gap.
-    assert bars.gap is None
+    assert bars.gap == "no prices for 2026-12-22"  # by neither: still the session every reader needs
+    # An older session neither prices did not trade.
+    sources(yahoo_frame({**FULL, DAYS[-2]: NAN}), Alpaca({d: c for d, c in SECOND.items() if d != DAYS[-2]}))
+    assert db.read("AMD", "2mo", 16, now=NOW).gap is None
     # Yahoo reaches further but has a hole Alpaca could fill: said, not mixed in.
     sources(yahoo_frame({**FULL, DAYS[-4]: NAN}), Alpaca(older))
     bars = db.read("NVDA", "2mo", 16, now=NOW)
     assert closes(bars)[-1] == 139.0 and bars.gap == f"no prices for {DAYS[-4]}"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("yahoo", [yahoo_frame({}), yahoo_frame({d: FULL[d] for d in DAYS[:3]})])
+def test_two_series_that_end_long_ago_are_a_gap(sources, yahoo):
+    """Else the gate judges the empty window as ``insufficient-bars``, a fail."""
+    sources(yahoo, Alpaca({d: SECOND[d] for d in DAYS[:3]}))
+    assert db.read("NVDA", "2mo", 16, now=NOW).gap == "no prices for 2026-12-22"
 
 
 @pytest.mark.unit
@@ -220,9 +230,16 @@ def test_a_failed_second_read_keeps_yahoo_with_its_gap(sources):
         db.read("MU", "2mo", 16, now=NOW)
 
 
+class Refused(Exception):
+    def __init__(self, status, text):
+        super().__init__(text)
+        self.status_code = status
+
+
 @pytest.mark.unit
-def test_a_symbol_without_bars_does_not_stop_the_others(sources):
-    sources(yahoo_frame(HOLED), Alpaca({}))
+@pytest.mark.parametrize("client", [Alpaca({}), Alpaca(error=Refused(400, "invalid symbol: GONEA"))])
+def test_a_symbol_without_bars_does_not_stop_the_others(sources, client):
+    sources(yahoo_frame(HOLED), client)
     for ticker in ("GONEA", "GONEB", "GONEC"):
         assert db.read(ticker, "2mo", 16, now=NOW).gap == "no prices for 2026-12-22"
     sources(yahoo_frame(HOLED), Alpaca(SECOND))
