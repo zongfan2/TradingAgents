@@ -103,12 +103,13 @@ What the fire times look like on this host (US Eastern —
 
 Each fire runs `pipeline.orchestrator slot`, which only proceeds within
 slot_time ± 15 min **in the session timezone**, on session-local weekdays
-that are no NYSE holiday for us (specs/orchestrator.md "US market holidays");
-any other fire exits 0. **Slot dates are session-local**: the cn slot that
-fires Sunday evening host-time runs Monday's cn slot. The hourly watchdog
-notifies (once per session/day) if a trading day's slot has not started by
-slot_time + 1 h. Changing `TRADINGAGENTS_SLOT_TIME_CN/US` requires re-running
-the installer — plists and gate are both generated from config.
+that are no NYSE holiday for us and no holiday of both the mainland and the Hong
+Kong exchanges for cn (specs/orchestrator.md "US market holidays", "Mainland and
+Hong Kong holidays"); any other fire exits 0. **Slot dates are session-local**:
+the cn slot that fires Sunday evening host-time runs Monday's cn slot. The
+hourly watchdog notifies (once per session/day) if a trading day's slot has not
+started by slot_time + 1 h. Changing `TRADINGAGENTS_SLOT_TIME_CN/US` requires
+re-running the installer — plists and gate are both generated from config.
 
 ### 3a. Schedule install on the Windows server (WSL)
 
@@ -675,8 +676,9 @@ tasks needs an elevated Windows shell):
 ## 8. Troubleshooting
 
 **Missed slot.** The watchdog notifies once per session/day when a trading
-day's slot hasn't started by slot_time + 1 h (no us slot runs on a NYSE
-holiday, and none is expected); check
+day's slot hasn't started by slot_time + 1 h (none runs, and none is
+expected, on a NYSE holiday for us or on a day the mainland and Hong Kong are
+both closed for cn); check
 `~/.tradingagents/launchd.<session>.err.log` and `orchestrator.log`. A held
 slot lock (`~/.tradingagents/locks/<session>-<date>.lock`) makes double fires
 exit 0 — normal; locks older than 12 h are auto-broken with a warning. To
@@ -711,9 +713,23 @@ causes: check that ticker's `error` in
 
 **BUY plans invalid with `reference data unusable`.** The plan check found no
 price series it can trust (specs/ohlcv-fallback.md "Plan validator"); the
-runner's log names the reason per ticker. On the first US session after a
+runner's log names the reason per ticker. On the first session after a
 one-off market closure (a day of mourning, a storm) this is expected for every
-ticker: the calendar knows only the NYSE's regular holidays.
+ticker: the calendar knows only the exchanges' regular holidays.
+
+**"no 2028 holidays recorded for .SS/.SZ/.HK" in the cn slot's summary.** The
+mainland's and Hong Kong's holidays are a table with one line a year in
+`tradingagents/dataflows/market_calendar.py`; it ends in 2027. Add the year's
+closed weekdays from the exchanges' notices, extend
+`tests/test_market_calendar.py` with the same days, and run the gate:
+
+- `.SS`/`.SZ`: the Shanghai exchange's yearly notice, published in the last ten
+  days of December: https://www.sse.com.cn/disclosure/dealinstruc/closed/list/
+- `.HK`: HKEX's circular "Hong Kong Securities Market Holiday Schedule for Year
+  …", published in June, or https://www.hkex.com.hk/News/HKEX-Calendar
+
+Until then the cn slot runs on every weekday of that year, and the first session
+after a holiday has no price tape. Restart the web UI after the change.
 
 **Component failure ≠ slot failure.** Every component failure/timeout is
 recorded in the status file and the slot continues, degrading per D12:
@@ -722,7 +738,7 @@ ticker eval `fail` ⇒ auto-trigger suppressed, core runs proceed with the
 brief withheld; eval `missing` ⇒ proceed flagged, execution blocked unless
 `TRADINGAGENTS_EXECUTE_ON_MISSING_EVAL`. Pool nomination failure degrades to
 a **carried-forward pool** (webui badge), and a pool older than
-`pool_max_staleness_days` (3, NYSE holidays not counted for us) drops the opportunity layer — the ticker
+`pool_max_staleness_days` (3, holidays without a slot not counted) drops the opportunity layer — the ticker
 collector falls back to core-only.
 
 **Exit codes** (verified constants):

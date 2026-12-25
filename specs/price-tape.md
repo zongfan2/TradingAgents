@@ -51,11 +51,12 @@ check, tried in review, cannot see a market-wide lag and became redundant).
 
 The calendar is the NYSE's regular one for a US listing (2026-12-25,
 orchestrator.md "US market holidays"; weekdays until then, which cost every
-tape after a holiday: 12 of 12 names on 11-27) and the weekdays for a symbol
-of any other exchange. A closed day the calendar does not know — a one-off closure, a cn/hk
-holiday — still costs the first tape after it: a missed tape, never one a
-session short whose missing session the
-evaluator would later hold the brief to. The tape never raises and never blocks a
+tape after a holiday: 12 of 12 names on 11-27), the announced one for `.SS`,
+`.SZ` and `.HK` (2026-12-26, "Mainland and Hong Kong holidays") and the weekdays
+for a symbol of any other exchange. A closed day the calendar does not know — a
+one-off closure, a holiday of a year whose list is not recorded — still costs
+the first tape after it: a missed tape, never one a session short whose missing
+session the evaluator would later hold the brief to. The tape never raises and never blocks a
 brief or an evaluation. Tests are offline: an autouse fixture makes the fetch
 fail.
 
@@ -131,10 +132,10 @@ Collector cost per brief ≈ $0.13 with 10 searches (from ≈ $0.25).
 ## Acceptance criteria
 
 1. The tape never includes the `as_of` session or later; ⚠ marks only the
-   last 3 sessions at |change| ≥ 5%; failures render "unavailable". A NYSE
-   holiday before `as_of` or inside the tape costs a us ticker nothing, nor
-   does a gap in Yahoo's prices that Alpaca fills; a split costs the closes
-   before it.
+   last 3 sessions at |change| ≥ 5%; failures render "unavailable". A holiday
+   of the ticker's own exchange before `as_of` or inside the tape costs nothing
+   where its calendar is known, nor does a gap in a us ticker's Yahoo prices
+   that Alpaca fills; a split costs the closes before it.
 2. The collector prompt and the ticker evaluation prompt carry the same
    tape when both reads agree (each reads at its own run time); macro evaluation prompts carry none.
 3. The evaluator prompt states the tape and citation severity rules.

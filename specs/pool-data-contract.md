@@ -132,8 +132,8 @@ Hard requirements:
 Consumers read the **newest pool file with date ≤ the analysis date** for the
 session. Gap ≥ 1 day ⇒ proceed with a prominent staleness warning; gap >
 `pool_max_staleness_days` (default 3: calendar days, so Friday to Monday,
-without the session's exchange holidays, on which no slot writes a pool —
-orchestrator.md "US market holidays") ⇒ the pool is **absent**: the
+without the session's holidays, on which no slot writes a pool —
+orchestrator.md "US market holidays", "Mainland and Hong Kong holidays") ⇒ the pool is **absent**: the
 opportunity layer is treated as empty, while core coverage falls back to
 `core.<session>.yaml` directly — holdings never lose brief coverage because a
 builder broke. The ledger's `inputs.pool` records the path/date actually

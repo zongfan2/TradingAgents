@@ -57,6 +57,7 @@ from pipeline.common import (
     LOG_FIELD_SEPARATOR,
     SESSIONS,
     atomic_write,
+    exchange_closed,
     locked_append,
     position_snapshot_stale,
     session_date,
@@ -635,7 +636,7 @@ def post_catalyst_due(
     recorded by the brief an earlier catalyst row served (``window_end_of``;
     a brief written after the event may name the next event or ``none``) —
     ended within ``post_catalyst_sessions`` of the session's slot days (this
-    one counted; a NYSE holiday has no us slot and is not counted)."""
+    one counted; a holiday without a slot is not counted)."""
     limit = settings.post_catalyst_sessions
     if limit <= 0 or info.brief_date != slot_date:
         return None
@@ -2162,6 +2163,16 @@ def run_slot(
         jobs = [build_manual_job(manual, macro, inspect(manual))]
     else:
         pool_ref, core_tickers, opportunity_tickers = load_pool_inputs(config, session, slot_date)
+        # Yesterday's brief could still trigger one of these. A core name of a
+        # session without core analysis keeps its everyday reason.
+        analysed = core_tickers if session in settings.core_analysis_sessions else []
+        closed = [t for t in (*analysed, *opportunity_tickers) if exchange_closed(t, slot_date)]
+        for ticker in closed:
+            reason = f"its exchange is closed on {date_iso}"
+            logger.info("%s: not analysed — %s", ticker, reason)
+            untriggered.append((ticker, "exchange-closed", reason, {}))
+        core_tickers = [t for t in core_tickers if t not in closed]
+        opportunity_tickers = [t for t in opportunity_tickers if t not in closed]
         ledger_rows = read_decision_rows(config.ledger_dir)
         core_run, core_skipped = select_core_runs(
             normalize_tickers(core_tickers, "core"),

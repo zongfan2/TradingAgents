@@ -95,20 +95,31 @@ def test_a_priceless_row_before_a_priced_one_is_not_a_tail():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(("newest", "curr", "us", "elsewhere"), [
-    ("2026-12-03", "2026-12-04", False, False),  # a normal pre-market run
-    ("2026-12-04", "2026-12-04", False, False),  # after the close
-    ("2026-11-25", "2026-11-27", False, False),  # Thanksgiving: one weekday missing
-    ("2026-12-04", "2026-12-07", False, False),  # a weekend
-    ("2026-12-02", "2026-12-04", True, False),   # one session missing: only the NYSE's calendar is known
-    ("2026-12-02", "2026-12-07", True, True),    # two weekdays missing
-    ("2026-11-19", "2026-11-24", True, True),    # SNDK 11-24: silently five days stale
+@pytest.mark.parametrize(("newest", "curr", "us", "mainland", "hong_kong", "elsewhere"), [
+    ("2026-12-03", "2026-12-04", False, False, False, False),  # a normal pre-market run
+    ("2026-12-04", "2026-12-04", False, False, False, False),  # after the close
+    ("2026-12-04", "2026-12-07", False, False, False, False),  # a weekend
+    ("2026-11-25", "2026-11-27", False, True, True, False),    # Thanksgiving: Shanghai and Hong Kong traded
+    ("2026-12-24", "2026-12-28", False, True, False, False),   # Christmas Friday: Shanghai traded
+    ("2026-09-30", "2026-10-08", True, False, True, True),     # the mainland's National Day week
+    ("2026-12-02", "2026-12-04", True, True, True, False),     # one session missing: seen where the days are known
+    ("2026-12-02", "2026-12-07", True, True, True, True),      # two weekdays missing
+    ("2026-11-19", "2026-11-24", True, True, True, True),      # SNDK 11-24: silently five days stale
 ])
-def test_a_frame_that_stops_before_the_last_session_is_incomplete(newest, curr, us, elsewhere):
+def test_a_frame_that_stops_before_the_last_session_is_incomplete(newest, curr, us, mainland, hong_kong, elsewhere):
     priced = pd.DataFrame({"Date": [pd.Timestamp(newest)], "Close": [1.0]})
-    for symbol, incomplete in (("SNDK", us), ("BRK-B", us), ("0700.HK", elsewhere), ("SHOP.TO", elsewhere),
-                               ("BTC-USD", elsewhere), ("GC=F", elsewhere)):
+    for symbol, incomplete in (("SNDK", us), ("BRK-B", us), ("600519.SS", mainland), ("000001.SZ", mainland),
+                               ("0700.HK", hong_kong), ("SHOP.TO", elsewhere), ("BTC-USD", elsewhere),
+                               ("GC=F", elsewhere)):
         assert (su.incomplete_reason(priced, [], pd.Timestamp(curr), symbol) is not None) is incomplete, symbol
+
+
+@pytest.mark.unit
+def test_a_year_without_its_holidays_lets_one_weekday_pass():
+    priced = pd.DataFrame({"Date": [pd.Timestamp("2099-01-05")], "Close": [1.0]})  # a Monday
+    for symbol in ("0700.HK", "600519.SS"):
+        assert su.incomplete_reason(priced, [], pd.Timestamp("2099-01-07"), symbol) is None
+        assert su.incomplete_reason(priced, [], pd.Timestamp("2099-01-08"), symbol) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -545,6 +556,7 @@ def test_a_home_relative_log_path_is_the_same_file_for_writer_and_review(env, mo
 
 RUN_DAY = date(2026, 12, 16)  # a Wednesday
 PRE_MARKET = datetime(2026, 12, 16, 11, 0, tzinfo=timezone.utc)  # 06:00 New York
+CN_SLOT = datetime(2026, 12, 16, 0, 30, tzinfo=timezone.utc)  # 08:30 Shanghai
 #: Twenty weekdays ending with the last finished session, 2026-12-15.
 DAYS = [day.strftime("%Y-%m-%d") for day in pd.bdate_range(end="2026-12-15", periods=20)]
 
@@ -789,16 +801,31 @@ def test_another_exchange_s_missing_session_is_not_a_us_holiday(mu, ticker, refe
 
 @pytest.mark.unit
 @pytest.mark.parametrize("ticker", ["0700.HK", "600519.SS", "000001.SZ"])
-def test_cn_and_hk_are_exempt_from_the_newest_session_rule_only(mu, ticker):
-    mu["yahoo"] = _rising(DAYS[:-4])  # these markets close for whole weeks
-    assert ar.default_ohlcv_fetcher(ticker, RUN_DAY, now=PRE_MARKET) == (115.0, 1.0)
+def test_a_cn_or_hk_plan_needs_its_exchange_s_last_session(mu, monkeypatch, ticker):
+    assert ar.default_ohlcv_fetcher(ticker, RUN_DAY, now=CN_SLOT) == (119.0, 1.0)
+    mu["yahoo"] = _rising(DAYS[:-4])
+    for path in mu["dir"].glob("*.csv"):
+        path.unlink()  # the day file of the first read
+    assert ar.default_ohlcv_fetcher(ticker, RUN_DAY, now=CN_SLOT) == (None, None)
+    # In a year without their holidays they are exempt: they close for whole weeks.
+    monkeypatch.setattr(su, "holidays", lambda symbol, year: None)
+    assert ar.default_ohlcv_fetcher(ticker, RUN_DAY, now=CN_SLOT) == (115.0, 1.0)
     assert ar.default_ohlcv_fetcher("AMD", RUN_DAY, now=PRE_MARKET) == (None, None)
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(("ticker", "reference"), [("600519.SS", (119.0, 1.0)), ("0700.HK", (None, None))])
+def test_the_session_after_a_long_holiday_has_a_price_reference(mu, ticker, reference):
+    """The mainland was closed from 10-01 to 10-07, Hong Kong on 10-01 only."""
+    mu["yahoo"] = _rising([day.strftime("%Y-%m-%d") for day in pd.bdate_range(end="2026-09-30", periods=20)])
+    now = datetime(2026, 10, 8, 0, 30, tzinfo=timezone.utc)  # 08:30 Shanghai
+    assert ar.default_ohlcv_fetcher(ticker, date(2026, 10, 8), now=now) == reference
+
+
+@pytest.mark.unit
 def test_a_listed_hole_fails_a_cn_or_hk_plan_too(mu):
-    mu["yahoo"] = [*_rising(DAYS[:-4]), (DAYS[-4], None)]
-    assert ar.default_ohlcv_fetcher("0700.HK", RUN_DAY, now=PRE_MARKET) == (None, None)
+    mu["yahoo"] = [(day, None if day == DAYS[-4] else close) for day, close in _rising(DAYS)]
+    assert ar.default_ohlcv_fetcher("0700.HK", RUN_DAY, now=CN_SLOT) == (None, None)
 
 
 @pytest.mark.unit

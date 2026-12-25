@@ -47,6 +47,7 @@ RATING_NAMES = {"Buy": "强烈看多", "Overweight": "看多", "Hold": "中性",
 SKIP_REASONS = (
     ("core-unchanged", "近几日已分析且无新变化，不重复"),
     ("below-threshold", "机会池分数 <{threshold}，未评估"),
+    ("exchange-closed", "所在交易所当天休市"),
     ("core-session-off", "{market}核心股本时段不分析"),
 )
 #: Triggered (or unrecorded) names without a decision: their own group,
@@ -537,7 +538,8 @@ def _tickers(config: PipelineConfig, session: str, slot_date: date
              ) -> tuple[list[_Ticker], float | None, bool, bool]:
     """Every ticker of the slot's own session (a wrong-session nominee is
     skipped: brief paths carry no session) with a brief for the slot's date
-    or a decision; a malformed funnel row is skipped, never the digest."""
+    or a decision, or left out for its exchange's holiday; a malformed funnel
+    row is skipped, never the digest."""
     from pipeline.funnel import snapshot_path
 
     raw = _read(snapshot_path(config.state_dir, session, slot_date))
@@ -566,7 +568,7 @@ def _tickers(config: PipelineConfig, session: str, slot_date: date
             brief = _read(config.ticker_brief_dir / ticker / f"{slot_date.isoformat()}.md")
             final = entry.get("final")
             item = _Ticker(ticker, stages, brief, slot_date, final if isinstance(final, str) else None)
-            if brief is None and item.decide is None:
+            if brief is None and item.decide is None and item.trigger != "exchange-closed":
                 continue
             out.append(item)
         except Exception as exc:  # one malformed row never costs the digest
@@ -957,7 +959,8 @@ def stopped_lines(previous: dict[str, Any], tickers: list, analysed: list, held:
                   threshold: str, last_slot: date | None = None) -> list[str]:
     """Names analysed in the slot before (``last_slot``), not analysed now, with
     why (held names have their own alerts; a core name skipped as unchanged
-    is still followed). Shown once, on the first slot they drop out."""
+    and a name whose exchange is closed are still followed). Shown once, on
+    the first slot they drop out."""
     if not previous or last_slot is None:
         return []
     # Only names analysed in the slot just before: a drop is shown once, on
@@ -973,8 +976,8 @@ def stopped_lines(previous: dict[str, Any], tickers: list, analysed: list, held:
         if str(record.date)[:10] != last_day or upper in now or upper in held_u:
             continue
         t = by_ticker.get(upper)
-        if t is not None and t.trigger in ("core-unchanged", "core-session-off"):
-            continue  # a core name is still followed: it reruns once its brief or price changes
+        if t is not None and t.trigger in ("core-unchanged", "core-session-off", "exchange-closed"):
+            continue  # still followed: it reruns once its brief or price changes, or its exchange opens
         if t is None:
             why = "今日不在股票池（无简报）"
         elif t.trigger == "below-threshold":

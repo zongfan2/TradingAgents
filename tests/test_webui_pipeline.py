@@ -112,6 +112,13 @@ def test_a_nyse_holiday_is_stale_for_cn_only(psrv, monkeypatch):
 
 
 @pytest.mark.unit
+def test_a_mainland_and_hong_kong_holiday_is_stale_for_us_only(psrv, monkeypatch):
+    _clock(psrv, monkeypatch, "2027-02-08T15:00:00")  # Lunar New Year Monday: NY 10:00, Shanghai 23:00
+    sessions = psrv.get_pipeline_status()["sessions"]
+    assert sessions["us"]["stale"] is True and sessions["cn"]["stale"] is False
+
+
+@pytest.mark.unit
 def test_started_slot_suppresses_staleness_and_running_passes_through(psrv, monkeypatch):
     _clock(psrv, monkeypatch, "2026-08-05T15:00:00")  # us-local Wed 11:00
     _write_status(psrv, "us", {

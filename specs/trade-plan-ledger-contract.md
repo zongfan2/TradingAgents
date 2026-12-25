@@ -50,11 +50,12 @@ the source can differ from the one the analyst was served);
 same read. When either cannot be established a BUY plan is invalid: fewer than 15
 finished bars exist, a listed bar among those 15 lacks a usable Open, High, Low
 or Close, or the newest bar is not the latest finished regular NYSE session's
-(a one-off closure fails that last rule as a missing session does). A symbol of
-another exchange must reach the latest finished weekday instead; CN/HK
-symbols are exempt from the rule (week-long closures): their
-newest bar may be up to 10 calendar days old (specs/ohlcv-fallback.md "Plan
-validator").
+(a one-off closure fails that last rule as a missing session does). A `.SS`,
+`.SZ` or `.HK` symbol must reach its own exchange's latest finished session, by
+the announced holidays (2026-12-26); in a year not recorded it is exempt from
+the rule, and its newest bar may be up to 10 calendar days old. A symbol of any
+other exchange must reach the latest finished weekday (specs/ohlcv-fallback.md
+"Plan validator").
 
 - BUY: `stop < entry_zone[0] ≤ entry_zone[1] < min(targets)`; entry mid within
   ±10% of last close; stop distance (entry mid − stop) within
@@ -320,9 +321,9 @@ runner checks those closes separately (above).
   fill rate can leave it out); else ⇒ `session_unread: true` (a suspension,
   a delisting or a vendor hole) — unknown. Both are unfilled with no S8a
   verdict, and final once 3 slot days have passed since written
-  with nothing changing — counted in the session's local dates (its weekdays,
-  for `us` without the NYSE's regular holidays since 2026-12-25: no slot runs
-  on one), so every verdict is re-read on at least two slots: the one-time backfill
+  with nothing changing — counted in the session's local dates (its weekdays
+  without the holidays on which it has no slot: for `us` since 2026-12-25, for
+  `cn` since 2026-12-26), so every verdict is re-read on at least two slots: the one-time backfill
   draws it on its first read (every legacy row is weeks old), and a vendor
   hole in that one read gets those slots to heal. Each is logged with the run. An empty
   ticker read (a failed or unparsable fetch) is no evidence: no execution

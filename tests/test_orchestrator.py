@@ -1011,6 +1011,19 @@ def test_end_of_slot_summary_always_sent(tmp_path):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(("session", "day", "noted"), [
+    ("cn", date(2098, 12, 26), True), ("us", date(2098, 12, 26), False), ("cn", SLOT_DATE, False)])
+def test_the_cn_summary_asks_for_the_holidays_of_a_year_nobody_added(tmp_path, session, day, noted):
+    """Without them the cn slot runs on every weekday, holidays included."""
+    config = make_config(tmp_path)
+    notifier, sent = recording_notifier()
+    orchestrator.Orchestrator(config, session, slot_date=day, registry=full_fake_registry(), runner=FakeRunner(),
+                              notifier=notifier, clock=clock).run_slot()
+    summary = next(m for m in (" ".join(argv) for argv in sent) if f"slot {session} {day}" in m)
+    assert ("; no 2099 holidays recorded for .SS/.SZ/.HK (RUNBOOK §8)" in summary) is noted
+
+
+@pytest.mark.unit
 def test_end_of_slot_summary_omits_plan_counts_without_a_runner_summary(tmp_path):
     """A hard-failed step 6 produced no summary line — the notification keeps
     the component counts and names the failure instead of inventing zeros."""
@@ -1083,6 +1096,17 @@ def test_watchdog_expects_no_us_slot_on_a_nyse_holiday(tmp_path):
     now = datetime(2026, 12, 25, 15, 0, tzinfo=timezone.utc)  # NY 10:00, Shanghai 23:00
     assert orchestrator.run_watchdog(config, clock=lambda: now, notifier=notifier) == 0
     assert [" ".join(argv).count("cn slot for 2026-12-25 has not started") for argv in sent] == [1]
+
+
+@pytest.mark.unit
+def test_watchdog_expects_no_cn_slot_when_both_its_exchanges_are_closed(tmp_path):
+    config = make_config(tmp_path)
+    for day, missed in (("2027-02-08", ["us"]), ("2027-02-10", ["cn", "us"])):  # Hong Kong is back on the 10th
+        notifier, sent = recording_notifier()
+        now = datetime.fromisoformat(f"{day}T15:00:00+00:00")  # New York 10:00, Shanghai 23:00
+        assert orchestrator.run_watchdog(config, clock=lambda now=now: now, notifier=notifier) == 0
+        text = " ".join(" ".join(argv) for argv in sent)
+        assert [s for s in ("cn", "us") if f"{s} slot for {day} has not started" in text] == missed
 
 
 @pytest.mark.unit

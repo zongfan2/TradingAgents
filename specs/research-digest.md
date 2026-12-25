@@ -90,18 +90,21 @@ line) was hard to read: the user asked why a name with no position was
   post-catalyst follow-up (its trigger stage flags `post-catalyst`,
   specs/analysis-runner.md "Trigger rules") carries `（事件后跟踪）` after its
   catalyst, since its score alone would not explain the analysis. Held names
-  (their own alerts) and core names skipped as unchanged or session-off
-  (still followed: they rerun once the brief or price changes) are not
+  (their own alerts), core names skipped as unchanged or session-off and,
+  since 2026-12-26, names whose exchange is closed (still followed: they
+  rerun once the brief or price changes, or the exchange opens) are not
   listed.
 - **Macro**: the revision-bound eval verdict and each of sections 1–6's
   Impact direction (one phrase when all six agree), found by the contract's
   heading rule.
 - **Tickers** — every ticker of the slot's own session (a wrong-session
   nominee is skipped: brief paths carry no session) with a brief for the
-  slot date or a decision; a malformed row is skipped, never the digest —
-  grouped by outcome. One without a brief for the slot date reads `（无当日简报）`:
-  the run may have been served an earlier one (contract staleness rule; AMD
-  on 2026-12-17), which the digest neither assumes nor shows.
+  slot date or a decision, or left out for its exchange's holiday
+  (`exchange-closed`, orchestrator.md "Mainland and Hong Kong holidays"); a
+  malformed row is skipped, never the digest — grouped by outcome. An analysed
+  one without a brief for the slot date reads `（无当日简报）`: the run may have
+  been served an earlier one (contract staleness rule; AMD on 2026-12-17),
+  which the digest neither assumes nor shows.
   - **已分析**: the decision of the arm that trades (the brief arm's latest
     decide event when there is one; the stage keeps a paired ticker's
     strongest arm) in plain words, and whether an order follows decided by
@@ -196,7 +199,7 @@ line) was hard to read: the user asked why a name with no position was
     trigger → `无分析结果（运行失败或被中止）`, no code → `无分析结果（原因未记录）`.
   - **未触发**: one line per trigger code (`core-unchanged`,
     `below-threshold` — not evaluated by the cost rule; the label shows the
-    snapshot's trigger threshold in force —,
+    snapshot's trigger threshold in force —, `exchange-closed` — `所在交易所当天休市` —,
     `core-session-off` — naming the slot's own market —, else `其他`) listing ticker and score.
   - Catalyst type and window in Chinese (`MM-DD`, ranges `~`); a window
     wholly before the slot date already happened and is dropped.

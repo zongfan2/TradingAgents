@@ -18,7 +18,10 @@ state is created or deleted anywhere.
   for manual runs). Reads the pool per the pool contract's reading rule
   (newest ≤ date, staleness warning, `pool_max_staleness_days` cap with
   core-yaml fallback); exits distinctly only when even the fallback yields no
-  tickers.
+  tickers. Without `--tickers`, a name whose exchange is closed that day while
+  another of the session's trades gets no brief (2026-12-26, funnel code
+  `exchange-closed`; orchestrator.md "Mainland and Hong Kong holidays"); a slot
+  left with none is an empty, successful run.
 - **R2 — Render**: `prompts/ticker_deep_search.md` with `{{DATE}}`,
   `{{TICKER}}`, `{{SESSION}}`, `{{GENERATOR}}` (US names: plus the
   pre-fetched news, filings and earnings date block, specs/us-news-feed.md), and the pool entry's

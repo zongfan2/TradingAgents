@@ -359,6 +359,22 @@ def test_a_nyse_holiday_skips_the_us_slot_only(tmp_path):
 
 
 @pytest.mark.unit
+def test_the_cn_slot_skips_only_a_holiday_of_both_its_exchanges(tmp_path):
+    config = make_config(tmp_path)
+
+    def fire(day):
+        at = datetime(day.year, day.month, day.day, 0, 30, tzinfo=timezone.utc)  # 08:30 Shanghai
+        assert orchestrator.run_slot_if_due(
+            config, "cn", clock=lambda: at, registry=placeholder_registry(), runner=forbidden_runner,
+            notifier=orchestrator.Notifier(enabled=False)) == 0
+
+    fire(date(2027, 2, 8))  # Lunar New Year on both
+    assert not orchestrator.status_file_path(config, "cn").exists()
+    fire(date(2027, 2, 5))  # the mainland is closed, Hong Kong trades half the day
+    assert read_status(config, "cn")["slot"]["date"] == "2027-02-05"
+
+
+@pytest.mark.unit
 def test_custom_slot_time_flows_from_config_to_gate_and_plists(tmp_path):
     sessions = {"cn": SessionSchedule("09:00"), "us": SessionSchedule("09:00")}
     config = make_config(tmp_path, sessions=sessions)

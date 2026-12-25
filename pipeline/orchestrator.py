@@ -57,6 +57,7 @@ from pipeline.common import (
     append_log_line,
     atomic_write,
     closed_day,
+    missing_holidays,
     session_date,
     sha256_file,
     to_utc_iso,
@@ -1370,6 +1371,8 @@ class Orchestrator:
                 )
             if self._analysis_llm:
                 message += f"; {self._analysis_llm}"
+        if note := missing_holidays(self.session, self.slot_date):
+            message += f"; {note} (RUNBOOK §8)"
         if problems:
             message += "; failures: " + ", ".join(problems)
         self._alert_failed_analysis()
@@ -2077,7 +2080,7 @@ def run_slot_if_due(
     """The launchd wrapper entry: window gate + trading-day gate, then the slot.
 
     Exits 0 without side effects outside the window (a DST-shifted fire), on a
-    session-tz weekend or a regular NYSE holiday (us), or when the slot lock is
+    session-tz day without a slot (:func:`closed_day`), or when the slot lock is
     already held (double fire).
     """
     clock = clock or _utc_now
@@ -2232,8 +2235,8 @@ def run_watchdog(
     notifier: Notifier | None = None,
 ) -> int:
     """Hourly: if a trading day's slot has not started by slot_time + 1h
-    (session tz; no slot is expected on a weekend, nor for us on a NYSE
-    holiday), notify — at most once per session/day (marker file, since each
+    (session tz; none is expected on a weekend or a holiday of the session),
+    notify — at most once per session/day (marker file, since each
     watchdog fire is a fresh process). A missed slot is never silent."""
     clock = clock or _utc_now
     notifier = notifier or make_notifier(config)
@@ -2309,7 +2312,7 @@ def _daily_review(config: PipelineConfig, now: datetime) -> None:
 
 def _alertable_days(session: str, at_time: str, now: datetime) -> list[date]:
     """Session-local trading days whose ``at_time`` + grace deadline has passed
-    (a weekend or a NYSE holiday has no slot to miss: :func:`closed_day`).
+    (a weekend or a holiday has no slot to miss: :func:`closed_day`).
 
     A time within WATCHDOG_GRACE of midnight has its deadline on the NEXT
     calendar day, so yesterday must be checked too: a day is alertable from

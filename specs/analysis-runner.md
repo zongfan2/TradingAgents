@@ -15,7 +15,9 @@ everything upstream只是 preparing its inputs.
 
 ## Trigger rules
 
-Per session slot, from the day's pool file:
+Per session slot, from the day's pool file, without the names whose exchange is
+closed that day while another of the session's trades (2026-12-26, funnel code
+`exchange-closed`; orchestrator.md "Mainland and Hong Kong holidays"):
 
 - **core**: every member, every slot (holdings risk is never skipped) —
   except the cost cuts of specs/llm-cost.md R6: a session outside
@@ -47,7 +49,7 @@ Per session slot, from the day's pool file:
     rows served (`inputs.ticker_brief.path`: a brief written after the event
     may name the next event or `none` instead) — is within
     `post_catalyst_sessions` slot days of the slot (the slot day counted; a
-    NYSE holiday has no us slot and is not, orchestrator.md).
+    holiday without a slot is not, orchestrator.md).
 
   It is a `catalyst` job (no new ledger trigger value) flagged
   `post-catalyst`, brief arm only — never paired (a macro `fail` slot runs

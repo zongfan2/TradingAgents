@@ -29,7 +29,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from pipeline import daily_bars
-from pipeline.common import atomic_write, closed_day, nyse_calendar
+from pipeline.common import atomic_write, closed_day, market_calendar
 from pipeline.config import PipelineConfig, load_config
 
 logger = logging.getLogger("pipeline.daily_review")
@@ -687,7 +687,7 @@ def closes(tickers: set[str], fetch=None, budget_s: float = PRICE_BUDGET_S, *, f
             else:
                 if fill_close:
                     series, was_filled = fill_day_close(ticker, series, day, now, quote, unfilled)
-            if traded and nyse_calendar().is_us_listing(ticker):
+            if traded and market_calendar().is_us_listing(ticker):
                 other = None if second is None else second.series(ticker, series, traded)
                 if other is not None:
                     series, was_filled = other, False
@@ -1401,6 +1401,8 @@ def build_facts(config: PipelineConfig, day: date, *, prices: dict | None = None
             "analysis_errors": sum(1 for r in names if r["decision"] == "ERROR"),
             "execute_outcomes": dict(sorted(_count(r["execute"] for r in names if r["execute"]).items())),
         }
+        if no_slot := closed_day(session, day):  # only cn: the review runs on US trading days
+            facts[session]["no_slot"] = no_slot
         if unread := gate_unread(config, session, day):
             facts[session]["gate_unread"] = unread
     kinds = _error_kinds(config, day)
@@ -1473,6 +1475,7 @@ RULES_IN_EFFECT = (
     ("core-unchanged", "核心股简报无变化、上次 HOLD、价格未大动时跳过；单日 ≥5% 或累计 ≥8% 的价格异动强制重新分析 ——"
                        "异动按上一交易日收盘判断，分析在开盘前完成，所以当天盘中的大涨大跌要到下一个时段才触发，这是预期行为"),
     ("core-session-off", "A股/港股核心股按配置不分析，A股/港股只研究不下单"),
+    ("exchange-closed", "A股/港股时段里，所在交易所当天休市的股票不采集、不分析，另一地的照常"),
 )
 RULES_WITHOUT_CODE = (
     "每笔买入都是带止损和第一目标止盈的括号单，仓位按交易计划给出的账户风险比例（0.1%–2%）计算；",
@@ -1531,6 +1534,7 @@ A股/港股的基准（510300.SS、2800.HK）的 unfilled 原因是 no-session�
 美股（复盘只在美股交易日运行）出现这类原因则是数据故障；previous-close-missing 表示当天收盘有但前一日收盘缺失，涨跌算不出）；
 core_analysed 为 false 的市场按配置只做催化剂触发的研究，核心股不采集、不分析
 （trigger 为 core-session-off），这是有意设计，不要当作问题或遗漏报告；
+no_slot 只在 cn 当天没有时段时出现（内地和香港的交易所都休市），这时没有宏观简报、个股和分析是正常的，不是遗漏；
 brief_used 不为空表示分析用的是那一天的旧简报（当天简报缺失时按合约沿用前一天的）；
 未分析却大幅波动的股票（missed_moves）；宏观判断；分析出错的原因分类（unrecorded 表示出错但没有留下用量记录、原因未知，常见于调用前就被拒，如认证失败）；账户、持仓与成交；
 以及最近 {sessions} 个交易日的滚动统计（scoreboard 里的 horizons：决策后 1d/3d/5d 个交易日相对基准的超额收益，
@@ -1933,7 +1937,7 @@ def due(config: PipelineConfig, now: datetime) -> date | None:
     from pipeline.funnel import snapshot_path
 
     local = now.astimezone(NY)
-    last_session = nyse_calendar().last_nyse_session(local.date() - timedelta(days=1))
+    last_session = market_calendar().last_nyse_session(local.date() - timedelta(days=1))
     for back in range(max(LOOKBACK_DAYS, (local.date() - last_session).days), -1, -1):
         day = local.date() - timedelta(days=back)
         if day.weekday() >= 5 or (back == 0 and local.time() < REVIEW_AFTER):

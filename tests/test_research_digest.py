@@ -1,7 +1,7 @@
 """Research digest — specs/research-digest.md."""
 
 import json
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1237,6 +1237,21 @@ def test_the_core_session_off_label_names_the_slots_market(tmp_path, session, ti
     write_slot(cfg, session, briefs={ticker: ticker_brief(ticker, 3.0, "m — m.")},
                tickers=[entry(ticker, trigger="core-session-off")])
     assert f"• {market}核心股本时段不分析：{ticker} 3.0" in build(cfg, session)
+
+
+@pytest.mark.unit
+def test_a_name_of_a_closed_exchange_is_listed_with_the_reason_not_as_dropped(tmp_path):
+    """Hong Kong closed, Shanghai open: no brief was written for 0981.HK."""
+    cfg = config(tmp_path)
+    write_slot(cfg, "cn", briefs={"688981.SS": ticker_brief("688981.SS", 5.0, "mixed — m.")},
+               tickers=[entry("0981.HK", collect="exchange-closed", trigger="exchange-closed"),
+                        entry("688981.SS", trigger="below-threshold")])
+    before = DAY - timedelta(days=1)  # analysed in the slot before
+    (cfg.state_dir / "funnel" / "cn" / f"{before}.json").write_text('{"tickers": []}', encoding="utf-8")
+    write_decision(cfg, ticker="0981.HK", session="cn", plan=None, date_iso=before.isoformat(), decision="HOLD")
+    lines = build(cfg, "cn").splitlines()
+    assert "未触发（2）" in lines and "• 所在交易所当天休市：0981.HK" in lines
+    assert not any("停止跟踪" in line or "今日不在股票池" in line for line in lines)
 
 
 def held_slot(cfg, *, mu_plan=SELL_PLAN, **mu_row):

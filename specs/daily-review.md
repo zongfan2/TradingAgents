@@ -73,6 +73,11 @@ prompt):
   configuration (llm-cost R6; cn today) lists its core names
   `core-session-off`, and the prompt tells the model this is by design, not
   a fault to report;
+- `no_slot` (2026-12-26, in the cn block only when it applies): why cn had no
+  slot that day — the mainland's and Hong Kong's exchanges were both closed
+  (orchestrator.md "Mainland and Hong Kong holidays") — so the model does not
+  report the missing macro brief and names. With one of them closed, the rules
+  in force explain its names' code `exchange-closed`;
 - per us/cn name of the day: brief impact word, catalyst score, eval verdict,
   trigger code, decision and PM rating, execute outcome, the day's close
   change and excess vs the benchmark (SPY / 510300.SS — the CSI 300 ETF: Yahoo serves the 000300.SS index

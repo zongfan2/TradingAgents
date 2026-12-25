@@ -27,7 +27,7 @@ from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from pipeline.common import atomic_write, nyse_calendar, to_utc_iso
+from pipeline.common import atomic_write, market_calendar, to_utc_iso
 
 logger = logging.getLogger(__name__)
 
@@ -134,7 +134,7 @@ def news_hours(as_of: date) -> int:
     """How far back the news go: to the us slot before ``as_of``'s, and at
     least :data:`NEWS_HOURS`. No slot runs on a NYSE holiday, so after a long
     weekend 72 hours would miss the day of the last one."""
-    previous = nyse_calendar().last_nyse_session(as_of - timedelta(days=1))
+    previous = market_calendar().last_nyse_session(as_of - timedelta(days=1))
     return max(NEWS_HOURS, 24 * (as_of - previous).days)
 
 

@@ -49,6 +49,7 @@ CODES: dict[str, frozenset[str] | None] = {
             "not-collected-watch",
             "opportunity-dropped-stale-pool",
             "not-collected-core-off",  # specs/llm-cost.md R8
+            "exchange-closed",  # specs/orchestrator.md "Mainland and Hong Kong holidays"
         }
     ),
     "evaluate": frozenset(
@@ -66,6 +67,7 @@ CODES: dict[str, frozenset[str] | None] = {
             "budget-dropped",
             "already-done",
             "macro-fail-feeds-only",
+            "exchange-closed",
             # specs/llm-cost.md R6: core runs cut to save cost
             "core-session-off",
             "core-unchanged",

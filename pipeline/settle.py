@@ -141,8 +141,8 @@ SCALE_TOLERANCE = 0.12
 EXECUTION_GAP_SESSIONS = 5
 #: An inferred verdict (``session_unread`` or ``session_closed``) keeps its
 #: row open until this many of the session's slot days have passed since it
-#: was written (``slot_days``: its weekdays, for ``us`` without the NYSE's
-#: regular holidays), so a Friday verdict is re-read Monday and Tuesday
+#: was written (``slot_days``: its weekdays without the holidays that have no
+#: slot), so a Friday verdict is re-read Monday and Tuesday
 #: whatever the slot clock's jitter: the one-time backfill draws it on its
 #: first read (every legacy row is weeks old), and that read may be the one
 #: with the vendor hole.

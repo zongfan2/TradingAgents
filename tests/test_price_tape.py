@@ -168,13 +168,27 @@ def test_a_nyse_holiday_is_not_a_missing_session():
 
 
 @pytest.mark.unit
-def test_cn_and_hk_tapes_keep_the_weekday_rule():
-    """Their exchanges trade on US holidays and close on days no rule gives."""
+def test_cn_and_hk_tapes_do_not_follow_the_nyse():
+    """Their exchanges traded on Thanksgiving."""
     bars = _around_thanksgiving(date(2026, 11, 26))
     for ticker in ("600256.SS", "000001.SZ", "0700.HK"):
         assert pt.previous_session(date(2026, 11, 27), ticker) == date(2026, 11, 26)
         assert pt.render_tape(ticker, date(2026, 11, 27), fetch=lambda t: bars) == pt.UNAVAILABLE
         assert "| 2026-11-27 | 105.00 | — |" in pt.render_tape(ticker, date(2026, 11, 30), fetch=lambda t: bars)
+
+
+@pytest.mark.unit
+def test_a_mainland_or_hong_kong_holiday_is_not_a_missing_session():
+    """Until 2026-12-26 the first brief after one had no tape."""
+    bars = [(date(2026, 12, d), 100.0 + d) for d in (22, 23, 24)]
+    monday = date(2026, 12, 28)  # Hong Kong had closed on Friday for Christmas, the mainland had not
+    assert "| 2026-12-24 | 124.00 | +0.81% |" in pt.render_tape("0981.HK", monday, fetch=lambda t: bars)
+    assert pt.render_tape("688981.SS", monday, fetch=lambda t: bars) == pt.UNAVAILABLE
+    # The move across Lunar New Year is one session's.
+    around = [(date(2027, 2, 3), 99.0), (date(2027, 2, 4), 100.0), (date(2027, 2, 15), 110.0)]
+    assert "| 2027-02-15 | 110.00 | +10.00% ⚠ |" in pt.render_tape(
+        "688981.SS", date(2027, 2, 16), fetch=lambda t: around)
+    assert "| 2027-02-15 | 110.00 | — |" in pt.render_tape("0981.HK", date(2027, 2, 16), fetch=lambda t: around)
 
 
 @pytest.mark.unit

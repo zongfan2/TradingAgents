@@ -23,7 +23,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from pipeline.common import locked_append, nyse_calendar, to_utc_iso
+from pipeline.common import locked_append, market_calendar, to_utc_iso
 
 logger = logging.getLogger("pipeline.daily_bars")
 
@@ -82,7 +82,7 @@ def last_final_session(now: datetime) -> date:
     """The newest regular NYSE session whose bar is final at ``now``."""
     local = now.astimezone(_NEW_YORK)
     day = local.date() if local.time() >= _FINAL_AT else local.date() - timedelta(days=1)
-    return nyse_calendar().last_nyse_session(day)
+    return market_calendar().last_nyse_session(day)
 
 
 def _history(ticker: str, period: str):
@@ -188,13 +188,13 @@ def read(ticker: str, period: str, sessions: int, *, with_splits: bool = False,
         first = yahoo(ticker, period)
     except Exception as exc:
         first, error = DailyBars(), exc
-    if not nyse_calendar().is_us_listing(ticker):
+    if not market_calendar().is_us_listing(ticker):
         if error is not None:
             raise error
         return replace(first, gap=_unpriced(first.rows, UNPRICED_WINDOW))
     window = [last_final_session(now)]
     while len(window) < sessions:
-        window.append(nyse_calendar().last_nyse_session(window[-1] - timedelta(days=1)))
+        window.append(market_calendar().last_nyse_session(window[-1] - timedelta(days=1)))
     first = replace(first, rows=tuple(bar for bar in first.rows if bar[0] <= window[0]))
     reason = type(error).__name__ if error is not None else _incomplete(first.rows, window)
     if reason is None:

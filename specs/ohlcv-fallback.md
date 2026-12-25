@@ -26,11 +26,13 @@ A Yahoo OHLCV frame (after the look-ahead filter to the requested date) is
 1. **Priceless tail** — a row dated on or before the requested date, after
    the newest row with a Close, has no Close (the session is listed, its
    prices are missing); or
-2. **Short** — it stops too early. A US listing's newest priced row must be
-   that of the last regular NYSE session before the requested date
-   (orchestrator.md "US market holidays"); a one-off closure, which that
-   calendar does not know, only costs one fallback attempt that is discarded
-   as not newer (rule 4). For any other symbol the newest priced row must not
+2. **Short** — it stops too early. The newest priced row must be that of the
+   exchange's last regular session before the requested date where that is
+   known: the NYSE's for a US listing (orchestrator.md "US market holidays"),
+   the announced days for `.SS`, `.SZ` and `.HK` ("Mainland and Hong Kong
+   holidays", 2026-12-26). A one-off closure, which no calendar knows, only
+   costs one fallback attempt that is discarded as not newer (rule 4). For any
+   other symbol, or in a year not recorded, the newest priced row must not
    be `INCOMPLETE_MIN_MISSING_WEEKDAYS` (2) or more weekdays before the
    requested date: a normal pre-market run misses 0 weekdays, a one-day
    holiday 1. Until 2026-12-25 US listings followed the weekday rule too, so
@@ -127,15 +129,17 @@ fallback rules as `load_ohlcv`, applied to finished sessions only.
 - **Last finished session.** The rule is the price tape's (specs/price-tape.md):
   the newest bar must be that of the last regular NYSE session up to that day
   (2026-12-25, orchestrator.md "US market holidays"; the last weekday until
-  then, so no BUY plan was valid on the first session after a holiday), or of
-  the last weekday for a symbol of another exchange. A missing session has
+  then, so no BUY plan was valid on the first session after a holiday), of the
+  last mainland or Hong Kong session for `.SS`, `.SZ` and `.HK` (2026-12-26), or
+  of the last weekday for a symbol of another exchange. A missing session has
   asked the fallback first (rule 2); when that does not reach the last
   finished session either, the check fails, where the graph runs on. So it
   does after a one-off closure, which the calendar does not know.
-- **CN/HK exception.** `.SS`, `.SZ` and `.HK` symbols skip the last-session rule
-  only (their markets close for whole weeks): a newest bar up to the stale
-  guard's 10 calendar days old is tolerated, so an omitted session can go
-  unseen there. Those plans never reach the execution adapter.
+- **CN/HK exception.** In a year whose holidays are not recorded, `.SS`, `.SZ`
+  and `.HK` symbols skip the last-session rule only (their markets close for
+  whole weeks): a newest bar up to the stale guard's 10 calendar days old is
+  tolerated, so an omitted session can go unseen there. Until 2026-12-26 this
+  held for every year. Those plans never reach the execution adapter.
 - Reads are serialized in the runner: `yf.download` collects its result in
   module globals, so two concurrent ticker jobs could swap prices.
 - Its event-log lines carry the analysis date, like the graph's.
@@ -303,8 +307,8 @@ on an incomplete frame is appended to that file as one JSON line:
    the fallback, the plan is checked on the fallback rows; a partial or
    priceless run-day row never selects the source, so the graph's frame and
    vendor may differ, during the session or after a cache refresh. It never
-   uses an unfinished bar, a window across a listed hole, or (CN/HK aside) a
-   series that stops before the last finished session; without usable data it
+   uses an unfinished bar, a window across a listed hole, or a series that stops
+   before the last finished session (CN/HK aside in a year not recorded); without usable data it
    returns none and the BUY plan is invalid. The graph's own read rules do not
    change.
 10. The plan validator never reads a Yahoo or Alpaca day file written before

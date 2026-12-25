@@ -21,7 +21,7 @@ from collections.abc import Callable, Sequence
 from datetime import date, datetime, timedelta
 
 from pipeline import daily_bars
-from pipeline.common import nyse_calendar
+from pipeline.common import market_calendar
 
 logger = logging.getLogger("pipeline.price_tape")
 
@@ -40,12 +40,12 @@ def previous_session(day: date, ticker: str) -> date:
     """The last session before ``day`` in the ticker's market: the tape must
     reach it. Market data can lag for a ticker and its whole market together
     (no bar listed at all), which no comparison with the market's own data can
-    see, so the rule is a calendar: the NYSE's regular one for a US listing,
-    the weekdays for any other exchange's (cn/hk announce their holidays year
-    by year). A day only the exchange knew to be closed (a one-off closure, a
-    cn/hk holiday) then makes the next tape unavailable — a missed tape, never
-    a tape a session short."""
-    return nyse_calendar().last_session(ticker, day - timedelta(days=1))
+    see, so the rule is a calendar: the regular one of the NYSE, the mainland
+    and Hong Kong for their symbols, the weekdays for any other exchange's. A
+    day only the exchange knew to be closed (a one-off closure, a year whose
+    holidays are not recorded) then makes the next tape unavailable — a missed
+    tape, never a tape a session short."""
+    return market_calendar().last_session(ticker, day - timedelta(days=1))
 
 
 Bar = tuple[date, float]  # (session date, close)

@@ -52,9 +52,11 @@ state — no schedule entries are ever created or deleted by code.
     notification for that session/day. This catches sleep/wake-coalesced
     launchd fires that land outside the wrapper window — a missed slot is
     never silent.
-- Weekdays only (weekday computed in the session's timezone), and no us slot
-  on a NYSE holiday (next section). The adapter's S8 market-state guard stays
-  the last word: it skips every new submission on a closed market (D17).
+- Weekdays only (weekday computed in the session's timezone), no us slot on a
+  NYSE holiday and no cn slot on a day the mainland and the Hong Kong
+  exchanges are both closed (next two sections). The adapter's S8 market-state
+  guard stays the last word: it skips every new submission on a closed market
+  (D17).
   Previously placed GTC orders resting at the broker are broker behavior, not
   new submissions.
 - The user accepted that the cn slot's analysis tail may finish shortly after
@@ -72,7 +74,7 @@ had a price tape and no core run could be skipped.
   full-day holidays from the exchange's own rules (no table, no network; 2026
   and 2027 checked against nyse.com, 1986–2100 against pandas' rules). It is
   the only definition; every reader below uses it. Standard library only:
-  `pipeline.common.nyse_calendar()` loads the file by its path, because the
+  `pipeline.common.market_calendar()` loads the file by its path, because the
   orchestrator and the web UI never import `tradingagents` (its `__init__`
   loads `.env` into the process and imports langchain).
 - `pipeline.common.closed_day(session, day)` says why a session has no slot
@@ -98,9 +100,54 @@ had a price tape and no core run could be skipped.
   market can trade on a NYSE holiday, so that bar missing is missing data.
 - Not known: a **one-off closure** (a day of mourning, a storm) still counts
   as a session. The slot runs, S8 blocks orders, and the readers above miss a
-  bar the next day, which they treat as missing data. **cn/hk holidays** are
-  announced year by year by the exchanges, so cn slots still run on them.
+  bar the next day, which they treat as missing data.
 - An early close (13:00) is a session.
+
+### Mainland and Hong Kong holidays (2026-12-26)
+
+The cn session covers two exchange groups with holidays of their own and knew
+none of them. From 2026-09-25 to 10-19 the ledger got 59 decisions on names
+whose exchange was closed that day, and by 12-25 the brief store held 21 such
+briefs. A cn slot costs about $0.85, and on the first session after a holiday a
+name would get no price tape (0981.HK on 12-28, after Hong Kong's Christmas).
+
+- **Table.** No rule gives these holidays; the exchanges announce them year by
+  year. `market_calendar.py` holds the closed weekdays of `.SS`/`.SZ` and of
+  `.HK` for 2026 and 2027, copied from the Shanghai exchange's notices of
+  2025-12-22 and 2026-12-23 (Shenzhen's calendar has the same days), HKEX's
+  circular CT/077/26 (2027) and the Hong Kong government's general holidays
+  (2026). Checked against Yahoo's bars from 2026-01-01 to 12-25: 600519.SS,
+  688981.SS, 000001.SZ, 0700.HK and 0981.HK have a row on every other weekday and
+  none on these.
+- **Both closed: no slot.** `closed_day("cn", day)`; in 2027 on 01-01, 02-08,
+  02-09, 04-05, 06-09 and 10-01. The watchdog, the web UI, the pool's age and
+  every count of slot days follow it, as they do for the us session.
+- **One closed: the slot runs for the other's names** (19 more weekdays in
+  2027). `pipeline.common.exchange_closed(ticker, day)` names the ones left out:
+  the collector writes no brief for them and the runner starts no run, each
+  recorded as `exchange-closed` (decision-funnel.md; the core of a session that
+  does not analyse it keeps its everyday codes). The digest lists them as
+  `所在交易所当天休市`. They stay in the pool, whose scores and streaks go on as on
+  any other day. A name asked for by hand (`--tickers`, `--ticker`) is not held
+  back, and neither is any name in a manual run on a day without a slot.
+- **Last session.** `last_session` follows the table for these symbols: the
+  price tape, the core-skip's price move, the plan validator and the
+  completeness check of the daily bars.
+- **A year not in the table** keeps the rules from before it: every weekday is
+  a session, and the validator exempts these symbols. A holiday then costs a
+  slot or a tape, never a trading day. From a week before such a year on, the
+  cn slot's summary says `no 2028 holidays recorded for .SS/.SZ/.HK`; RUNBOOK.md
+  §8 says where to read them. HKEX publishes a year's days in June, the
+  mainland's exchanges in the last ten days of December.
+- A half day in Hong Kong is a session. A one-off closure is not known, as for
+  the NYSE.
+- **Prior art** (specs/README.md rule 6): gerrymanoim/exchange_calendars @
+  `eb6e13dbd430` (Apache-2.0) also hard-codes Shanghai's holidays per announced
+  year. Design taken: the last known year is explicit. It raises beyond that
+  year; a slot must not, so here the old rule applies and the summary says so.
+  No code copied, and no dependency: it needs pandas, which the orchestrator
+  and the web UI do not load, and a new release every December. Its days for
+  2026 are the same; it had none for 2027 yet.
 
 ## Deferred us execution (2026-10-20)
 
@@ -396,15 +443,18 @@ summary is assembled in planned-job order.
    evaluated in the session's tz and rejects other hours; the slot date and
    trading-day gate resolve in the session's tz (Sunday-evening Chicago fire ⇒
    Monday cn slot; on a NYSE holiday the us slot exits 0 and writes nothing
-   while the cn slot runs); `--print-schedule` matches the generated files;
+   while the cn slot runs; the cn slot does so only when the mainland and Hong
+   Kong are both closed, and with one of them closed leaves out its names);
+   `--print-schedule` matches the generated files;
    double-fire dedupe via the lockfile. The Windows-task target emits UTF-16
    task XML (cn 08:30; us 20:30 and 21:30 on an Asia/Shanghai host; hourly
    watchdog), runs `orchestrator slot`/`watchdog` inside the named distro and
    user from the repo root, rejects unsafe distro/user names and quoted
    paths, and never spawns `schtasks`.
 3. Watchdog: a fixture day with no started slot by `slot_time`+1h notifies
-   exactly once; a started slot suppresses it, and so does a NYSE holiday for
-   us. With `execution_time` set, a
+   exactly once; a started slot suppresses it, and so does a day without a
+   slot (a NYSE holiday for us, one of both exchanges for cn). With
+   `execution_time` set, a
    still-deferred step 7 at `execution_time`+1h notifies exactly once.
 4. Settle: fixture ledger + prices produce contract-valid outcomes rows;
    plan-replay first-touch and ambiguity cases covered; settle performs zero

@@ -158,8 +158,8 @@ caches common prefixes automatically. Behavior is otherwise unchanged
   neither shares nor open orders for the broker-normalized ticker;
   its latest scheduled brief-arm decision (manual and ERROR rows
   ignored, latest attempt wins) is a HOLD at most 4 trading days old
-  (the session's slot days since it, this one included: no weekend, no NYSE
-  holiday for us — so every core ticker gets a full run at least weekly) **and was decided on a known position**: a row with the
+  (the session's slot days since it, this one included: no weekend, no
+  holiday without a slot — so every core ticker gets a full run at least weekly) **and was decided on a known position**: a row with the
   ledger's `position_unknown` (a HOLD only because the position state was
   `UNKNOWN`, whether held back or answered by the agents) is still the latest
   decision but authorizes no skip, and an older HOLD behind it is not used

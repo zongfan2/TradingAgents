@@ -627,8 +627,8 @@ def _session_staleness(
     session: str, slot_time: str, status: dict | None, now: datetime
 ) -> tuple[bool, str | None]:
     """Staleness rule: red when the session has no slot started by
-    ``slot_time`` + 1h on its local trading day (no weekend, no NYSE holiday
-    for us) — evaluated in the SESSION timezone (the host tz never
+    ``slot_time`` + 1h on its local trading day (no weekend, no holiday
+    without a slot) — evaluated in the SESSION timezone (the host tz never
     participates; orchestrator watchdog rule).
     Mirrors ``run_watchdog``'s two-day scan: a slot within an hour of
     midnight has its deadline on the NEXT calendar day, so yesterday's

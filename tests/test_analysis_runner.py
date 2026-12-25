@@ -334,6 +334,37 @@ def test_catalyst_threshold_gates_opportunity(tmp_path):
 
 
 @pytest.mark.unit
+def test_names_of_a_closed_exchange_are_not_analysed(tmp_path):
+    """On 2027-02-05 the mainland is closed and Hong Kong trades: the brief of
+    the day before, which the reader still serves, triggers nothing."""
+    config = make_config(tmp_path)
+    day = date(2027, 2, 5)
+    write_pool(config, "cn", day, core=("600183.SS", "0700.HK"), opportunity=(("688981.SS", 9.0), ("0981.HK", 9.0)))
+    macro = write_brief(config.macro_brief_dir / "2027-02-05.cn.md")
+    write_eval(macro, "pass")
+    paths = {}
+    for ticker, name in (("688981.SS", "2027-02-04.md"), ("0981.HK", "2027-02-05.md")):
+        paths[ticker] = write_brief(config.ticker_brief_dir / ticker / name, catalyst_score=9.0)
+        write_eval(paths[ticker], "pass")
+    events = ar.FunnelEvents(config.state_dir, "cn", day, "analysis_runner")
+    child = FakeChild()
+    run(config, make_resolvers(macro, paths), child, session="cn", slot=day, funnel=events)
+    assert sorted(spec.ticker for spec in child.specs) == ["0700.HK", "0981.HK"]
+    assert {(e["ticker"], e["code"]) for e in events.emitted if e["stage"] == "trigger" and e["outcome"] == "excluded"
+            } == {("600183.SS", "exchange-closed"), ("688981.SS", "exchange-closed")}
+    # Without core analysis in the session a core name keeps its everyday reason, as at collect.
+    events = ar.FunnelEvents(config.state_dir, "cn", day, "analysis_runner")
+    run(config, make_resolvers(macro, paths), FakeChild(), session="cn", slot=day, funnel=events, force=True,
+        settings=ar.RunnerSettings(ab_pairing="off", core_analysis_sessions=("us",)))
+    assert {e["ticker"]: e["code"] for e in events.emitted if e["stage"] == "trigger"} == {
+        "600183.SS": "core-session-off", "0700.HK": "core-session-off", "688981.SS": "exchange-closed",
+        "0981.HK": "catalyst"}
+    # A run asked for by hand is not held back.
+    run(config, make_resolvers(macro, paths), child, session="cn", slot=day, manual_ticker="688981.SS")
+    assert child.specs[-1].ticker == "688981.SS"
+
+
+@pytest.mark.unit
 def test_catalyst_suppressed_on_eval_fail_and_absent_brief(tmp_path):
     config = make_config(tmp_path)
     write_pool(config, "us", SLOT, core=(), opportunity=(("BAD", 9.0), ("NOBRIEF", 9.0)))

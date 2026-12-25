@@ -13,7 +13,7 @@ from stockstats import wrap
 from yfinance.exceptions import YFRateLimitError
 
 from .config import get_config
-from .market_calendar import is_us_listing, last_session
+from .market_calendar import holidays, last_session
 from .symbol_utils import NoMarketDataError, normalize_symbol, session_for_ticker
 from .utils import safe_ticker_component
 
@@ -30,7 +30,7 @@ MAX_OHLCV_STALE_DAYS = 10
 # at all (weekend, holiday) cannot trigger a download on every call.
 OHLCV_CACHE_TTL_SECONDS = 900
 
-# Outside the US, whose holidays are known, a frame whose newest priced row is
+# Where an exchange's holidays are not known, a frame whose newest priced row is
 # this many weekdays or more before the requested date is incomplete
 # (specs/ohlcv-fallback.md): a normal pre-market run misses 0 weekdays, a
 # one-day market holiday 1.
@@ -233,16 +233,17 @@ def incomplete_reason(
 ) -> str | None:
     """Why a priced frame of ``canonical`` (``Date`` column, rows on or before
     the requested date) cannot be trusted to reach ``curr_date_dt``; None when
-    it can. A US listing must reach the last regular session before that date;
-    other markets' holidays are not known, so there a missing weekday passes."""
+    it can. It must reach its exchange's last regular session before that date;
+    where the holidays are not known, one missing weekday passes."""
     if tail:
         shown = ", ".join(day.strftime("%Y-%m-%d") for day in tail[:3])
         return f"no prices for {shown}{' …' if len(tail) > 3 else ''}"
     if priced is None or priced.empty or "Date" not in priced.columns:
         return "no priced rows"
     newest = pd.to_datetime(priced["Date"]).max().normalize()
-    if is_us_listing(canonical):
-        expected = last_session(canonical, curr_date_dt.date() - timedelta(days=1))
+    before = curr_date_dt.date() - timedelta(days=1)
+    if holidays(canonical, before.year) is not None:
+        expected = last_session(canonical, before)
         if newest.date() < expected:
             return f"newest priced row is {newest.date()}, expected {expected}"
         return None
@@ -427,7 +428,7 @@ def load_finished_ohlcv(
     but the source too is chosen on the rows up to ``last_day``: a partial or
     priceless later bar never moves the check to another vendor, so the
     analysis may have been served a different one. Unlike ``load_ohlcv``,
-    never serves a US frame that stops before the last finished session, a
+    never serves a frame that stops before the last finished session, a
     window with a listed but unusable bar in it, or fewer than ``bars`` bars:
     raises NoMarketDataError instead. ``final_at`` (timezone-aware) is when the
     newest of those bars became final: a cache file written before it is
@@ -444,12 +445,13 @@ def load_finished_ohlcv(
     frame = loaded.frame.sort_values("Date").drop_duplicates(subset="Date", keep="last")
     if frame.empty:
         raise NoMarketDataError(symbol, canonical, f"no priced rows on or before {last_day}")
-    # The price tape's rule: the newest bar must be the last regular NYSE
-    # session's (the last weekday's for another exchange's symbol), so a one-off
-    # closure fails like a missing session. CN/HK close for whole weeks and are
-    # exempt; the 10-day stale guard covers them.
+    # The price tape's rule: the newest bar must be its exchange's last regular
+    # session's (the last weekday's where the holidays are not known), so a
+    # one-off closure fails like a missing session. CN/HK close for whole weeks:
+    # in a year without their holidays the 10-day stale guard has to do.
     newest, expected = frame["Date"].iloc[-1].date(), last_session(canonical, day.date())
-    if session_for_ticker(canonical) == "us" and newest < expected:
+    exempt = session_for_ticker(canonical) == "cn" and holidays(canonical, day.year) is None
+    if newest < expected and not exempt:
         raise NoMarketDataError(
             symbol, canonical, f"newest finished bar is {newest}, expected {expected} (a missing session)"
         )

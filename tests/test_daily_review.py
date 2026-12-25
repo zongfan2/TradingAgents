@@ -1280,6 +1280,16 @@ def test_the_review_prompt_lists_the_rules_in_force(tmp_path, archive, monkeypat
 
 
 @pytest.mark.unit
+def test_a_day_without_a_cn_slot_is_a_fact_not_a_gap(tmp_path, monkeypatch):
+    """2027-02-08: Lunar New Year in Shanghai and Hong Kong, a session in New York."""
+    cfg = config(tmp_path)
+    facts = {day: dr.build_facts(cfg, day, prices={}) for day in (date(2027, 2, 8), date(2027, 2, 10))}
+    assert facts[date(2027, 2, 8)]["cn"]["no_slot"] == "a mainland and Hong Kong holiday"
+    assert "no_slot" not in facts[date(2027, 2, 8)]["us"] and "no_slot" not in facts[date(2027, 2, 10)]["cn"]
+    assert "no_slot" in dr.REVIEW_PROMPT and "所在交易所当天休市的股票不采集、不分析" in dr.rules_text({})
+
+
+@pytest.mark.unit
 def test_the_hk_benchmark_is_the_tracker_fund_and_a_missed_session_is_never_guessed():
     assert dr.BENCHMARKS["hk"] == "2800.HK"
     series = [(date(2026, 11, 2), 24000.0)]  # lacks 11-03 and 11-04

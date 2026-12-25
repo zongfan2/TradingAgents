@@ -208,13 +208,13 @@ def session_for_ticker(ticker: str) -> str:
 
 
 @functools.cache
-def nyse_calendar() -> ModuleType:
+def market_calendar() -> ModuleType:
     """``tradingagents/dataflows/market_calendar.py`` (standard library only),
     loaded by its path: importing it through its package would run
     ``tradingagents/__init__`` — a dotenv load that changes ``os.environ``, and
     langchain — in the orchestrator and the web UI, which import neither."""
     path = Path(__file__).resolve().parent.parent / "tradingagents" / "dataflows" / "market_calendar.py"
-    spec = importlib.util.spec_from_file_location("pipeline._nyse_calendar", path)
+    spec = importlib.util.spec_from_file_location("pipeline._market_calendar", path)
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load {path}")
     module = importlib.util.module_from_spec(spec)
@@ -223,15 +223,35 @@ def nyse_calendar() -> ModuleType:
 
 
 def closed_day(session: str, day: date) -> str | None:
-    """Why ``session`` has no slot on ``day`` (its local date): a weekend, or
-    a regular NYSE holiday for ``us``; None on a trading day. The cn and hk
-    exchanges announce their holidays year by year, so none is known here and
-    a cn slot still runs on them (specs/orchestrator.md "US market holidays")."""
+    """Why ``session`` has no slot on ``day`` (its local date): a weekend, a
+    regular NYSE holiday for ``us``, a holiday of both the mainland and the Hong
+    Kong exchanges for ``cn``; None on a trading day (specs/orchestrator.md "US
+    market holidays", "Mainland and Hong Kong holidays")."""
     if day.weekday() >= 5:
         return "a weekend"
-    if session == "us" and not nyse_calendar().is_nyse_session(day):
+    calendar = market_calendar()
+    if session == "us" and not calendar.is_nyse_session(day):
         return "a NYSE holiday"
+    if session == "cn" and not any(calendar.is_session(suffix, day) for suffix in _CN_SUFFIXES):
+        return "a mainland and Hong Kong holiday"
     return None
+
+
+def exchange_closed(ticker: str, day: date) -> bool:
+    """Whether a slot on ``day`` leaves ``ticker`` out: its exchange has a
+    holiday while another of its session's trades. False on a day without a
+    slot, where a manual run keeps every name."""
+    return closed_day(session_for_ticker(ticker), day) is None and not market_calendar().is_session(ticker, day)
+
+
+def missing_holidays(session: str, day: date) -> str | None:
+    """The slot summary's note when, a week after ``day``, the ``cn`` session is
+    in a year whose holidays nobody has added yet (RUNBOOK.md §8), else None."""
+    if session != "cn":
+        return None
+    year = (day + timedelta(days=7)).year
+    missing = [suffix for suffix in _CN_SUFFIXES if market_calendar().holidays(suffix, year) is None]
+    return f"no {year} holidays recorded for {'/'.join(missing)}" if missing else None
 
 
 def slot_days(session: str, after: date, through: date) -> int:

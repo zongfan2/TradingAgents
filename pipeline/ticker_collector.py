@@ -67,6 +67,7 @@ from pipeline.common import (
     SESSIONS,
     archive_existing,
     atomic_write,
+    exchange_closed,
     locked_append,
     render_template,
     session_date,
@@ -868,13 +869,19 @@ def collect_all(
     jobs, pool_result = resolve_jobs(
         pool_dir, session, as_of, pool_max_staleness_days, collect_core=collect_core
     )
+    closed: list[str] = []
     prefailed: list[TickerOutcome] = []
-    if tickers is not None:
+    if tickers is None:
+        closed = [job.ticker for job in jobs if exchange_closed(job.ticker, as_of)]
+        jobs = [job for job in jobs if job.ticker not in closed]
+        if closed:
+            logger.info("exchange closed on %s, not collected: %s", as_of, ", ".join(closed))
+    else:  # asked for by hand: collected whatever the day
         jobs, prefailed = _subset_jobs(jobs, tickers)
         for outcome in prefailed:
             logger.warning("requested ticker %s: %s", outcome.ticker, outcome.reason)
             _log(log_path, as_of, session, outcome.ticker, "-", "-", "failed")
-    if not jobs and not prefailed and collect_core:
+    if not jobs and not prefailed and not closed and collect_core:
         raise NoTickersError(
             f"no tickers to collect for session '{session}' on {as_of.isoformat()} — "
             f"pool absent/empty and core.{session}.yaml yields none"
@@ -916,6 +923,7 @@ def collect_all(
         pool_result,
         subset=tickers is not None,
         core_off=not collect_core,
+        closed=closed,
     )
     return summary
 
@@ -928,6 +936,7 @@ def _emit_collect_funnel(
     *,
     subset: bool,
     core_off: bool = False,
+    closed: Sequence[str] = (),
 ) -> None:
     """Decision-funnel events (spec decision-funnel R1): one per collected
     ticker, plus the pool tickers collection never reaches on purpose.
@@ -954,6 +963,8 @@ def _emit_collect_funnel(
                 outcome.reason or "",
                 sources_count=outcome.sources_count, catalyst_score=outcome.catalyst_score,
             )
+    for ticker in closed:
+        events.emit("collect", ticker, "excluded", "exchange-closed", f"its exchange is closed on {summary.date}")
     if subset or pool is None:
         return  # a manual subset says nothing about the layers it skipped
     if core_off:
