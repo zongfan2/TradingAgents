@@ -78,8 +78,8 @@ def _offline_alpaca_bars(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _offline_news_feed(monkeypatch):
-    """Tests are offline: the US news feed never reaches Alpaca or EDGAR (a
-    test that needs a feed injects its own fetches)."""
+    """Tests are offline: the US news feed never reaches Alpaca, EDGAR or
+    Yahoo (a test that needs a feed injects its own fetches)."""
     from pipeline import news_feed
 
     def offline(*args, **kwargs):
@@ -87,6 +87,7 @@ def _offline_news_feed(monkeypatch):
 
     monkeypatch.setattr(news_feed, "_news_client", offline)
     monkeypatch.setattr(news_feed, "_http_get", offline)
+    monkeypatch.setattr(news_feed, "_yahoo_info", offline)
     monkeypatch.delenv(news_feed.FEED_ENV, raising=False)
     monkeypatch.setattr(news_feed, "_down_until", {})  # outage pauses never leak between tests
     monkeypatch.setattr(news_feed, "_cik_retry_at", 0.0)

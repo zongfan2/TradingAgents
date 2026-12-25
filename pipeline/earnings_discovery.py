@@ -67,6 +67,7 @@ BRIEF_DAYS = 3
 PRICE_BUDGET_S = 30.0
 PRICE_HISTORY_DAYS = 45
 CHECKPOINTS = (1, 3, 5, 10)
+#: The trading pool's own floor for a US name (pool-builder.md stage 3).
 LIQUIDITY_USD = 20_000_000
 VOLUME_MULTIPLE = 2.0
 LEAD_OVER_SPY = 0.05
@@ -392,6 +393,11 @@ ALIASES = {"Nvidia": "NVDA", "NVIDIA": "NVDA", "Micron": "MU", "Apple": "AAPL", 
            "Oracle": "ORCL", "Tesla": "TSLA", "Netflix": "NFLX", "Palantir": "PLTR", "Salesforce": "CRM",
            "Adobe": "ADBE", "Amazon": "AMZN", "Microsoft": "MSFT", "Alphabet": "GOOGL", "Google": "GOOGL",
            "Intel": "INTC", "Qualcomm": "QCOM", "FedEx": "FDX", "Nike": "NKE", "Costco": "COST"}
+#: Papers a brief quotes ("a New York Times report"); their own news still
+#: matches by ticker.
+_PUBLISHERS = {"new york times", "thomson reuters"}
+#: A citation, ``[Thomson Reuters](https://…)``: its label names the source.
+_CITATION_RE = re.compile(r"\[[^\]\n]*\]\(\s*https?://[^)\s]*\)")
 _URL_TEXT_RE = re.compile(r"https?://[^\s)\]>]+")
 _CASHTAG_RE = re.compile(r"(?<![\w$])\$([A-Z]{2,5})\b")
 _EXCHANGE_RE = re.compile(r"\((?:NASDAQ|Nasdaq|NYSE)\s*:\s*([A-Z]{1,5})\)")
@@ -421,6 +427,8 @@ def _name_index(companies: Companies) -> dict[str, tuple[list[str], str]]:
         elif all(w.lower() in _GENERIC for w in words):
             continue
         key = " ".join(words).lower()
+        if key in _PUBLISHERS:
+            continue
         if key in found and found[key][1] != symbol:
             shared.add(key)
         found[key] = (words, symbol)
@@ -430,7 +438,7 @@ def _name_index(companies: Companies) -> dict[str, tuple[list[str], str]]:
 def find_mentions(text: str, companies: Companies, index: dict | None = None) -> dict[str, str]:
     """symbol -> what matched (a name or tag from the text's own vocabulary)."""
     index = _name_index(companies) if index is None else index
-    text = _URL_TEXT_RE.sub(" ", text)
+    text = _URL_TEXT_RE.sub(" ", _CITATION_RE.sub(" ", text))
     lowered = text.lower()
     found: dict[str, str] = {}
     for symbol in [*_CASHTAG_RE.findall(text), *_EXCHANGE_RE.findall(text)]:
@@ -858,7 +866,8 @@ def _prune(root: Path, pool: dict, cutoff: str) -> None:
         row["leads"] = {d: v for d, v in row["leads"].items() if d >= cutoff}
         row["disclosures"] = [d for d in row["disclosures"]
                               if d["file_date"] >= cutoff or not _archive(root, symbol, row, d)]
-        row["mentions"] = [m for m in row["mentions"] if m["brief"][:10] >= cutoff]
+        row["mentions"] = [m for m in row["mentions"] if m["brief"][:10] >= cutoff
+                           and m["matched"].lower() not in _PUBLISHERS]  # kept from before that rule
         if not row["disclosures"]:
             row.pop("lookup_misses", None)  # the next filing starts afresh
         if not (row["leads"] or row["disclosures"] or row["mentions"]):
@@ -943,6 +952,25 @@ def _shortlist(rows: list[dict], label: Callable[[dict], str] = lambda c: c["sym
     return names + (f" 等（另 {extra} 只）" if extra > 0 else "")
 
 
+def _thin(candidate: dict, coverage: dict) -> bool:
+    """Traded too little for the trading pool's own floor. A name without a
+    volume had no bars, unless some price request failed: then it is unknown."""
+    volume = candidate.get("avg_dollar_volume")
+    if volume is None:
+        return coverage["prices"]["status"] in ("ok", "unavailable")
+    return volume < LIQUIDITY_USD
+
+
+def _names(rows: list[dict], coverage: dict, label: Callable[[dict], str] = lambda c: c["symbol"]) -> str:
+    """The count, the names liquid enough to list, and the rest as a number."""
+    liquid = [c for c in rows if not _thin(c, coverage)]
+    thin = f"成交额不足 {LIQUIDITY_USD / 1e4:g} 万美元或无行情"
+    if not liquid:
+        return f"{len(rows)} 只，均{thin}"
+    rest = len(rows) - len(liquid)
+    return f"{len(rows)} 只：{_shortlist(liquid, label)}" + (f"；另 {rest} 只{thin}" if rest else "")
+
+
 def _move(candidate: dict) -> str:
     follow = candidate["disclosure"].get("followup") or {}
     moves = " ".join(f"{k} {v * 100:+.1f}%" for k, v in sorted(
@@ -980,9 +1008,9 @@ def digest_text(candidates: list[dict], coverage: dict) -> list[str]:
     disclosed = [c for c in candidates if c["tier"] <= 2]
     lines = ["🔎 财报发现（仅研究，不下单、不改交易池）"]
     if disclosed:
-        lines.append(f"• 已披露 8-K 2.02（未必为最终业绩）{len(disclosed)} 只："
-                     + _shortlist(disclosed, lambda c: c["symbol"] + ("★" if c["tier"] == 1 else "")))
-    followed = [c for c in disclosed if any(
+        lines.append("• 已披露 8-K 2.02（未必为最终业绩）"
+                     + _names(disclosed, coverage, lambda c: c["symbol"] + ("★" if c["tier"] == 1 else "")))
+    followed = [c for c in disclosed if not _thin(c, coverage) and any(
         isinstance(v, float) for v in ((c["disclosure"].get("followup") or {}).get("checkpoints") or {}).values())]
     followed.sort(key=lambda c: not (c["tier"] == 1 or c["disclosure"]["followup"].get("reversal")))
     if followed:
@@ -993,11 +1021,12 @@ def digest_text(candidates: list[dict], coverage: dict) -> list[str]:
         lines.append(_whole_items(head, [_move(c) for c in followed], DIGEST_FOLLOWED))
     others = [c for c in candidates if c["tier"] in (3, 4)]
     if others:
-        lines.append(f"• 同行/简报提及 {len(others)} 只：{_shortlist(others)}")
+        lines.append(f"• 同行/简报提及 {_names(others, coverage)}")
     upcoming = [c for c in candidates if c["tier"] == 5]
     if upcoming:
-        lines.append(f"• 待发布（日历线索，未核实）{len(upcoming)} 只：{_shortlist(upcoming)}")
-    missed = [c for c in candidates if c["tier"] <= 4 and c["in_trading_pool"] is False]
+        lines.append(f"• 待发布（日历线索，未核实）{_names(upcoming, coverage)}")
+    missed = [c for c in candidates
+              if c["tier"] <= 4 and c["in_trading_pool"] is False and not _thin(c, coverage)]
     compared = coverage.get("pool") or {}
     old = f"（{compared['as_of'][5:]} 旧池）" if compared.get("status") == "stale" else ""
     if any(c["in_trading_pool"] is None for c in candidates):

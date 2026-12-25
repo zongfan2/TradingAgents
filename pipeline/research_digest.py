@@ -23,6 +23,7 @@ import json
 import logging
 import re
 import subprocess
+import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -416,6 +417,9 @@ class _Ticker:
         except (TypeError, ValueError):
             self.score = None
         self.catalyst = _catalyst(meta, slot_date)
+        #: The brief's days of an earnings catalyst still ahead ([]: no date).
+        self.earnings_days = (sorted(_WINDOW_DATE.findall(str(meta.get("catalyst_window") or "")))
+                              if self.catalyst and meta.get("catalyst_type") == "earnings" else None)
         self.has_brief = brief is not None
         self.body = body if brief is not None else ""
         self.decide = _decide_event(stages.get("decide"))
@@ -468,6 +472,23 @@ class _Ticker:
                  "（事件后跟踪）" if self.follow_up else ""]
         return " ".join(part for part in parts if part)
 
+    def note_line(self, note: str) -> str:
+        """The summary under the name's line, led by the brief's own direction:
+        a summary gives the manager's view and leaves the brief's out."""
+        impact = _last_impact(self.body)
+        return f"  简报{impact[0]}：{note}" if impact else f"  {note}"
+
+    def mark_earnings(self, report: Any | None) -> None:
+        """Say beside the brief's earnings date what Yahoo lists: that it is
+        only expected, that it is set, or another date. No mark: not checked."""
+        if report is None or self.earnings_days is None:
+            return
+        listed = sorted({report.start.isoformat(), report.end.isoformat()})
+        if self.earnings_days and self.earnings_days[0] <= listed[-1] and listed[0] <= self.earnings_days[-1]:
+            self.catalyst += "（预计）" if report.estimate else "（雅虎：已定）"
+        else:
+            self.catalyst += f"（雅虎：{'~'.join(day[5:] for day in listed)}{'，预计' if report.estimate else ''}）"
+
     def summary_input(self, plan: Any | None) -> str | None:
         """The source text for this name's summary; None when there is none
         to summarize (no brief, or an analysis error)."""
@@ -493,6 +514,20 @@ class _Ticker:
         if self.trigger == "eval-fail":
             parts.append("The brief failed its accuracy evaluation, so it was not analysed.")
         return "\n".join(part for part in parts if part)
+
+
+#: No earnings date is asked for after this many seconds (one read takes about
+#: 0.2 s, at most news_feed.PART_TIMEOUT_S); the names left go unmarked.
+EARNINGS_BUDGET_S = 5.0
+
+
+def _mark_earnings(tickers: list[_Ticker], slot_date: date, now: datetime | None) -> None:
+    from pipeline.news_feed import next_report  # fails open, one pause for an outage
+
+    deadline = time.monotonic() + EARNINGS_BUDGET_S
+    for t in tickers:
+        if t.earnings_days is not None and time.monotonic() < deadline:
+            t.mark_earnings(next_report(t.ticker, slot_date, now=now))
 
 
 def _tickers(config: PipelineConfig, session: str, slot_date: date
@@ -1147,6 +1182,8 @@ def build_digest(config: PipelineConfig, session: str, slot_date: date, now: dat
         if source:
             inputs[t.ticker] = source
     macro_summary, notes = summaries(macro_text, inputs)
+    if session == "us":
+        _mark_earnings(analysed + blocked, slot_date, now)
 
     head = [f"📊 研究摘要 · {SESSION_NAMES.get(session, session)} · {slot_date.isoformat()[5:]}"]
     if held is not None:
@@ -1211,13 +1248,13 @@ def build_digest(config: PipelineConfig, session: str, slot_date: date, now: dat
             if (line := continuity_line(previous.get(t.ticker), (t.decide or {}).get("code"))) is not None:
                 lines.append(line)
             if notes.get(t.ticker):
-                lines.append(f"  {notes[t.ticker]}")
+                lines.append(t.note_line(notes[t.ticker]))
     if blocked:
         lines += ["", f"被拦下（{len(blocked)}）"]
         for t in blocked:
             lines.append(f"{t.head()} → 简报评估 fail，未分析")
             if notes.get(t.ticker):
-                lines.append(f"  {notes[t.ticker]}")
+                lines.append(t.note_line(notes[t.ticker]))
     try:
         last_slot = previous_slot(config, session, slot_date)
     except Exception:

@@ -221,7 +221,7 @@ def test_a_stale_trading_pool_is_named(tmp_path):
 
 def test_a_long_follow_up_line_keeps_whole_names_only():
     moves = {"D1": 0.1234, "D3": -0.2345, "D5": 0.3456, "D10": -0.4567}
-    candidates = [{"symbol": s, "tier": 1, "in_trading_pool": True, "disclosure": {"followup": {
+    candidates = [{"symbol": s, "tier": 1, "in_trading_pool": True, "avg_dollar_volume": 5e7, "disclosure": {"followup": {
         "basis": ed.FALLBACK_BASIS, "breakout": True, "reversal": True, "checkpoints": moves}}}
         for s in ("AAAA", "BBBB", "CCCC", "DDDD")]
     read = {"status": "ok"}
@@ -236,7 +236,7 @@ def test_a_long_follow_up_line_keeps_whole_names_only():
 
 
 def test_the_digest_marks_every_name_and_date_it_leaves_out():
-    candidates = [{"symbol": f"AA{c}", "tier": 1, "in_trading_pool": True,
+    candidates = [{"symbol": f"AA{c}", "tier": 1, "in_trading_pool": True, "avg_dollar_volume": 5e7,
                    "disclosure": {"followup": {"checkpoints": {"D1": 0.01}}}} for c in "ABCDEF"]
     read = {"status": "ok"}
     dates = ["2026-12-24", "2026-12-28", "2026-12-29", "2026-12-30", "2026-12-31",
@@ -249,6 +249,30 @@ def test_the_digest_marks_every_name_and_date_it_leaves_out():
     assert line.endswith("AAD D1 +1.0% 等") and "AAE" not in line
     assert "（SEC 缺 8 天，仅列最近 6 天：12-29、12-30、12-31、01-04、01-05、01-06）" in lines[-1]
     assert len(lines[-1]) < ed.DIGEST_LINE_CHARS
+
+
+def test_a_name_too_thin_to_trade_is_counted_not_listed():
+    """2026-12-25: 24 of 24 upcoming names and 11 of 14 disclosed ones traded
+    under the pool's own floor, and hid PAYX, AFL and KBH behind them."""
+    def name(symbol, tier, volume):
+        followup = {"followup": {"checkpoints": {"D1": 0.02}}} if tier <= 2 else None
+        return {"symbol": symbol, "tier": tier, "in_trading_pool": False, "avg_dollar_volume": volume,
+                "disclosure": followup}
+
+    candidates = [name("DJCO", 2, 17_335_409), name("PAYX", 2, 311_091_361), name("BOLD", 2, None),
+                  name("CRWD", 4, 2_769_312_889), name("BZAI", 5, 16_353_427), name("PRPH", 5, 0)]
+    read = {"status": "ok"}
+    coverage = {"calendar": read, "sec": read, "briefs": read, "prices": read}
+
+    assert ed.digest_text(candidates, coverage)[1:-1] == [
+        "• 已披露 8-K 2.02（未必为最终业绩）3 只：PAYX；另 2 只成交额不足 2000 万美元或无行情",
+        "• 相对 SPY 跟踪（★突破仅供复核）：PAYX D1 +2.0%",
+        "• 同行/简报提及 1 只：CRWD",
+        "• 待发布（日历线索，未核实）2 只，均成交额不足 2000 万美元或无行情",
+        "• 交易股票池未覆盖 2 只：PAYX、CRWD"]
+    # After a failed price request a name without a volume is unknown, not thin.
+    text = "\n".join(ed.digest_text(candidates, {**coverage, "prices": {"status": "partial"}}))
+    assert "3 只：PAYX、BOLD；另 1 只" in text and "未覆盖 3 只：PAYX、BOLD、CRWD" in text
 
 
 def test_prices_below_the_warning_share_still_show_the_count():
@@ -652,6 +676,8 @@ def test_old_entries_are_pruned_and_never_widen_the_price_window(tmp_path, monke
     pool = {"NVDA": {"cik": 1, "name": "Nvidia", "first_observed_at": "t0", "lookup_misses": 3,
                      "leads": {ago(300): {"timing": "AMC"}}, "disclosures": [filing(1, 300, "done")],
                      "mentions": [{"brief": f"{ago(300)}.cn.md", "sha256": "x", "matched": "Nvidia"}]},
+            "TRI": {"cik": 3, "name": "Thomson Reuters", "first_observed_at": "t0", "leads": {}, "disclosures": [],
+                    "mentions": [{"brief": f"{ago(4)}.cn.md", "sha256": "z", "matched": "THOMSON REUTERS"}]},
             "APP": {"cik": 2, "name": "AppLovin", "first_observed_at": "t0", "leads": {}, "mentions": [],
                     "disclosures": [filing(2, 30, "done"), filing(3, 1, "following")]}}
     mention = {"symbol": "NVDA", "brief": f"{ago(0)}.cn.md", "sha256": "y", "matched": "Nvidia"}
@@ -663,6 +689,7 @@ def test_old_entries_are_pruned_and_never_widen_the_price_window(tmp_path, monke
     ed._prune(tmp_path, pool, ago(ed.RETENTION_DAYS))
     ed.read_prices(pool, TODAY, NOW)
 
+    assert "TRI" not in pool  # a publisher's mention from before the rule
     nvda = pool["NVDA"]
     assert (nvda["leads"], nvda["disclosures"], [m["sha256"] for m in nvda["mentions"]]) == ({}, [], ["y"])
     assert nvda["first_observed_at"] == "t0" and "lookup_misses" not in nvda
@@ -731,6 +758,14 @@ def test_a_publisher_citation_is_not_a_company_mention():
     assert ed.find_mentions("S&P Global Manufacturing PMI rose to 52.", companies) == {}
     assert ed.find_mentions("$SPGI rallied.", companies) == {"SPGI": "SPGI"}
     assert ed.find_mentions("S&P Global (NYSE: SPGI) reported.", companies) == {"SPGI": "SPGI"}
+
+    companies = ed.Companies({1: ("NEW YORK TIMES CO", ["NYT"]), 2: ("THOMSON REUTERS CORP /CAN/", ["TRI"]),
+                              3: ("WisdomTree, Inc.", ["WT"]), 4: ("AppLovin Corp", ["APP"])})
+    cited = ("Nvidia rose after a New York Times report ([Thomson Reuters](https://a.test/x_(y))). "
+             "Rates held [WisdomTree](https://b.test/1).")
+    assert ed.find_mentions(cited, companies) == {}
+    named = "WisdomTree cut fees and $NYT fell. AppLovin rose [AppLovin release](https://c.test/2)."
+    assert set(ed.find_mentions(named, companies)) == {"WT", "NYT", "APP"}
 
 
 def test_a_calendar_timed_disclosure_is_not_looked_up():

@@ -28,6 +28,7 @@ def render(**kwargs):
     kwargs.setdefault("now", LIVE)
     kwargs.setdefault("news_fetch", none)
     kwargs.setdefault("filings_fetch", none)
+    kwargs.setdefault("earnings_fetch", none)
     kwargs.setdefault("env", ON)
     return nf.render_feed("NVDA", kwargs.pop("session", "us"), kwargs.pop("as_of", AS_OF), **kwargs)
 
@@ -477,3 +478,49 @@ def test_a_headline_revised_after_the_cutoff_stays_out_of_a_backfill():
     ])
     assert "revised later" not in feed
     assert "revised before" in feed and "never revised" in feed
+
+
+# N6 — the next earnings date ---------------------------------------------------
+
+
+def stamp(month, day, hour=16, year=2027):
+    """An instant of the New York day: 16:00 there is the next day in Shanghai."""
+    return int(datetime(year, month, day, hour, tzinfo=nf.NEW_YORK).timestamp())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("info", "line"), [
+    ({"earningsTimestampStart": stamp(1, 28), "earningsTimestampEnd": stamp(1, 28), "isEarningsDateEstimate": True},
+     "- 2027-01-28 — Yahoo's estimate, not announced by the company — "),
+    ({"earningsTimestampStart": stamp(1, 14, 8), "isEarningsDateEstimate": False},
+     "- 2027-01-14 — not marked as an estimate — "),
+    ({"earningsTimestampStart": stamp(1, 21), "earningsTimestampEnd": stamp(1, 26)},  # no mark: not vouched for
+     "- 2027-01-21..2027-01-26 — Yahoo's estimate, not announced by the company — "),
+    ({"earningsTimestampStart": stamp(11, 17, year=2026), "isEarningsDateEstimate": False}, None),  # already out
+    ({"earningsTimestamp": stamp(1, 28)}, None),
+    ({}, None),
+])
+def test_the_next_earnings_date_says_whether_the_company_set_it(monkeypatch, info, line):
+    asked = []
+    monkeypatch.setattr(nf, "_yahoo_info", lambda symbol: asked.append(symbol) or info)
+    feed = nf.render_feed("BRK.B", "us", AS_OF, now=LIVE, env=ON, news_fetch=none, filings_fetch=none)
+    assert asked == ["BRK-B"]
+    if line is None:
+        assert feed == ""
+    else:
+        assert feed.splitlines()[-2:] == [line + "https://finance.yahoo.com/quote/BRK-B/", nf.EARNINGS_RULE]
+        assert "{{" not in tc.render_ticker_prompt(AS_OF, "BRK.B", "us", "claude", "seed", news_feed=feed)
+
+
+@pytest.mark.unit
+def test_a_backfill_never_asks_what_yahoo_lists_now(monkeypatch):
+    monkeypatch.setattr(nf, "_yahoo_info", lambda symbol: pytest.fail("asked"))
+    assert nf.next_report("NVDA", AS_OF, now=LIVE + timedelta(days=1)) is None
+
+
+@pytest.mark.unit
+def test_a_failed_earnings_read_costs_only_its_part(caplog):
+    item = news((LIVE - timedelta(hours=1), "Nvidia news", "benzinga", "https://x.test/a"))
+    feed = render(news_fetch=item, earnings_fetch=nf.fetch_next_report)  # offline: raises
+    assert "Nvidia news" in feed and "earnings report" not in feed
+    assert caplog.text.count("earnings part dropped") == 1

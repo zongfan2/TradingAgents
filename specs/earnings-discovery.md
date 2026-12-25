@@ -60,9 +60,12 @@ several listings uses the first plain one in SEC's order.
 Brief mentions match only: `$TICK`, `(NASDAQ: TICK)`/`(NYSE: TICK)`, a unique
 company name of two or more words with at least one non-generic word, a single
 internally capitalised word (`AppLovin`), or a short alias list (Nvidia,
-Micron, …). Bare upper-case words never match. URLs are ignored. `S&P Global`
-is not matched by name: in a brief it is the publisher of a PMI or a rating;
-`$SPGI` and `(NYSE: SPGI)` still match.
+Micron, …). Bare upper-case words never match. URLs are ignored, and so is a
+citation's label (`[Thomson Reuters](https://…)`): it names the source. `S&P
+Global`, `New York Times` and `Thomson Reuters` are not matched by name: in a
+brief they publish a PMI, a rating or a report; `$SPGI` and `(NYSE: SPGI)`
+still match. Over the 134 briefs to 2026-12-25 this removed TRI (6 briefs), WT
+(3), NYT (2) and one of WFC's 3, and no other match.
 
 ## Prices and follow-up
 
@@ -129,6 +132,14 @@ after 2 in a row.
 says which day it is. Older or unreadable is `failed`: no comparison.
 
 ## Digest
+
+A name below the liquidity floor ($20 M, also the trading pool's own for a US
+name), or without bars although no price request failed, is counted and not
+listed: `14 只：PAYX、AFL、KBH；另 11 只成交额不足 2000 万美元或无行情`. The follow-up
+line and the names the trading pool misses leave it out. On 2026-12-25 all 24
+upcoming names and 11 of the 14 disclosed ones were such names, listed before
+the three that could be traded. After a failed price request a name without a
+volume is unknown and stays listed. The pool and its snapshots keep every name.
 
 Lines are at most 220 characters. The follow-up line holds up to four whole
 names (`等` marks omitted ones), so a percentage is never cut. The source line

@@ -3,6 +3,7 @@
 import json
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -192,6 +193,75 @@ def test_a_run_that_ended_at_the_trader_shows_the_research_manager_s_view(tmp_pa
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(("window", "listed", "shown"), [
+    ("2026-11-17", ((17, 17), True), "财报 11-17（预计）"),
+    ("2026-11-17", ((17, 17), False), "财报 11-17（雅虎：已定）"),
+    ("2026-11-16..2026-11-18", ((18, 20), True), "财报 11-16~11-18（预计）"),
+    ("2026-11-17", ((24, 24), True), "财报 11-17（雅虎：11-24，预计）"),  # INTC, 2026-12-25: 01-21 against 01-28
+    ("2026-11-17", ((24, 25), False), "财报 11-17（雅虎：11-24~11-25）"),
+    ("none", ((24, 24), True), "财报（雅虎：11-24，预计）"),
+    ("2026-11-17", None, "财报 11-17"),  # Yahoo lists none, or was not read
+])
+def test_an_earnings_date_says_what_yahoo_lists(tmp_path, live, monkeypatch, window, listed, shown):
+    from pipeline import news_feed
+
+    cfg = config(tmp_path)
+    book(cfg)
+    write_slot(cfg, briefs={"NVDA": ticker_brief("NVDA", 7.0, "mixed — m.", window=window),
+                            "AMD": ticker_brief("AMD", 6.0, "mixed — m.", catalyst="regulatory", window="none")},
+               tickers=[entry(t, decide=decided(cfg, t, "HOLD", "Hold", plan=None, eligible=False))
+                        for t in ("NVDA", "AMD")])
+    asked = []
+
+    def next_report(ticker, as_of, now=None):
+        asked.append((ticker, as_of))
+        if listed is not None:
+            (first, last), estimate = listed
+            return news_feed.NextReport(DAY.replace(day=first), DAY.replace(day=last), estimate)
+
+    monkeypatch.setattr(news_feed, "next_report", next_report)
+    lines = build(cfg).splitlines()
+    assert f"• NVDA 7.0 {shown} → 不买（PM 中性）" in lines and "• AMD 6.0 监管 → 不买（PM 中性）" in lines
+    assert asked == [("NVDA", DAY)]
+
+
+@pytest.mark.unit
+def test_slow_earnings_dates_leave_the_names_left_unmarked(tmp_path, live, monkeypatch):
+    from pipeline import news_feed
+
+    cfg = config(tmp_path)
+    book(cfg)
+    names = ("AMD", "NVDA", "SNDK")
+    write_slot(cfg, briefs={t: ticker_brief(t, 7.0, "mixed — m.") for t in names},
+               tickers=[entry(t, decide=decided(cfg, t, "HOLD", "Hold", plan=None, eligible=False)) for t in names])
+    clock, asked = [0.0], []
+
+    def slow(ticker, as_of, now=None):
+        asked.append(ticker)
+        clock[0] += rd.EARNINGS_BUDGET_S * 0.6
+        return news_feed.NextReport(DAY.replace(day=17), DAY.replace(day=17), True)
+
+    monkeypatch.setattr(news_feed, "next_report", slow)
+    monkeypatch.setattr(rd, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    text = build(cfg)
+    assert len(asked) == 2 and text.count("财报 11-17（预计）") == 2 and text.count("财报 11-17 →") == 1
+
+
+@pytest.mark.unit
+def test_a_summary_is_led_by_the_brief_s_own_direction(tmp_path, live, monkeypatch):
+    """SNDK, 2026-12-23 and 12-24: a bearish brief went out as 中性, the PM's view."""
+    cfg = config(tmp_path)
+    book(cfg)
+    write_slot(cfg, briefs={"SNDK": ticker_brief("SNDK", 4.5, "bearish — the export bill weighs."),
+                            "LITE": ticker_brief("LITE", 9.0, "no direction word")}, tickers=[
+        entry("SNDK", decide=decided(cfg, "SNDK", "HOLD", "Hold", plan=None, eligible=False)),
+        entry("LITE", evaluate="fail", trigger="eval-fail")])
+    monkeypatch.setattr(rd, "summaries", lambda macro, inputs: (None, {"SNDK": "法案拖累；经理中性。", "LITE": "未通过评估。"}))
+    lines = build(cfg).splitlines()
+    assert "  简报偏空：法案拖累；经理中性。" in lines and "  未通过评估。" in lines
+
+
+@pytest.mark.unit
 def test_an_order_follows_only_what_the_adapter_would_place(tmp_path, live):
     cfg = config(tmp_path)
     book(cfg, held=["MU"])
@@ -322,8 +392,8 @@ def test_chinese_summaries_follow_their_lines_and_their_absence_costs_nothing(tm
     monkeypatch.setattr(rd, "_run_summary", run)
     lines = build(cfg, "us").splitlines()
     assert lines[2] == "  要点：利率压力是主要风险。"
-    assert lines[lines.index("• HUM 8.0 财报 11-17 → 不买（PM 看淡；无持仓，不做空）") + 1] == "  财报前无新消息。"
-    assert lines[lines.index("• LITE 9.0 财报 11-17 → 简报评估 fail，未分析") + 1] == "  简报未通过核查。"
+    assert lines[lines.index("• HUM 8.0 财报 11-17 → 不买（PM 看淡；无持仓，不做空）") + 1] == "  简报中性：财报前无新消息。"
+    assert lines[lines.index("• LITE 9.0 财报 11-17 → 简报评估 fail，未分析") + 1] == "  简报分歧：简报未通过核查。"
     assert "invented" not in "\n".join(lines)
     # The model gets the view in words, never the internal HOLD.
     assert "Portfolio manager's view: 看淡" in prompts[0] and "HOLD" not in prompts[0].split("[macro]")[1]
@@ -1119,7 +1189,7 @@ def test_a_summary_may_name_its_own_numeric_ticker(tmp_path, monkeypatch):
                tickers=[entry("0700.HK", decide=decide)])
     monkeypatch.setattr(rd, "_run_summary", lambda p: json.dumps(
         {"macro": "", "tickers": [{"ticker": "0700.HK", "summary": "0700.HK 本周平静。"}]}))
-    assert "  0700.HK 本周平静。" in build(cfg, "cn").splitlines()
+    assert "  简报中性：0700.HK 本周平静。" in build(cfg, "cn").splitlines()
 
 
 @pytest.mark.unit

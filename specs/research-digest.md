@@ -176,7 +176,15 @@ line) was hard to read: the user asked why a name with no position was
     `；简报未采用（评估 fail）` (the brief was withheld). PM ratings in words: Buy 强烈看多 · Overweight 看多 ·
     Hold 中性 · Underweight 看淡 · Sell 看空. A run that ended at the Trader's
     HOLD with nothing held had no PM (specs/llm-cost.md R16): it reads
-    `不买（研究经理 看淡，交易员不进场；无持仓，不做空）`. An analysis error reads
+    `不买（研究经理 看淡，交易员不进场；无持仓，不做空）`. The summary under a name
+    starts with the brief's own direction, from its Impact line
+    (`简报偏空：…`): the model's sentence gives the manager's view and left the
+    brief's out even when told it (SNDK, 12-23 and 12-24: bearish briefs sent
+    as 中性). On us, an earnings date says what Yahoo lists for the name
+    (us-news-feed.md N6): `财报 01-27（预计）` when it is only expected,
+    `财报 01-14（雅虎：已定）` when Yahoo does not mark it as an estimate,
+    `财报 01-21（雅虎：01-28，预计）` when it is another date. A date without a mark
+    was not checked. An analysis error reads
     `分析出错` and **never** carries the error text (API error bodies).
   - **被拦下**: trigger code `eval-fail` — the brief failed evaluation and
     was not analysed.
@@ -240,7 +248,8 @@ under the key `research:<session>:<date>`: exactly once per slot day (a
 re-run, `--from-step`, or the us execution reopen never sends it again), and
 never ahead of a queued trade message. Off when notifications are disabled
 or the trades webhook is unset. Imported lazily, guarded, and bounded
-(90 s: the summary call (45 s), the held names' 跑输 SPY check (one fill
+(90 s: the summary call (45 s), Yahoo's earnings dates (none asked for after
+5 s, one read at most 8 s), the held names' 跑输 SPY check (one fill
 read, SPY once, at most 5 names, its own 30 s budget), plus the trades
 store lock, which has no timeout): a digest failure is logged and never changes the slot's outcome. The
 slot end first marks the digest pending
