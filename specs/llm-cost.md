@@ -532,5 +532,7 @@ and inputs change; new ledger; scheduling of runs).
    Trader says HOLD in every statement makes no risk-debate or Portfolio
    Manager call and records decision `HOLD`, `pm_skipped`, no PM rating and
    the Research Manager's; any other position state, action or an unclear
-   reply runs the full chain; with the switch off nothing changes, the config
-   digest included.
+   reply runs the full chain; with the switch off no run, agent prompt or
+   record changes, the config digest included (`rm_rating` is added). The
+   research digest's summary prompt has one wording for both: the manager named
+   in the name's text.

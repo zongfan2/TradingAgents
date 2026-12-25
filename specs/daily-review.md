@@ -229,7 +229,7 @@ prompt):
   excess return over **1, 3 and 5 sessions** from the close before the
   pre-market decision (so it includes the overnight gap before the 09:45
   execution), by decision, brief impact word, Research Manager rating
-  (recorded since 2026-12-25) and PM rating; a
+  (recorded from the 2026-12-28 slot on) and PM rating; a
   horizon not yet closed, or whose start or end close is missing, is left out
   (only the two end closes are needed: a missing bar inside the span does not
   change the return between them). Each bucket gives its count `n`, mean,
