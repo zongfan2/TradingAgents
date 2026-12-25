@@ -210,11 +210,13 @@ def read(ticker: str, period: str, sessions: int, *, with_splits: bool = False,
         return replace(first, gap=reason)
     second = replace(second, rows=tuple(bar for bar in second.rows if bar[0] <= window[0]))
     ours, theirs = _closes(first, window[-1]), _closes(second, window[-1])
+    # Those either source knows, whichever serves: it may not be adjusted for one yet.
+    splits = tuple(sorted({*first.splits, *second.splits}))
     if not same_scale(ours, theirs):
         logger.warning("daily bars for %s from Yahoo are incomplete (%s); Alpaca's are adjusted differently",
                        ticker, reason)
         _log_event(ticker, now, "failed", reason, detail="ScaleMismatch: the sources adjust the closes differently")
-        return replace(first, gap=reason)
+        return replace(first, splits=splits, gap=reason)
     # The newer end wins, then the fuller window; a tie keeps Yahoo's.
     better = (max(theirs, default=date.min), len(theirs)) > (max(ours, default=date.min), len(ours))
     _log_event(ticker, now, "served" if better else "not-newer", reason, through=max(theirs, default=None))
@@ -223,7 +225,7 @@ def read(ticker: str, period: str, sessions: int, *, with_splits: bool = False,
     # Both answered: an older session neither prices did not trade. The last
     # finished one, or one only the source not served prices, is a hole.
     lacks = sorted({window[0], *ours, *theirs} - (theirs if better else ours).keys())
-    return replace(second if better else first, splits=tuple(sorted({*first.splits, *second.splits})),
+    return replace(second if better else first, splits=splits,
                    gap=f"no prices for {lacks[-1]}" if lacks else None)
 
 

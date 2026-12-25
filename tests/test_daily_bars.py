@@ -359,6 +359,19 @@ def test_a_split_hides_only_the_closes_before_it(sources, tape, vendor):
 
 
 @pytest.mark.unit
+def test_a_split_only_alpaca_knows_cuts_yahoo_s_unadjusted_closes_too(sources, tape):
+    """Yahoo's short history is neither adjusted for the split nor lists it:
+    its -87 % would be the tape's "authoritative" move of the ex-date."""
+    ex = DAYS[-3]
+    raw = {d: c * (8 if d < ex else 1) for d, c in FULL.items()}
+    sources(yahoo_frame({d: raw[d] for d in DAYS[-12:]}), Alpaca(FULL, raw=raw))
+    bars = db.read("SNDK", "2mo", 16, with_splits=True)
+    assert bars.splits == (ex,) and bars.gap == "only 12 of 16 sessions"
+    text = tape("SNDK")
+    assert f"| {ex} | 137.00 | — |" in text and str(DAYS[-4]) not in text
+
+
+@pytest.mark.unit
 def test_a_hold_from_before_a_split_does_not_vouch_after_it(sources, monkeypatch):
     from pipeline import analysis_runner as ar
 
