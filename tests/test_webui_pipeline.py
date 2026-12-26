@@ -210,6 +210,7 @@ def test_halt_switch_works_while_another_setting_is_broken(psrv, monkeypatch, tm
     ("TRADINGAGENTS_STATE_DIR=/data/x".encode("utf-16"), "decode"),
     ("TRADINGAGENTS_STATE_DIR=/data/x".encode("utf-16-le"), "unusable line"),
     (None, "directory"),  # a file that cannot be read
+    (b"TRADINGAGENTS_STATE_DIR=TMP/.env", "Not a directory|File exists"),
 ])
 def test_halt_switch_never_reports_a_halt_no_job_would_see(psrv, monkeypatch, tmp_path, content, reason):
     from fastapi import HTTPException
@@ -217,15 +218,27 @@ def test_halt_switch_never_reports_a_halt_no_job_would_see(psrv, monkeypatch, tm
     if content is None:
         (tmp_path / ".env").mkdir()
     else:
-        (tmp_path / ".env").write_bytes(content)
+        (tmp_path / ".env").write_bytes(content.replace(b"TMP", str(tmp_path).encode()))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))  # of the default state dir
     for key in ("TRADINGAGENTS_SKIP_DOTENV", "TRADINGAGENTS_STATE_DIR"):
         monkeypatch.delitem(psrv.PROCESS_ENV, key)
     before = sorted(tmp_path.rglob("*"))
     for answer in (psrv.get_pipeline_halt, lambda: psrv.post_pipeline_halt(psrv.HaltPayload(halted=True))):
-        with pytest.raises(HTTPException, match=f"EXECUTION_HALT neither read nor changed, do that by hand: .*{reason}"):
+        with pytest.raises(HTTPException, match=f"check EXECUTION_HALT by hand: .*({reason})"):
             answer()
     assert sorted(tmp_path.rglob("*")) == before
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("step, wanted", [("write_text", True), ("unlink", False)])
+def test_halt_switch_tells_why_it_cannot_change_the_file(psrv, monkeypatch, step, wanted):
+    from fastapi import HTTPException
+
+    psrv.post_pipeline_halt(psrv.HaltPayload(halted=not wanted))
+    monkeypatch.setattr(Path, step, mock.Mock(side_effect=PermissionError(13, "Permission denied")))
+    with pytest.raises(HTTPException, match="check EXECUTION_HALT by hand: .*Permission denied"):
+        psrv.post_pipeline_halt(psrv.HaltPayload(halted=wanted))
+    assert psrv.get_pipeline_halt()["halted"] is not wanted
 
 
 @pytest.mark.unit

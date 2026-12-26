@@ -41,6 +41,7 @@ also defaults to 127.0.0.1, but the module entrypoint pins it explicitly)
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
@@ -623,17 +624,6 @@ def _pipeline_config() -> PipelineConfig:
         raise HTTPException(500, f"pipeline settings: {exc}") from exc
 
 
-def _halt_config() -> PipelineConfig:
-    """The state dir only: the halt switch works while another setting is broken (a
-    slot already running still looks for the file). When the ``.env`` cannot tell
-    the state dir, it fails rather than report a halt no job would see."""
-    key = "TRADINGAGENTS_STATE_DIR"
-    try:
-        return load_pipeline_config({key: _settings_env().get(key, "")})
-    except Exception as exc:
-        raise HTTPException(500, f"{HALT_FILENAME} neither read nor changed, do that by hand: {exc}") from exc
-
-
 def _now_utc() -> datetime:
     return datetime.now(timezone.utc)  # module-level so tests can pin the clock
 
@@ -1027,23 +1017,35 @@ def get_pipeline_access(request: Request):
     }
 
 
+def _halt_switch(halted: bool | None = None) -> dict:
+    """The switch's state, after changing it when asked. It needs the state dir
+    only, so it works while another setting is broken: a slot already running still
+    looks for the file. It fails with the reason whenever it cannot reach that dir,
+    and so never reports a halt no job would see."""
+    key = "TRADINGAGENTS_STATE_DIR"
+    try:
+        path = _halt_path(load_pipeline_config({key: _settings_env().get(key, "")}))
+        if halted and not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"halted via webui at {_now_utc().isoformat()}\n", encoding="utf-8")
+        elif halted is False:
+            path.unlink(missing_ok=True)
+        with contextlib.suppress(FileNotFoundError):
+            path.stat()
+            return {"halted": True, "path": str(path)}
+        return {"halted": False, "path": str(path)}
+    except Exception as exc:
+        raise HTTPException(500, f"check {HALT_FILENAME} by hand: {exc}") from exc
+
+
 @app.get("/api/pipeline/halt")
 def get_pipeline_halt():
-    config = _halt_config()
-    return {"halted": _halted(config), "path": str(_halt_path(config))}
+    return _halt_switch()
 
 
 @app.post("/api/pipeline/halt")
 def post_pipeline_halt(payload: HaltPayload):
-    config = _halt_config()
-    path = _halt_path(config)
-    if payload.halted:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if not path.exists():
-            path.write_text(f"halted via webui at {_now_utc().isoformat()}\n", encoding="utf-8")
-    else:
-        path.unlink(missing_ok=True)
-    return {"halted": _halted(config), "path": str(path)}
+    return _halt_switch(payload.halted)
 
 
 # -- write action 2: manual analysis trigger ---------------------------------
