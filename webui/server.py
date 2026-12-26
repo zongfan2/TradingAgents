@@ -598,7 +598,6 @@ _trigger_lock = threading.Lock()
 #: The env the server was started with. ``os.environ`` does not stay it: the
 #: briefs page imports ``tradingagents``, which loads the repo ``.env`` there.
 PROCESS_ENV = dict(os.environ)
-SLOT_TIME_ENV = "TRADINGAGENTS_SLOT_TIME_"
 
 
 def _settings_env() -> dict[str, str]:
@@ -616,18 +615,17 @@ def _settings_env() -> dict[str, str]:
 def _pipeline_config() -> PipelineConfig:
     """Fresh env-resolved pipeline config per request — the same resolution the
     orchestrator/components use, so the webui reads exactly their files."""
-    return load_pipeline_config()
-
-
-def _status_config() -> PipelineConfig:
-    """The same, with the slot times of the scheduled jobs in place of whatever
-    ``os.environ`` holds for them by now."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith(SLOT_TIME_ENV)}
-    env |= {k: v for k, v in _settings_env().items() if k.startswith(SLOT_TIME_ENV)}
     try:
-        return load_pipeline_config(env)
-    except ValueError as exc:  # the scheduled slots stop on a bad time too: say why
+        return load_pipeline_config(_settings_env())
+    except ValueError as exc:  # the scheduled slots stop on it too: say why
         raise HTTPException(500, f"pipeline settings: {exc}") from exc
+
+
+def _halt_config() -> PipelineConfig:
+    """The state dir only: the halt switch works while another setting is broken."""
+    key = "TRADINGAGENTS_STATE_DIR"
+    env = _settings_env()
+    return load_pipeline_config({key: env[key]} if key in env else {})
 
 
 def _now_utc() -> datetime:
@@ -726,7 +724,7 @@ def _summary_line(completed: dict | None) -> str | None:
 
 @app.get("/api/pipeline/status")
 def get_pipeline_status():
-    config = _status_config()
+    config = _pipeline_config()
     now = _now_utc()
     sessions: dict[str, dict] = {}
     for session in sorted(SESSIONS):
@@ -1025,13 +1023,13 @@ def get_pipeline_access(request: Request):
 
 @app.get("/api/pipeline/halt")
 def get_pipeline_halt():
-    config = _pipeline_config()
+    config = _halt_config()
     return {"halted": _halted(config), "path": str(_halt_path(config))}
 
 
 @app.post("/api/pipeline/halt")
 def post_pipeline_halt(payload: HaltPayload):
-    config = _pipeline_config()
+    config = _halt_config()
     path = _halt_path(config)
     if payload.halted:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1051,8 +1049,9 @@ class PipelineTriggerPayload(BaseModel):
 
 
 def _run_trigger_subprocess(argv: list[str]) -> tuple[int, str, str]:
-    """Run the analysis-runner subprocess (module-level so tests fake it)."""
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=7200)
+    """Run the analysis-runner subprocess (module-level so tests fake it) with
+    the slots' settings: their model ladder and budget, and the pages' data dirs."""
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=7200, env=_settings_env())
     return proc.returncode, proc.stdout[-4000:], proc.stderr[-4000:]
 
 

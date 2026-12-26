@@ -174,16 +174,28 @@ def test_slot_time_comes_from_the_repo_env_file(psrv, monkeypatch, tmp_path):
     from fastapi import HTTPException
 
     env = tmp_path / ".env"
-    env.write_text("TRADINGAGENTS_SLOT_TIME_US=05:30\nTRADINGAGENTS_COLLECT_BACKEND=junk\n", encoding="utf-8")
+    env.write_text("TRADINGAGENTS_SLOT_TIME_US=05:30\n", encoding="utf-8")
     monkeypatch.delitem(psrv.PROCESS_ENV, "TRADINGAGENTS_SKIP_DOTENV")
     _clock(psrv, monkeypatch, "2026-08-05T10:31:00")  # Wednesday, New York 06:31
     sessions = psrv.get_pipeline_status()["sessions"]
-    assert (sessions["us"]["slot_time"], sessions["us"]["stale"]) == ("05:30", True)  # and no other setting is read
+    assert (sessions["us"]["slot_time"], sessions["us"]["stale"]) == ("05:30", True)
     assert sessions["cn"]["slot_time"] == "08:30"
     env.write_text('TRADINGAGENTS_SLOT_TIME_US="05:30"\n', encoding="utf-8")  # the slots stop on the quotes
-    with pytest.raises(HTTPException, match="invalid slot_time '\"05:30\"'"):
-        psrv.get_pipeline_status()
-    assert psrv.get_pipeline_halt()["halted"] is False  # only the status page reads the file
+    for page in (psrv.get_pipeline_status, psrv.get_pipeline_decisions):
+        with pytest.raises(HTTPException, match="invalid slot_time '\"05:30\"'"):
+            page()
+
+
+@pytest.mark.unit
+def test_halt_switch_works_while_another_setting_is_broken(psrv, monkeypatch, tmp_path):
+    """And it is set where the adapter looks for it, also when only the .env names the state dir."""
+    state = tmp_path / "elsewhere"
+    (tmp_path / ".env").write_text(f"TRADINGAGENTS_SLOT_TIME_US=5:30\nTRADINGAGENTS_STATE_DIR={state}\n", encoding="utf-8")
+    for key in ("TRADINGAGENTS_SKIP_DOTENV", "TRADINGAGENTS_STATE_DIR"):
+        monkeypatch.delitem(psrv.PROCESS_ENV, key)
+    assert psrv.post_pipeline_halt(psrv.HaltPayload(halted=True)) == {"halted": True, "path": str(state / "EXECUTION_HALT")}
+    assert (state / "EXECUTION_HALT").exists() and psrv.get_pipeline_halt()["halted"] is True
+    assert psrv.post_pipeline_halt(psrv.HaltPayload(halted=False))["halted"] is False
 
 
 @pytest.mark.unit
@@ -203,7 +215,7 @@ def test_settings_resolve_line_by_line_as_for_the_slots(psrv, monkeypatch, tmp_p
 
 
 @pytest.mark.unit
-def test_a_corrected_slot_time_shows_without_a_restart(tmp_path):
+def test_an_edited_env_file_counts_after_a_page_has_loaded_it(tmp_path):
     """The briefs page imports tradingagents, which loads the .env into the server's os.environ for good."""
     probe = """
 import json, os
@@ -211,27 +223,24 @@ from pathlib import Path
 import webui.server as server
 server.PROCESS_ENV.pop("TRADINGAGENTS_SKIP_DOTENV")  # set so that the import reads no real .env
 server.ENV_PATH = Path(".env").resolve()
-def us_slot():
+def us_slot(text):
+    server.ENV_PATH.write_text(text)
     try:
         return server.get_pipeline_status()["sessions"]["us"]["slot_time"]
     except server.HTTPException as exc:
         return exc.detail
-server.ENV_PATH.write_text("TRADINGAGENTS_SLOT_TIME_US=5:30")
-seen = [us_slot()]
+seen = [us_slot("TRADINGAGENTS_SLOT_TIME_US=05:30")]
 server.list_pipeline_briefs()
-seen += [os.environ["TRADINGAGENTS_SLOT_TIME_US"], us_slot()]
-for text in ("TRADINGAGENTS_SLOT_TIME_US=05:30", ""):
-    server.ENV_PATH.write_text(text)
-    seen.append(us_slot())
-print(json.dumps(seen))
+seen.append(os.environ["TRADINGAGENTS_SLOT_TIME_US"])
+print(json.dumps([*seen, us_slot("TRADINGAGENTS_SLOT_TIME_US=6:00"), us_slot("TRADINGAGENTS_SLOT_TIME_US=06:00"), us_slot("")]))
 """
     root = Path(__file__).resolve().parent.parent
     env = {k: v for k, v in os.environ.items() if not k.startswith("TRADINGAGENTS_")}
     env |= {"PYTHONPATH": str(root), "HOME": str(tmp_path), "TRADINGAGENTS_SKIP_DOTENV": "1"}
     out = subprocess.run([sys.executable, "-c", probe], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
     assert out.returncode == 0, out.stderr
-    reason = "pipeline settings: invalid slot_time '5:30' — expected 'HH:MM' (24h)"
-    assert json.loads(out.stdout) == [reason, "5:30", reason, "05:30", "08:30"]
+    reason = "pipeline settings: invalid slot_time '6:00' — expected 'HH:MM' (24h)"
+    assert json.loads(out.stdout) == ["05:30", "05:30", reason, "06:00", "08:30"]
 
 
 @pytest.mark.unit
@@ -512,6 +521,26 @@ def test_manual_trigger_invokes_runner_with_exact_argv(psrv, monkeypatch):
         sys.executable, "-m", "pipeline.analysis_runner",
         "--session", "us", "--date", "2026-08-03", "--ticker", "NVDA",
     ]]
+
+
+@pytest.mark.unit
+def test_manual_trigger_runs_with_the_slots_settings(psrv, monkeypatch, tmp_path):
+    """With the server's own env the runner knew no model ladder, and the run went to DeepSeek."""
+    from pipeline.analysis_runner import load_settings
+    from pipeline.config import load_config
+
+    ledger = tmp_path / "ledger"
+    (tmp_path / ".env").write_text(
+        f"TRADINGAGENTS_LLM_ROUTING=ladder\nTRADINGAGENTS_LEDGER_DIR={ledger}\n", encoding="utf-8")
+    monkeypatch.delitem(psrv.PROCESS_ENV, "TRADINGAGENTS_SKIP_DOTENV")
+    monkeypatch.setenv("TRADINGAGENTS_LLM_ROUTING", "deepseek")  # an older .env, loaded by another page
+    envs = []
+    monkeypatch.setattr(psrv.subprocess, "run", lambda argv, *, env, **_: (
+        envs.append(env) or subprocess.CompletedProcess(argv, 0, "", "")))
+    run = _wait_trigger(psrv, psrv.post_pipeline_trigger(psrv.PipelineTriggerPayload(ticker="NVDA"))["trigger_id"])
+    assert run["status"] == "done", run
+    assert load_settings(envs[0]).llm_routing == "ladder"
+    assert load_config(envs[0]).ledger_dir == psrv._pipeline_config().ledger_dir == ledger  # its row shows on the page
 
 
 @pytest.mark.unit

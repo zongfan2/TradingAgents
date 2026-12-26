@@ -15,13 +15,13 @@ last slot date/time per session, and a staleness rule — a session with no slot
 by `slot_time` + 1h on its local trading day (no weekend, no holiday without a
 slot: orchestrator.md) renders red. Shows the latest end-of-slot summary line.
 
-The slot times are, at each request, those a scheduled job started then would
-read: the env the server was started with, then the repo `.env`, parsed as
-`orchestrator._load_repo_dotenv` does. The webui task starts uvicorn without that
-loader: until 2026-12-27 the page showed the 08:30 default for the 05:30 us slot,
-and would have turned red three hours late. A time the slots stop on fails this
-page with its reason until the file is corrected. Every other setting, here and on
-the other pages, is the server's own, as for the runs started from them.
+The settings, here and on every page below, are at each request those a scheduled
+job started then would read: the env the server was started with, then the repo
+`.env`, parsed as `orchestrator._load_repo_dotenv` does, whatever the process has
+loaded since. The webui task starts uvicorn without that loader: until 2026-12-27
+the page showed the 08:30 default for the 05:30 us slot, and would have turned red
+three hours late. A value the slots stop on fails the pages with its reason until
+the file is corrected.
 
 ### 2. Pool view
 
@@ -77,10 +77,14 @@ in the tooltip.
 ## Write actions (the only two)
 
 - **Manual analysis trigger**: a button that shells out to the analysis
-  runner for a chosen ticker (`trigger: manual`). The page states that
+  runner for a chosen ticker (`trigger: manual`), with the settings above: the
+  model comes from the slots' ladder and is paid from their monthly budget
+  (llm-cost.md). Until 2026-12-27 it had the server's own env, and so ran on
+  DeepSeek unless another page had loaded the `.env` before. The page states that
   manual runs are never auto-executed (adapter S5).
 - **Execution halt toggle**: creates/removes `~/.tradingagents/EXECUTION_HALT`
-  and shows its current state prominently on every page while halted.
+  and shows its current state prominently on every page while halted. It needs
+  only the state dir, so it works while another setting is broken.
 
 The webui never writes briefs, pools, ledger rows, or status files, and never
 talks to the broker.
@@ -112,8 +116,8 @@ talks to the broker.
    (`session_closed` / `session_unread` left out of the rates, S8a blocks,
    mean and median R) and the paper block's closed/open counts.
 3. Halt toggle round-trips the file and is visible from every page while on;
-   manual trigger invokes the runner with the right arguments (subprocess
-   faked in tests).
+   manual trigger invokes the runner with the right arguments and the slots'
+   settings (subprocess faked in tests).
 4. A `HOLD` row carries its wording for each state of the ledger (never bought,
    entry open, entry canceled, stopped out, closed, bought before the legs'
    fills were recorded, position unknown) and its condition or declined order; a

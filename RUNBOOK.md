@@ -257,8 +257,8 @@ the ledger, never persisted), **decisions & orders** (decision rows joined
 with order state and outcomes), **决策漏斗** (decision funnel: where every
 considered ticker stopped and why, per slot, plus cross-date statistics and a
 CSV export — specs/decision-funnel.md). Its only two write actions: a manual analysis
-trigger (`trigger: manual` — never auto-executed) and the `EXECUTION_HALT`
-toggle.
+trigger (`trigger: manual` — never auto-executed; it runs with the slots' settings,
+so on the same model ladder and monthly budget) and the `EXECUTION_HALT` toggle.
 
 **Read-only viewing over Tailscale** (phone / another machine, no SSH;
 decision-funnel R5). The tailnet URL can read every page but every write is
