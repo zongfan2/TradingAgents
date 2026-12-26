@@ -636,14 +636,6 @@ def _read_json(path: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def _halt_path(config: PipelineConfig) -> Path:
-    return config.state_dir / HALT_FILENAME
-
-
-def _halted(config: PipelineConfig) -> bool:
-    return _halt_path(config).exists()
-
-
 # -- page 1: status banner ---------------------------------------------------
 
 def _session_staleness(
@@ -736,7 +728,7 @@ def get_pipeline_status():
             "summary_line": _summary_line(_latest_completed_slot(status)),
             "status": status,
         }
-    return {"sessions": sessions, "halted": _halted(config)}
+    return {"sessions": sessions}
 
 
 # -- page 2: pool view -------------------------------------------------------
@@ -753,21 +745,16 @@ def get_pipeline_pool(session: str):
         else []
     )
     if not files:
-        return {"present": False, "message": "not yet run", "halted": _halted(config)}
+        return {"present": False, "message": "not yet run"}
     latest = files[-1]  # names are ISO dates, so lexicographic = chronological
     pool = _read_json(latest)
     if pool is None:
-        return {
-            "present": False,
-            "message": f"pool file unreadable: {latest.name}",
-            "halted": _halted(config),
-        }
+        return {"present": False, "message": f"pool file unreadable: {latest.name}"}
     return {
         "present": True,
         "file": latest.name,
         "carried_forward": bool(pool.get("carried_forward")),
         "pool": pool,
-        "halted": _halted(config),
     }
 
 
@@ -816,7 +803,7 @@ def list_pipeline_briefs():
                     }
                 )
     ticker.sort(key=lambda entry: (entry["date"], entry["ticker"]), reverse=True)
-    return {"macro": macro, "ticker": ticker, "halted": _halted(config)}
+    return {"macro": macro, "ticker": ticker}
 
 
 @app.get("/api/pipeline/brief")
@@ -841,7 +828,6 @@ def get_pipeline_brief(kind: str, name: str):
         "verdict": get_eval_verdict(str(target)),
         "eval": eval_data,
         "flagged_claims": (eval_data or {}).get("flagged_claims") or [],
-        "halted": _halted(config),
     }
 
 
@@ -859,7 +845,6 @@ def get_pipeline_ab(preset: str | None = None, paired_only: bool = False):
         paired_only=paired_only,
     )
     result["present"] = bool(decisions)  # R1: empty ledger renders "not yet run"
-    result["halted"] = _halted(config)
     return result
 
 
@@ -907,7 +892,6 @@ def get_pipeline_decisions(
         "present": bool(decisions),
         "rows": rows,
         "manual_note": MANUAL_TRIGGER_NOTE,
-        "halted": _halted(config),
     }
 
 
@@ -934,7 +918,7 @@ def _funnel_date(value: str | None, field: str = "date") -> str | None:
 @app.get("/api/pipeline/funnel/dates")
 def get_funnel_dates():
     config = _pipeline_config()
-    return {"dates": funnel_view.snapshot_dates(config.state_dir), "halted": _halted(config)}
+    return {"dates": funnel_view.snapshot_dates(config.state_dir)}
 
 
 @app.get("/api/pipeline/funnel/aggregate")
@@ -954,8 +938,7 @@ def get_funnel_aggregate(session: str, since: str | None = None, until: str | No
         else:
             snapshots.append(snap)
     result = funnel_view.aggregate(snapshots)
-    return {**result, "session": session, "since": since, "until": until,
-            "skipped": skipped, "halted": _halted(config)}
+    return {**result, "session": session, "since": since, "until": until, "skipped": skipped}
 
 
 def _funnel_snapshot(session: str, date: str | None) -> tuple[str | None, dict | None, str | None]:
@@ -989,9 +972,8 @@ def get_funnel_snapshot(session: str, date: str | None = None):
     day, snap, error = _funnel_snapshot(_funnel_session(session), date)
     config = _pipeline_config()
     if snap is None:
-        return {"present": False, "date": day, "message": error, "halted": _halted(config)}
-    return {"present": True, "date": day, "snapshot": snap, "holds": _holds(config, snap),
-            "halted": _halted(config)}
+        return {"present": False, "date": day, "message": error}
+    return {"present": True, "date": day, "snapshot": snap, "holds": _holds(config, snap)}
 
 
 @app.get("/api/pipeline/funnel/{session}/csv")
@@ -1024,7 +1006,7 @@ def _halt_switch(halted: bool | None = None) -> dict:
     and so never reports a halt no job would see."""
     key = "TRADINGAGENTS_STATE_DIR"
     try:
-        path = _halt_path(load_pipeline_config({key: _settings_env().get(key, "")}))
+        path = load_pipeline_config({key: _settings_env().get(key, "")}).state_dir / HALT_FILENAME
         if halted and not path.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(f"halted via webui at {_now_utc().isoformat()}\n", encoding="utf-8")

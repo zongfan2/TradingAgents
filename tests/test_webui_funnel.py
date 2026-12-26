@@ -76,7 +76,7 @@ def test_allowlist_falls_back_to_the_repo_env_file(tmp_path, monkeypatch):
 @pytest.mark.unit
 def test_tailnet_host_reads_but_every_write_is_refused(fsrv):
     remote = client(fsrv, TAILNET, "https")
-    halt = fsrv._halt_path(fsrv._pipeline_config())
+    halt = fsrv._pipeline_config().state_dir / fsrv.HALT_FILENAME
     assert remote.get("/api/pipeline/funnel/dates").status_code == 200
     assert remote.get("/api/pipeline/status").status_code == 200
     assert remote.get("/api/pipeline/access").json() == {"writable": False, "remote_user": None}
@@ -96,7 +96,7 @@ def test_tailnet_host_reads_but_every_write_is_refused(fsrv):
 def test_forwarded_request_is_remote_even_with_a_loopback_host(fsrv):
     """tailscale serve preserves the client's Host, so a tailnet client can
     send `Host: localhost`; the proxy's forwarding headers still mark it."""
-    halt = fsrv._halt_path(fsrv._pipeline_config())
+    halt = fsrv._pipeline_config().state_dir / fsrv.HALT_FILENAME
     local = client(fsrv, "localhost:8321")
     for header in (
         {"X-Forwarded-For": "100.64.0.7"},
@@ -155,7 +155,7 @@ def test_dates_and_latest_snapshot(fsrv):
 def test_missing_invalid_and_unknown_inputs(fsrv):
     local = client(fsrv)
     assert local.get("/api/pipeline/funnel/cn").json() == {
-        "present": False, "date": None, "message": "not yet run", "halted": False,
+        "present": False, "date": None, "message": "not yet run",
     }
     gone = local.get("/api/pipeline/funnel/us?date=2026-10-01").json()
     assert (gone["present"], gone["message"]) == (False, "not yet run")

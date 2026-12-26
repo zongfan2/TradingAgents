@@ -600,11 +600,11 @@ def test_ab_aggregate_carries_execution_quality_per_arm_through_pair_selection()
 
 
 # ---------------------------------------------------------------------------
-# The page's render functions (webui/static/pipeline.js), run under node
+# The pages' render functions (webui/static), run under node
 # ---------------------------------------------------------------------------
 
 
-def _run_page_js(script):
+def _run_page_js(script, page="pipeline.js"):
     import json
     import shutil
     import subprocess
@@ -613,14 +613,20 @@ def _run_page_js(script):
     node = shutil.which("node")
     if node is None:
         pytest.skip("node not installed")
-    js = (Path(__file__).resolve().parent.parent / "webui" / "static" / "pipeline.js").read_text(encoding="utf-8")
+    js = (Path(__file__).resolve().parent.parent / "webui" / "static" / page).read_text(encoding="utf-8")
+    constants, functions = {
+        "pipeline.js": (
+            ("STAGE_LABEL", "FINAL_LABEL", "PROV", "CODE_LABEL", "DECLINED"),
+            ("esc", "pct", "num", "rrText", "planReplayText", "execReplayText", "outcomeCell", "metricsTable",
+             "holdBadge", "holdCondition", "planCell", "finalBadge", "provBadge", "codeText", "codeLabel", "funnelRow",
+             "renderHalt", "refreshHalt", "toggleHalt", "showPage")),
+        "app.js": ((), ("refreshHaltBanner",)),
+    }[page]
     parts = []
-    for name in ("STAGE_LABEL", "FINAL_LABEL", "PROV", "CODE_LABEL", "DECLINED"):
+    for name in constants:
         start = js.index(f"const {name} = {{")
         parts.append(js[start:js.index("};\n", start) + 2])
-    for name in ("esc", "pct", "num", "rrText", "planReplayText", "execReplayText", "outcomeCell", "metricsTable",
-                 "holdBadge", "holdCondition", "planCell", "finalBadge", "provBadge", "codeText", "codeLabel", "funnelRow",
-                 "refreshHalt", "toggleHalt"):
+    for name in functions:
         start = js.index(f"function {name}(")
         start -= len("async ") * js[:start].endswith("async ")
         line = js[start:js.index("\n", start)]
@@ -752,22 +758,49 @@ def test_hold_view_words_and_condition(action, fields, orders, view):
     assert ag.hold_view({**row, "decision": "BUY"}, orders) is None
 
 
-@pytest.mark.parametrize("before, verb", [(False, "启用"), (True, "解除")])
-@pytest.mark.parametrize("server, after", [
-    ("post && fail()", lambda before: before),  # refused: the state is read again
-    ("if (post) { file = !file; fail(); }", lambda before: not before),  # done, but the answer was lost
-    ("fail()", lambda before: before),  # no answer at all: the last known state
+HALT_JS = """
+const els = {}, $ = (id) => els[id] ??= {classList: {toggle() {}}};
+const document = {querySelectorAll: () => []}, LOADERS = {}, shown = [];
+const fail = () => { throw new Error("no answer"); };
+"""
+
+
+@pytest.mark.parametrize("page, script, read", [
+    ("pipeline.html", "pipeline.js", "showPage('status')"), ("index.html", "app.js", "refreshHaltBanner()")])
+def test_every_page_shows_the_halt_state_or_that_it_is_unknown(page, script, read):
+    """An unknown state looks like no other, also on a page just opened."""
+    from pathlib import Path
+
+    html = (Path(__file__).resolve().parent.parent / "webui" / "static" / page).read_text(encoding="utf-8")
+    for name in ("haltBanner", "haltUnknown"):
+        assert f'<div id="{name}" class="halt-banner" hidden>' in html
+    out = _run_page_js(
+        HALT_JS + "let halted = null, state;\n"
+        "const api = async () => state === null ? fail() : {halted: state};\n"
+        f"(async () => {{ for (state of [null, true, null, false]) {{ {read}; await new Promise((done) => setTimeout(done));\n"
+        "  shown.push([$('#haltBanner').hidden, $('#haltUnknown').hidden || $('#haltUnknown').textContent, els['#haltToggle']?.textContent]);\n"
+        "} console.log(JSON.stringify(shown)); })();", script)
+    unknown = [True, "⚠ EXECUTION_HALT 状态未知：no answer"]
+    on, off = ("解除 HALT", "启用 HALT") if script == "pipeline.js" else (None, None)
+    assert out == [[*unknown, off], [False, True, on], [*unknown, off], [True, True, off]]
+
+
+@pytest.mark.parametrize("before, verb", [(False, "启用"), (True, "解除"), (None, "启用")])
+@pytest.mark.parametrize("server, fails, after", [
+    ("file = JSON.parse(post.body).halted", False, lambda before: not before),
+    ("fail()", True, bool),  # refused: the state is read again
+    ("file = !file; fail()", True, lambda before: not before),  # done, but the answer was lost
+    ("down = true; fail()", True, lambda before: None),  # nor can it be read again
 ])
-def test_a_failed_halt_switch_is_reported_with_the_state_read_again(before, verb, server, after):
+def test_the_halt_switch_shows_the_state_it_left(before, verb, server, fails, after):
     import json
 
     out = _run_page_js(
-        f"let halted = {json.dumps(before)}, file = halted; const shown = [], renderHalt = () => {{}};\n"
+        HALT_JS + f"let halted = {json.dumps(before)}, file = !!halted, down = false;\n"
         "const window = {confirm: () => true, alert: (text) => shown.push(text)};\n"
-        "const fail = () => { throw new Error('no answer'); };\n"
-        f"const api = async (path, post) => {{ {server}; return {{halted: file}}; }};\n"
+        f"const api = async (path, post) => {{ if (post) {{ {server}; }} return down ? fail() : {{halted: file}}; }};\n"
         "toggleHalt().then(() => console.log(JSON.stringify([shown, halted])));")
-    assert out == [[f"{verb} HALT 出错，请核对当前状态：no answer"], after(before)]
+    assert out == [[f"{verb} HALT 出错，请核对当前状态：no answer"] * fails, after(before)]
 
 
 def test_the_pages_show_a_holds_wording_and_condition():

@@ -91,19 +91,19 @@ function num(x, digits = 4) { return x == null ? "—" : Number(x).toFixed(digit
 function emptyCard(msg) { return `<div class="empty-state">${esc(msg)}</div>`; }
 
 /* ---------------- halt banner + toggle (visible on every page) ------------ */
-let halted = false;
-function renderHalt() {
+let halted = null;  // null: unknown
+function renderHalt(state, reason) {
+  halted = state;
   $("#haltBanner").hidden = !halted;
+  $("#haltUnknown").hidden = halted !== null;
+  $("#haltUnknown").textContent = `⚠ EXECUTION_HALT 状态未知：${reason}`;
   const btn = $("#haltToggle");
   btn.textContent = halted ? "解除 HALT" : "启用 HALT";
-  btn.classList.toggle("halt-on", halted);
+  btn.classList.toggle("halt-on", !!halted);
 }
 async function refreshHalt() {
-  try {
-    const h = await api("/api/pipeline/halt");
-    halted = !!h.halted;
-  } catch (e) { /* unreachable, or broken settings, which the page itself names — leave the last known state */ }
-  renderHalt();
+  try { renderHalt((await api("/api/pipeline/halt")).halted); }
+  catch (e) { renderHalt(null, e.message); }
 }
 async function toggleHalt() {
   const next = !halted;
@@ -117,8 +117,7 @@ async function toggleHalt() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ halted: next }),
     });
-    halted = !!h.halted;
-    renderHalt();
+    renderHalt(h.halted);
   } catch (e) {
     await refreshHalt();  // only the answer may have been lost
     window.alert(`${next ? "启用" : "解除"} HALT 出错，请核对当前状态：${e.message}`);
@@ -140,7 +139,6 @@ async function loadStatus() {
   let data;
   try { data = await api("/api/pipeline/status"); }
   catch (e) { el.innerHTML = emptyCard(`状态读取失败：${e.message}`); return; }
-  halted = !!data.halted; renderHalt();
   const cards = [];
   for (const [session, info] of Object.entries(data.sessions)) {
     const staleBadge = info.stale
@@ -199,7 +197,6 @@ async function loadPool() {
   let data;
   try { data = await api(`/api/pipeline/pool/${poolSession}`); }
   catch (e) { el.innerHTML = emptyCard(`股票池读取失败：${e.message}`); return; }
-  halted = !!data.halted; renderHalt();
   $("#poolCarried").hidden = !data.carried_forward;
   if (!data.present) {
     $("#poolMeta").textContent = "";
@@ -241,7 +238,6 @@ async function loadBriefs() {
   const tickerBody = $("#tickerBriefTable").querySelector("tbody");
   try { data = await api("/api/pipeline/briefs"); }
   catch (e) { macroBody.innerHTML = `<tr><td>${esc(e.message)}</td></tr>`; return; }
-  halted = !!data.halted; renderHalt();
   const row = (b) => `<tr class="brief-row" data-kind="${esc(b.kind)}" data-name="${esc(b.name)}">
     <td class="mono">${esc(b.date)}</td>
     <td>${esc(b.session || "—")}</td>
@@ -328,7 +324,6 @@ async function loadAB() {
     if (paired) qs.set("paired_only", "true");
     data = await api(`/api/pipeline/ab?${qs}`);
   } catch (e) { el.innerHTML = emptyCard(`聚合计算失败：${e.message}`); return; }
-  halted = !!data.halted; renderHalt();
   // Caveats render WITH the numbers, never buried (ledger contract).
   $("#abCaveats").innerHTML =
     `<h4 class="sec-title">统计注意事项（statistical caveats）</h4><ul>` +
@@ -415,7 +410,6 @@ async function loadDecisions() {
   let data;
   try { data = await api(`/api/pipeline/decisions?${qs}`); }
   catch (e) { el.innerHTML = emptyCard(`账本读取失败：${e.message}`); return; }
-  halted = !!data.halted; renderHalt();
   if (!data.rows.length) {
     el.innerHTML = emptyCard(data.present ? "无匹配行" : "账本为空（not yet run）");
     return;
@@ -680,6 +674,7 @@ function showPage(page) {
     b.classList.toggle("active", b.dataset.page === page);
   });
   (LOADERS[page] || (() => {}))();
+  refreshHalt();
 }
 function init() {
   $("#pageTabs").addEventListener("click", (e) => {
@@ -731,7 +726,6 @@ function init() {
     if (row) toggleTrail(row);
   });
   refreshAccess();
-  refreshHalt();
   setInterval(refreshHalt, 30000);
   showPage("status");
 }

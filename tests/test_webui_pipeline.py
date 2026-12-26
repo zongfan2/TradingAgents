@@ -61,7 +61,6 @@ def test_all_pages_render_with_no_files(psrv, monkeypatch):
     status = psrv.get_pipeline_status()
     assert status["sessions"]["us"]["present"] is False
     assert status["sessions"]["cn"]["present"] is False
-    assert status["halted"] is False
 
     pool = psrv.get_pipeline_pool("us")
     assert pool["present"] is False and pool["message"] == "not yet run"
@@ -503,7 +502,7 @@ def test_decisions_join_and_filters(psrv):
 
 
 # ---------------------------------------------------------------------------
-# Write action 1 — EXECUTION_HALT toggle (round-trip + visibility everywhere)
+# Write action 1 — EXECUTION_HALT toggle (how the pages show it: test_webui_aggregates.py)
 # ---------------------------------------------------------------------------
 
 
@@ -515,8 +514,7 @@ def test_halt_filename_matches_the_adapter_kill_switch(psrv):
 
 
 @pytest.mark.unit
-def test_halt_toggle_round_trip_and_visibility_on_every_page(psrv, monkeypatch):
-    _clock(psrv, monkeypatch, "2026-08-08T14:00:00")
+def test_halt_toggle_round_trip(psrv):
     halt_file = psrv._state_dir_for_tests / "EXECUTION_HALT"
     assert psrv.get_pipeline_halt()["halted"] is False
 
@@ -525,16 +523,11 @@ def test_halt_toggle_round_trip_and_visibility_on_every_page(psrv, monkeypatch):
     halt_file.write_text("set by hand", encoding="utf-8")
     assert psrv.post_pipeline_halt(psrv.HaltPayload(halted=True))["halted"] is True
     assert halt_file.read_text(encoding="utf-8") == "set by hand"  # a halt in force stays as it is
-    # While halted, every page's payload carries the banner flag.
-    assert psrv.get_pipeline_status()["halted"] is True
-    assert psrv.get_pipeline_pool("us")["halted"] is True
-    assert psrv.list_pipeline_briefs()["halted"] is True
-    assert psrv.get_pipeline_ab()["halted"] is True
-    assert psrv.get_pipeline_decisions()["halted"] is True
+    assert psrv.get_pipeline_halt()["halted"] is True
 
     assert psrv.post_pipeline_halt(psrv.HaltPayload(halted=False))["halted"] is False
     assert not halt_file.exists()
-    assert psrv.get_pipeline_status()["halted"] is False
+    assert psrv.get_pipeline_halt()["halted"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -674,7 +667,7 @@ def test_foreign_host_cannot_reach_write_endpoints(psrv):
     its own Host header — rejected before any endpoint runs."""
     from fastapi.testclient import TestClient
 
-    halt = psrv._halt_path(psrv._pipeline_config())
+    halt = psrv._pipeline_config().state_dir / psrv.HALT_FILENAME
     evil = TestClient(psrv.app, base_url="http://evil.example:8321")
     assert evil.post("/api/pipeline/halt", json={"halted": True}).status_code == 400
     assert not halt.exists()

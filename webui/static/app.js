@@ -488,10 +488,12 @@ async function saveSettings() {
 
 /* ---------------- EXECUTION_HALT banner (visible on every page) --------- */
 async function refreshHaltBanner() {
-  try {
-    const h = await api("/api/pipeline/halt");
-    $("#haltBanner").hidden = !h.halted;
-  } catch (e) { /* endpoint unreachable — keep the last known banner state */ }
+  let halted = null, reason;  // null: unknown
+  try { halted = (await api("/api/pipeline/halt")).halted; }
+  catch (e) { reason = e.message; }
+  $("#haltBanner").hidden = !halted;
+  $("#haltUnknown").hidden = halted !== null;
+  $("#haltUnknown").textContent = `⚠ EXECUTION_HALT 状态未知：${reason}`;
 }
 
 /* ---------------- init ---------------- */

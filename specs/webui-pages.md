@@ -88,6 +88,8 @@ in the tooltip.
   already running still looks for the file. When the `.env` cannot be read, or its
   state dir cannot be used, the switch fails with the reason: it never reports a halt
   no job would see. After any failure the page reads the state again and says so.
+  A state that cannot be read is shown as unknown, with the reason, on every page:
+  never as "not halted", nor as what was read before.
 
 The webui never writes briefs, pools, ledger rows, or status files, and never
 talks to the broker.
@@ -118,7 +120,8 @@ talks to the broker.
    without eval weighting and pairing filters — execution quality included
    (`session_closed` / `session_unread` left out of the rates, S8a blocks,
    mean and median R) and the paper block's closed/open counts.
-3. Halt toggle round-trips the file and is visible from every page while on;
+3. Halt toggle round-trips the file and is visible from every page while on, or
+   while its state is unknown;
    manual trigger invokes the runner with the right arguments and the slots'
    settings (subprocess faked in tests).
 4. A `HOLD` row carries its wording for each state of the ledger (never bought,
