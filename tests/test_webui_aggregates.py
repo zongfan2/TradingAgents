@@ -677,6 +677,7 @@ def _done(cid, day):
 
 
 BOUGHT = [_sent(FIRST), _done(FIRST, "2026-12-02")]
+PART_FILLED = [{**_sent(FIRST), "broker_status": "partially_filled"}]  # the answer to a submit has no quantity
 STOPPED = _done(f"{FIRST}-stop", "2026-12-04")
 CLOSED = [_sent(CLOSE), _done(CLOSE, "2026-12-05")]
 AGAIN = [_sent(LATER), _done(LATER, "2026-12-08")]
@@ -689,6 +690,7 @@ AGAIN = [_sent(LATER), _done(LATER, "2026-12-08")]
     (BOUGHT, True),
     ([_sent(FIRST), _ledger(FIRST, "2026-12-02", "canceled", 0.0)], False),
     ([_sent(FIRST), _ledger(FIRST, "2026-12-02", "canceled", 4.0)], True),  # filled in part, the rest canceled
+    (PART_FILLED, True),
     ([{**row, "dry_run": True} for row in BOUGHT], False),
     ([{**row, "ticker": "AMD"} for row in BOUGHT], False),
     ([*BOUGHT, STOPPED], False),
@@ -709,7 +711,9 @@ def test_held_at_reads_the_ledger_as_of_the_decision(rows, held):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("rows", [[_sent(FIRST)], BOUGHT, [*BOUGHT, STOPPED], [*BOUGHT, *CLOSED], [*BOUGHT, *CLOSED, *AGAIN]])
+@pytest.mark.parametrize("rows", [
+    [_sent(FIRST)], PART_FILLED, BOUGHT, [*BOUGHT, STOPPED], [*BOUGHT, *CLOSED], [*BOUGHT, *CLOSED, *AGAIN],
+])
 def test_held_at_agrees_with_the_adapters_tranche_count(rows):
     """The web UI may not import the broker module, so the rule stands twice."""
     from pipeline.execution_adapter import count_tranches

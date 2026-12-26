@@ -230,7 +230,8 @@ def held_at(order_rows: Iterable[Mapping], ticker: str, moment: str) -> bool | N
         if row.get("kind") == "submitted":
             filled.setdefault(cid, False)
         # A part of an entry is a position; a part of an exit leaves one.
-        if row.get("broker_status") == "filled" or (cid.endswith("-entry") and row.get("filled_qty")):
+        status = row.get("broker_status")
+        if status == "filled" or (cid.endswith("-entry") and (status in FILL_STATUSES or row.get("filled_qty"))):
             filled[cid] = True
     held = False
     for cid, done in filled.items():

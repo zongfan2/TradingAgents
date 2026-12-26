@@ -183,6 +183,7 @@ def test_slot_time_comes_from_the_repo_env_file(psrv, monkeypatch, tmp_path):
     env.write_text('TRADINGAGENTS_SLOT_TIME_US="05:30"\n', encoding="utf-8")  # the slots stop on the quotes
     with pytest.raises(HTTPException, match="invalid slot_time '\"05:30\"'"):
         psrv.get_pipeline_status()
+    assert psrv.get_pipeline_halt()["halted"] is False  # the halt switch does not depend on that file
 
 
 @pytest.mark.unit

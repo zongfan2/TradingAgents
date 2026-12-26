@@ -614,12 +614,8 @@ def _settings_env() -> dict[str, str]:
 
 def _pipeline_config() -> PipelineConfig:
     """Fresh env-resolved pipeline config per request — the same resolution the
-    orchestrator/components use, so the webui reads exactly their files and
-    shows their slot times."""
-    try:
-        return load_pipeline_config(_settings_env())
-    except ValueError as exc:  # the scheduled slots stop on it too: say why
-        raise HTTPException(500, f"pipeline settings: {exc}") from exc
+    orchestrator/components use, so the webui reads exactly their files."""
+    return load_pipeline_config()
 
 
 def _now_utc() -> datetime:
@@ -719,11 +715,15 @@ def _summary_line(completed: dict | None) -> str | None:
 @app.get("/api/pipeline/status")
 def get_pipeline_status():
     config = _pipeline_config()
+    try:
+        schedule = load_pipeline_config(_settings_env()).sessions
+    except ValueError as exc:  # the scheduled slots stop on it too: say why
+        raise HTTPException(500, f"pipeline settings: {exc}") from exc
     now = _now_utc()
     sessions: dict[str, dict] = {}
     for session in sorted(SESSIONS):
         status = _read_json(config.state_dir / f"pipeline_status.{session}.json")
-        slot_time = config.sessions[session].slot_time
+        slot_time = schedule[session].slot_time
         stale, stale_reason = _session_staleness(session, slot_time, status, now)
         sessions[session] = {
             "present": status is not None,  # R1: missing file renders "not yet run"

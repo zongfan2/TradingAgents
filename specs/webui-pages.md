@@ -15,12 +15,13 @@ last slot date/time per session, and a staleness rule — a session with no slot
 by `slot_time` + 1h on its local trading day (no weekend, no holiday without a
 slot: orchestrator.md) renders red. Shows the latest end-of-slot summary line.
 
-Slot times and paths are, at each request, those a scheduled job started then
-would read: the env the server was started with, then the repo `.env`, parsed as
+The slot times are, at each request, those a scheduled job started then would
+read: the env the server was started with, then the repo `.env`, parsed as
 `orchestrator._load_repo_dotenv` does. The webui task starts uvicorn without that
 loader: until 2026-12-27 the page showed the 08:30 default for the 05:30 us slot,
-and would have turned red three hours late. A value the slots stop on fails the
-pipeline pages with its reason.
+and would have turned red three hours late. A value the slots stop on fails this
+page with its reason. The other pages and the write actions use only the server's
+own env, as the runs started from them do.
 
 ### 2. Pool view
 
