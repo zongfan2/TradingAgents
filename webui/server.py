@@ -598,6 +598,7 @@ _trigger_lock = threading.Lock()
 #: The env the server was started with. ``os.environ`` does not stay it: the
 #: briefs page imports ``tradingagents``, which loads the repo ``.env`` there.
 PROCESS_ENV = dict(os.environ)
+SLOT_TIME_ENV = "TRADINGAGENTS_SLOT_TIME_"
 
 
 def _settings_env() -> dict[str, str]:
@@ -616,6 +617,17 @@ def _pipeline_config() -> PipelineConfig:
     """Fresh env-resolved pipeline config per request — the same resolution the
     orchestrator/components use, so the webui reads exactly their files."""
     return load_pipeline_config()
+
+
+def _status_config() -> PipelineConfig:
+    """The same, with the slot times of the scheduled jobs in place of whatever
+    ``os.environ`` holds for them by now."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(SLOT_TIME_ENV)}
+    env |= {k: v for k, v in _settings_env().items() if k.startswith(SLOT_TIME_ENV)}
+    try:
+        return load_pipeline_config(env)
+    except ValueError as exc:  # the scheduled slots stop on a bad time too: say why
+        raise HTTPException(500, f"pipeline settings: {exc}") from exc
 
 
 def _now_utc() -> datetime:
@@ -714,16 +726,12 @@ def _summary_line(completed: dict | None) -> str | None:
 
 @app.get("/api/pipeline/status")
 def get_pipeline_status():
-    config = _pipeline_config()
-    try:
-        schedule = load_pipeline_config(_settings_env()).sessions
-    except ValueError as exc:  # the scheduled slots stop on it too: say why
-        raise HTTPException(500, f"pipeline settings: {exc}") from exc
+    config = _status_config()
     now = _now_utc()
     sessions: dict[str, dict] = {}
     for session in sorted(SESSIONS):
         status = _read_json(config.state_dir / f"pipeline_status.{session}.json")
-        slot_time = schedule[session].slot_time
+        slot_time = config.sessions[session].slot_time
         stale, stale_reason = _session_staleness(session, slot_time, status, now)
         sessions[session] = {
             "present": status is not None,  # R1: missing file renders "not yet run"

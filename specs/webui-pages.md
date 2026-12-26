@@ -19,9 +19,9 @@ The slot times are, at each request, those a scheduled job started then would
 read: the env the server was started with, then the repo `.env`, parsed as
 `orchestrator._load_repo_dotenv` does. The webui task starts uvicorn without that
 loader: until 2026-12-27 the page showed the 08:30 default for the 05:30 us slot,
-and would have turned red three hours late. A value the slots stop on fails this
-page with its reason. The other pages and the write actions use only the server's
-own env, as the runs started from them do.
+and would have turned red three hours late. A time the slots stop on fails this
+page with its reason until the file is corrected. Every other setting, here and on
+the other pages, is the server's own, as for the runs started from them.
 
 ### 2. Pool view
 

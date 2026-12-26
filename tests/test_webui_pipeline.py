@@ -183,7 +183,7 @@ def test_slot_time_comes_from_the_repo_env_file(psrv, monkeypatch, tmp_path):
     env.write_text('TRADINGAGENTS_SLOT_TIME_US="05:30"\n', encoding="utf-8")  # the slots stop on the quotes
     with pytest.raises(HTTPException, match="invalid slot_time '\"05:30\"'"):
         psrv.get_pipeline_status()
-    assert psrv.get_pipeline_halt()["halted"] is False  # the halt switch does not depend on that file
+    assert psrv.get_pipeline_halt()["halted"] is False  # only the status page reads the file
 
 
 @pytest.mark.unit
@@ -203,27 +203,33 @@ def test_settings_resolve_line_by_line_as_for_the_slots(psrv, monkeypatch, tmp_p
 
 
 @pytest.mark.unit
-def test_opening_the_briefs_page_does_not_freeze_the_slot_time(tmp_path):
-    """It imports tradingagents, which loads the .env into the server's os.environ."""
-    (tmp_path / ".env").write_text("TRADINGAGENTS_SLOT_TIME_US=05:30\nTRADINGAGENTS_SLOT_TIME_US=06:00\n", encoding="utf-8")
+def test_a_corrected_slot_time_shows_without_a_restart(tmp_path):
+    """The briefs page imports tradingagents, which loads the .env into the server's os.environ for good."""
     probe = """
-import os
+import json, os
 from pathlib import Path
 import webui.server as server
 server.PROCESS_ENV.pop("TRADINGAGENTS_SKIP_DOTENV")  # set so that the import reads no real .env
 server.ENV_PATH = Path(".env").resolve()
-slot = lambda: server.get_pipeline_status()["sessions"]["us"]["slot_time"]
-seen = [slot()]
+def us_slot():
+    try:
+        return server.get_pipeline_status()["sessions"]["us"]["slot_time"]
+    except server.HTTPException as exc:
+        return exc.detail
+server.ENV_PATH.write_text("TRADINGAGENTS_SLOT_TIME_US=5:30")
+seen = [us_slot()]
 server.list_pipeline_briefs()
-seen += [os.environ["TRADINGAGENTS_SLOT_TIME_US"], slot()]
-server.ENV_PATH.write_text("TRADINGAGENTS_SLOT_TIME_US=07:00")
-print(*seen, slot())
+seen += [os.environ["TRADINGAGENTS_SLOT_TIME_US"], us_slot()]
+server.ENV_PATH.write_text("TRADINGAGENTS_SLOT_TIME_US=05:30")
+print(json.dumps([*seen, us_slot()]))
 """
     root = Path(__file__).resolve().parent.parent
     env = {k: v for k, v in os.environ.items() if not k.startswith("TRADINGAGENTS_")}
     env |= {"PYTHONPATH": str(root), "HOME": str(tmp_path), "TRADINGAGENTS_SKIP_DOTENV": "1"}
     out = subprocess.run([sys.executable, "-c", probe], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
-    assert out.stdout.split() == ["05:30", "06:00", "05:30", "07:00"], out.stderr
+    assert out.returncode == 0, out.stderr
+    reason = "pipeline settings: invalid slot_time '5:30' — expected 'HH:MM' (24h)"
+    assert json.loads(out.stdout) == [reason, "5:30", reason, "05:30"]
 
 
 @pytest.mark.unit
