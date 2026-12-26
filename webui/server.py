@@ -600,12 +600,13 @@ _trigger_lock = threading.Lock()
 PROCESS_ENV = dict(os.environ)
 
 
-def _settings_env() -> dict[str, str]:
+def _settings_env(errors: str = "strict") -> dict[str, str]:
     """The settings as a scheduled job started now would read them, line by line
-    like ``orchestrator._load_repo_dotenv``: the process env, then the repo ``.env``."""
+    like ``orchestrator._load_repo_dotenv``: the process env, then the repo ``.env``
+    (``errors``: what to do with bytes that are no text; the jobs stop on them)."""
     env = dict(PROCESS_ENV)
     if not env.get("TRADINGAGENTS_SKIP_DOTENV") and ENV_PATH.exists():
-        for raw in ENV_PATH.read_text(encoding="utf-8").splitlines():
+        for raw in ENV_PATH.read_text(encoding="utf-8", errors=errors).splitlines():
             key, _, value = raw.strip().partition("=")
             if value.strip() and not key.startswith("#"):
                 env.setdefault(key.strip(), value.strip())
@@ -617,14 +618,18 @@ def _pipeline_config() -> PipelineConfig:
     orchestrator/components use, so the webui reads exactly their files."""
     try:
         return load_pipeline_config(_settings_env())
-    except ValueError as exc:  # the scheduled slots stop on it too: say why
+    except (OSError, ValueError) as exc:  # the scheduled slots stop on it too: say why
         raise HTTPException(500, f"pipeline settings: {exc}") from exc
 
 
 def _halt_config() -> PipelineConfig:
-    """The state dir only: the halt switch works while another setting is broken."""
+    """The state dir only: the halt switch works while another setting is broken,
+    or the ``.env`` itself (a slot already running still looks for the switch)."""
     key = "TRADINGAGENTS_STATE_DIR"
-    env = _settings_env()
+    try:
+        env = _settings_env(errors="replace")
+    except OSError:
+        env = PROCESS_ENV
     return load_pipeline_config({key: env[key]} if key in env else {})
 
 

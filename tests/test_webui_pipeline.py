@@ -187,15 +187,33 @@ def test_slot_time_comes_from_the_repo_env_file(psrv, monkeypatch, tmp_path):
 
 
 @pytest.mark.unit
-def test_halt_switch_works_while_another_setting_is_broken(psrv, monkeypatch, tmp_path):
+@pytest.mark.parametrize("damage", [b"TRADINGAGENTS_SLOT_TIME_US=5:30\n", b"# \xb2\xe2\n"])
+def test_halt_switch_works_while_the_env_file_is_damaged(psrv, monkeypatch, tmp_path, damage):
     """And it is set where the adapter looks for it, also when only the .env names the state dir."""
+    from fastapi import HTTPException
+
     state = tmp_path / "elsewhere"
-    (tmp_path / ".env").write_text(f"TRADINGAGENTS_SLOT_TIME_US=5:30\nTRADINGAGENTS_STATE_DIR={state}\n", encoding="utf-8")
+    (tmp_path / ".env").write_bytes(damage + f"TRADINGAGENTS_STATE_DIR={state}\n".encode())
     for key in ("TRADINGAGENTS_SKIP_DOTENV", "TRADINGAGENTS_STATE_DIR"):
         monkeypatch.delitem(psrv.PROCESS_ENV, key)
+    with pytest.raises(HTTPException, match="pipeline settings: "):
+        psrv.get_pipeline_status()
     assert psrv.post_pipeline_halt(psrv.HaltPayload(halted=True)) == {"halted": True, "path": str(state / "EXECUTION_HALT")}
     assert (state / "EXECUTION_HALT").exists() and psrv.get_pipeline_halt()["halted"] is True
     assert psrv.post_pipeline_halt(psrv.HaltPayload(halted=False))["halted"] is False
+
+
+@pytest.mark.unit
+def test_halt_switch_works_when_the_env_file_cannot_be_read(psrv, monkeypatch, tmp_path):
+    from fastapi import HTTPException
+
+    (tmp_path / ".env").mkdir()  # read_text raises an OSError
+    monkeypatch.delitem(psrv.PROCESS_ENV, "TRADINGAGENTS_SKIP_DOTENV")
+    with pytest.raises(HTTPException, match="pipeline settings: .*directory"):
+        psrv.get_pipeline_status()
+    halt = tmp_path / "state" / "EXECUTION_HALT"
+    assert psrv.post_pipeline_halt(psrv.HaltPayload(halted=True)) == {"halted": True, "path": str(halt)}
+    assert halt.exists() and psrv.get_pipeline_halt()["halted"] is True
 
 
 @pytest.mark.unit

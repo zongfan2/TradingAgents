@@ -84,7 +84,9 @@ in the tooltip.
   manual runs are never auto-executed (adapter S5).
 - **Execution halt toggle**: creates/removes `~/.tradingagents/EXECUTION_HALT`
   and shows its current state prominently on every page while halted. It needs
-  only the state dir, so it works while another setting is broken.
+  only the state dir, so it works while another setting, or the `.env` itself, is
+  broken (a slot that is already running still looks for the file); when the `.env`
+  cannot be read at all, the state dir is that of the server's own env.
 
 The webui never writes briefs, pools, ledger rows, or status files, and never
 talks to the broker.
