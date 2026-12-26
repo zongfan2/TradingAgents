@@ -174,11 +174,11 @@ def test_slot_time_comes_from_the_repo_env_file(psrv, monkeypatch, tmp_path):
     from fastapi import HTTPException
 
     env = tmp_path / ".env"
-    env.write_text("TRADINGAGENTS_SLOT_TIME_US=05:30\n", encoding="utf-8")
+    env.write_text("TRADINGAGENTS_SLOT_TIME_US=05:30\nTRADINGAGENTS_COLLECT_BACKEND=junk\n", encoding="utf-8")
     monkeypatch.delitem(psrv.PROCESS_ENV, "TRADINGAGENTS_SKIP_DOTENV")
     _clock(psrv, monkeypatch, "2026-08-05T10:31:00")  # Wednesday, New York 06:31
     sessions = psrv.get_pipeline_status()["sessions"]
-    assert (sessions["us"]["slot_time"], sessions["us"]["stale"]) == ("05:30", True)
+    assert (sessions["us"]["slot_time"], sessions["us"]["stale"]) == ("05:30", True)  # and no other setting is read
     assert sessions["cn"]["slot_time"] == "08:30"
     env.write_text('TRADINGAGENTS_SLOT_TIME_US="05:30"\n', encoding="utf-8")  # the slots stop on the quotes
     with pytest.raises(HTTPException, match="invalid slot_time '\"05:30\"'"):
@@ -220,8 +220,10 @@ server.ENV_PATH.write_text("TRADINGAGENTS_SLOT_TIME_US=5:30")
 seen = [us_slot()]
 server.list_pipeline_briefs()
 seen += [os.environ["TRADINGAGENTS_SLOT_TIME_US"], us_slot()]
-server.ENV_PATH.write_text("TRADINGAGENTS_SLOT_TIME_US=05:30")
-print(json.dumps([*seen, us_slot()]))
+for text in ("TRADINGAGENTS_SLOT_TIME_US=05:30", ""):
+    server.ENV_PATH.write_text(text)
+    seen.append(us_slot())
+print(json.dumps(seen))
 """
     root = Path(__file__).resolve().parent.parent
     env = {k: v for k, v in os.environ.items() if not k.startswith("TRADINGAGENTS_")}
@@ -229,7 +231,7 @@ print(json.dumps([*seen, us_slot()]))
     out = subprocess.run([sys.executable, "-c", probe], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
     assert out.returncode == 0, out.stderr
     reason = "pipeline settings: invalid slot_time '5:30' — expected 'HH:MM' (24h)"
-    assert json.loads(out.stdout) == [reason, "5:30", reason, "05:30"]
+    assert json.loads(out.stdout) == [reason, "5:30", reason, "05:30", "08:30"]
 
 
 @pytest.mark.unit
