@@ -102,7 +102,7 @@ async function refreshHalt() {
   try {
     const h = await api("/api/pipeline/halt");
     halted = !!h.halted;
-  } catch (e) { /* endpoint unreachable — leave the last known state */ }
+  } catch (e) { /* unreachable, or broken settings, which the page itself names — leave the last known state */ }
   renderHalt();
 }
 async function toggleHalt() {

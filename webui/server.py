@@ -633,7 +633,7 @@ def _halt_config() -> PipelineConfig:
             raise ValueError(f"{key} is no UTF-8 text")
         return load_pipeline_config({key: state_dir})
     except Exception as exc:
-        raise HTTPException(500, f"{HALT_FILENAME} not read or set, create it by hand: {exc}") from exc
+        raise HTTPException(500, f"{HALT_FILENAME} neither read nor changed, do that by hand: {exc}") from exc
 
 
 def _now_utc() -> datetime:

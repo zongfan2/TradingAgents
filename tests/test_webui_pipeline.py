@@ -222,7 +222,7 @@ def test_halt_switch_never_reports_a_halt_no_job_would_see(psrv, monkeypatch, tm
         monkeypatch.delitem(psrv.PROCESS_ENV, key)
     before = sorted(tmp_path.rglob("*"))
     for answer in (psrv.get_pipeline_halt, lambda: psrv.post_pipeline_halt(psrv.HaltPayload(halted=True))):
-        with pytest.raises(HTTPException, match=f"EXECUTION_HALT not read or set, create it by hand: .*{reason}"):
+        with pytest.raises(HTTPException, match=f"EXECUTION_HALT neither read nor changed, do that by hand: .*{reason}"):
             answer()
     assert sorted(tmp_path.rglob("*")) == before
 
