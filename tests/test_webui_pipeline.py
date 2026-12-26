@@ -522,6 +522,9 @@ def test_halt_toggle_round_trip_and_visibility_on_every_page(psrv, monkeypatch):
 
     assert psrv.post_pipeline_halt(psrv.HaltPayload(halted=True))["halted"] is True
     assert halt_file.exists()
+    halt_file.write_text("set by hand", encoding="utf-8")
+    assert psrv.post_pipeline_halt(psrv.HaltPayload(halted=True))["halted"] is True
+    assert halt_file.read_text(encoding="utf-8") == "set by hand"  # a halt in force stays as it is
     # While halted, every page's payload carries the banner flag.
     assert psrv.get_pipeline_status()["halted"] is True
     assert psrv.get_pipeline_pool("us")["halted"] is True
