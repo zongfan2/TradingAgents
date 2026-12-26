@@ -668,8 +668,8 @@ def _ledger(cid, day, status, qty=None, **fields):
             "order_kind": "close" if "-close-" in cid else "bracket", **fields}
 
 
-def _sent(cid):
-    return _ledger(cid, cid[:10], "pending_new", kind="submitted")
+def _sent(cid, at="14:45"):
+    return _ledger(cid, cid[:10], "pending_new", kind="submitted", written_at=f"{cid[:10]}T{at}:00Z")
 
 
 def _done(cid, day):
@@ -703,11 +703,12 @@ AGAIN = [_sent(LATER), _done(LATER, "2026-12-08")]
     ([*BOUGHT, *CLOSED, *AGAIN], True),
     ([*BOUGHT, *AGAIN, _done(f"{LATER}-stop", "2026-12-09")], True),  # the first tranche is left
     # Sold and bought again on one day, both fills read the next morning; and the reverse.
-    ([*BOUGHT, _sent(CLOSE), _sent(SAME_DAY), _done(CLOSE, "2026-12-05"), _done(SAME_DAY, "2026-12-05")], True),
-    ([_sent(SAME_DAY), _sent(CLOSE), _done(CLOSE, "2026-12-05"), _done(SAME_DAY, "2026-12-05")], False),
+    ([*BOUGHT, _sent(CLOSE), _sent(SAME_DAY, "16:00"), _done(CLOSE, "2026-12-05"), _done(SAME_DAY, "2026-12-05")], True),
+    ([_sent(SAME_DAY), _sent(CLOSE, "16:00"), _done(CLOSE, "2026-12-05"), _done(SAME_DAY, "2026-12-05")], False),
 ])
 def test_held_at_reads_the_ledger_as_of_the_decision(rows, held):
     assert ag.held_at(rows, "MSFT", "2026-12-10T10:40:00Z") is held
+    assert ag.held_at(rows[::-1], "MSFT", "2026-12-10T10:40:00Z") is held  # written_at orders the rows, not their place
 
 
 @pytest.mark.unit

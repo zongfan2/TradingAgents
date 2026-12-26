@@ -218,19 +218,18 @@ def held_at(order_rows: Iterable[Mapping], ticker: str, moment: str) -> bool | N
     ``moment`` (a UTC instant); None when the ledger cannot say. An entry's own
     filled stop or target ends it; a filled close ends every entry submitted
     before it."""
+    rows = [
+        row for row in order_rows
+        if row.get("dry_run") is False and row.get("ticker") == ticker and _instant_key(row.get("written_at")) <= moment
+    ]
     # Client order id (<date>-us-<ticker>-entry[-stop|-target] | -close-<n>)
-    # -> filled, in the order of submission: the ledger is append-only.
+    # -> filled, in the order of submission.
     filled: dict[str, bool] = {}
-    for row in order_rows:
-        cid = str(row.get("client_order_id"))
-        if row.get("dry_run") is not False or row.get("ticker") != ticker:
-            continue
-        if _instant_key(row.get("written_at")) > moment:
-            continue
+    for row in sorted(rows, key=lambda row: _instant_key(row.get("written_at"))):
+        cid, status = str(row.get("client_order_id")), row.get("broker_status")
         if row.get("kind") == "submitted":
             filled.setdefault(cid, False)
         # A part of an entry is a position; a part of an exit leaves one.
-        status = row.get("broker_status")
         if status == "filled" or (cid.endswith("-entry") and (status in FILL_STATUSES or row.get("filled_qty"))):
             filled[cid] = True
     held = False
