@@ -11,8 +11,13 @@ localhost-only bind.
 import hashlib
 import importlib
 import json
+import os
+import subprocess
+import sys
 import time
 from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -141,7 +146,7 @@ def test_staleness_catches_slot_time_within_grace_of_midnight(psrv, monkeypatch)
     # Mirrors run_watchdog's two-day scan: a 23:30 slot's +1h deadline falls
     # on the NEXT calendar day, so yesterday's missed slot must still flag —
     # evaluating only today's slot would silently under-report.
-    monkeypatch.setenv("TRADINGAGENTS_SLOT_TIME_CN", "23:30")
+    monkeypatch.setitem(psrv.PROCESS_ENV, "TRADINGAGENTS_SLOT_TIME_CN", "23:30")
     # 16:45 UTC Tue = Wed 00:45 Shanghai — past Tuesday's 00:30 deadline.
     _clock(psrv, monkeypatch, "2026-08-04T16:45:00")
     info = psrv.get_pipeline_status()["sessions"]["cn"]
@@ -158,7 +163,7 @@ def test_staleness_catches_slot_time_within_grace_of_midnight(psrv, monkeypatch)
 
 @pytest.mark.unit
 def test_slot_time_env_override_moves_the_deadline(psrv, monkeypatch):
-    monkeypatch.setenv("TRADINGAGENTS_SLOT_TIME_US", "13:00")
+    monkeypatch.setitem(psrv.PROCESS_ENV, "TRADINGAGENTS_SLOT_TIME_US", "13:00")
     _clock(psrv, monkeypatch, "2026-08-05T15:00:00")  # us-local Wed 11:00 < 14:00
     assert psrv.get_pipeline_status()["sessions"]["us"]["stale"] is False
 
@@ -168,20 +173,56 @@ def test_slot_time_comes_from_the_repo_env_file(psrv, monkeypatch, tmp_path):
     """The webui task loads no .env: the page showed 08:30 for the 05:30 us slot."""
     from fastapi import HTTPException
 
-    (tmp_path / ".env").write_text(
-        "".join(f"TRADINGAGENTS_SLOT_TIME_US={value}\n" for value in ("", "05:30", "06:00")),
-        encoding="utf-8",
-    )
-    monkeypatch.delenv("TRADINGAGENTS_SKIP_DOTENV")
+    env = tmp_path / ".env"
+    env.write_text("TRADINGAGENTS_SLOT_TIME_US=05:30\n", encoding="utf-8")
+    monkeypatch.delitem(psrv.PROCESS_ENV, "TRADINGAGENTS_SKIP_DOTENV")
     _clock(psrv, monkeypatch, "2026-08-05T10:31:00")  # Wednesday, New York 06:31
     sessions = psrv.get_pipeline_status()["sessions"]
-    assert (sessions["us"]["slot_time"], sessions["us"]["stale"]) == ("05:30", True)  # the first value that is set
+    assert (sessions["us"]["slot_time"], sessions["us"]["stale"]) == ("05:30", True)
     assert sessions["cn"]["slot_time"] == "08:30"
-    monkeypatch.setenv("TRADINGAGENTS_SLOT_TIME_US", "13:00")  # the process env wins
-    assert psrv.get_pipeline_status()["sessions"]["us"]["slot_time"] == "13:00"
-    monkeypatch.setenv("TRADINGAGENTS_SLOT_TIME_US", "5.30")
-    with pytest.raises(HTTPException, match="invalid slot_time '5.30'"):
+    env.write_text('TRADINGAGENTS_SLOT_TIME_US="05:30"\n', encoding="utf-8")  # the slots stop on the quotes
+    with pytest.raises(HTTPException, match="invalid slot_time '\"05:30\"'"):
         psrv.get_pipeline_status()
+
+
+@pytest.mark.unit
+def test_settings_resolve_line_by_line_as_for_the_slots(psrv, monkeypatch, tmp_path):
+    from pipeline import orchestrator
+
+    (tmp_path / ".env").write_text(
+        '# A=0\nA=\nA=1\nA=2\n B = 3 \nC="4"\nexport D=5\nE\nF=6=7\nG=8\n', encoding="utf-8")
+    monkeypatch.setattr(orchestrator, "__file__", str(tmp_path / "pipeline" / "orchestrator.py"))
+    monkeypatch.setattr(psrv, "PROCESS_ENV", {"G": "0"})
+    with mock.patch.dict(os.environ, {"G": "0"}, clear=True):
+        orchestrator._load_repo_dotenv()
+        slots = dict(os.environ)
+    assert psrv._settings_env() == slots == {"A": "1", "B": "3", "C": '"4"', "export D": "5", "F": "6=7", "G": "0"}
+    psrv.PROCESS_ENV["TRADINGAGENTS_SKIP_DOTENV"] = "1"
+    assert psrv._settings_env() == psrv.PROCESS_ENV
+
+
+@pytest.mark.unit
+def test_opening_the_briefs_page_does_not_freeze_the_slot_time(tmp_path):
+    """It imports tradingagents, which loads the .env into the server's os.environ."""
+    (tmp_path / ".env").write_text("TRADINGAGENTS_SLOT_TIME_US=05:30\nTRADINGAGENTS_SLOT_TIME_US=06:00\n", encoding="utf-8")
+    probe = """
+import os
+from pathlib import Path
+import webui.server as server
+server.PROCESS_ENV.pop("TRADINGAGENTS_SKIP_DOTENV")  # set so that the import reads no real .env
+server.ENV_PATH = Path(".env").resolve()
+slot = lambda: server.get_pipeline_status()["sessions"]["us"]["slot_time"]
+seen = [slot()]
+server.list_pipeline_briefs()
+seen += [os.environ["TRADINGAGENTS_SLOT_TIME_US"], slot()]
+server.ENV_PATH.write_text("TRADINGAGENTS_SLOT_TIME_US=07:00")
+print(*seen, slot())
+"""
+    root = Path(__file__).resolve().parent.parent
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TRADINGAGENTS_")}
+    env |= {"PYTHONPATH": str(root), "HOME": str(tmp_path), "TRADINGAGENTS_SKIP_DOTENV": "1"}
+    out = subprocess.run([sys.executable, "-c", probe], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+    assert out.stdout.split() == ["05:30", "06:00", "05:30", "07:00"], out.stderr
 
 
 @pytest.mark.unit
@@ -384,7 +425,7 @@ def test_decisions_join_and_filters(psrv):
     assert by_id["2026-08-03-us-MSFT-brief-1"]["execution"]["state"] == "none"
     # What a HOLD means, on HOLD rows only.
     assert {run: row["hold"] for run, row in by_id.items() if row["hold"]} == {
-        "2026-08-03-us-MSFT-brief-1": {"label": "不买", "condition": None}}
+        "2026-08-03-us-MSFT-brief-1": {"label": "不买", "condition": None, "declined": None}}
     # Outcomes join uses the latest settled row.
     assert by_id["2026-08-03-us-NVDA-brief-2"]["outcome"]["returns"]["d1"] == 0.02
     # Filters: date/session/ticker/arm (ticker case-insensitive).

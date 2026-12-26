@@ -199,7 +199,7 @@ def test_a_ticker_counts_up_to_the_stage_that_stopped_it(fsrv):
     rows = csv.DictReader(io.StringIO(local.get("/api/pipeline/funnel/us/csv").text))
     assert next((r["furthest_stage"], r["execute"]) for r in rows if r["ticker"] == "BBB") == ("decide", "excluded:hold")
     # Only a name a HOLD stopped has a wording (AAA's feeds arm said HOLD too).
-    assert body["holds"] == {"BBB": {"label": "不买", "condition": "a close above 100"}}
+    assert body["holds"] == {"BBB": {"label": "不买", "condition": "a close above 100", "declined": None}}
 
 
 @pytest.mark.unit

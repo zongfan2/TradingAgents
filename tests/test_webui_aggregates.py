@@ -615,7 +615,7 @@ def _run_page_js(script):
         pytest.skip("node not installed")
     js = (Path(__file__).resolve().parent.parent / "webui" / "static" / "pipeline.js").read_text(encoding="utf-8")
     parts = []
-    for name in ("STAGE_LABEL", "FINAL_LABEL", "PROV", "CODE_LABEL"):
+    for name in ("STAGE_LABEL", "FINAL_LABEL", "PROV", "CODE_LABEL", "DECLINED"):
         start = js.index(f"const {name} = {{")
         parts.append(js[start:js.index("};\n", start) + 2])
     for name in ("esc", "pct", "num", "rrText", "planReplayText", "execReplayText", "outcomeCell", "metricsTable",
@@ -717,42 +717,57 @@ def test_a_sale_before_the_ledger_had_leg_fills_is_not_known():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(("fields", "orders", "view"), [
-    ({"plan": {"action": "HOLD", "invalidation": " a close above 100 "}}, [], ("不买", "a close above 100")),
-    ({"plan": {"action": "HOLD", "invalidation": None}}, BOUGHT, ("继续持有", None)),
-    ({"plan": {"action": "SELL", "invalidation": "a close above 90"}}, BOUGHT, ("继续持有", "a close above 90")),
-    ({"plan": {"action": "BUY", "invalidation": "a close below 90"}}, [], ("不买", None)),  # when buying is wrong
-    ({"plan": None}, [], ("不买", None)),
-    ({"position_unknown": True}, BOUGHT, ("不操作", None)),
+@pytest.mark.parametrize(("action", "fields", "orders", "view"), [
+    ("HOLD", {}, [], ("不买", "a close above 100", None)),
+    ("HOLD", {}, BOUGHT, ("继续持有", "a close above 100", None)),
+    ("HOLD", {"position_unknown": True}, BOUGHT, ("不操作", "a close above 100", None)),
+    ("HOLD", {"plan": {"action": "HOLD", "invalidation": None}}, [], ("不买", None, None)),
+    ("SELL", {}, [], ("不买", "a close above 100", None)),  # stay out, as the HOLD says
+    ("SELL", {}, BOUGHT, ("继续持有", None, "SELL")),  # the text says when selling would be wrong
+    ("SELL", {"position_unknown": True}, [], ("不操作", None, "SELL")),
+    ("BUY", {}, [], ("不买", None, "BUY")),
+    (None, {"plan": None}, [], ("不买", None, None)),
 ])
-def test_hold_view_words_and_condition(fields, orders, view):
-    row = {"decision": "HOLD", "ticker": "MSFT", "decided_at": "2026-12-10T10:40:00Z", **fields}
-    assert ag.hold_view(row, orders) == {"label": view[0], "condition": view[1]}
+def test_hold_view_words_and_condition(action, fields, orders, view):
+    row = {"decision": "HOLD", "ticker": "MSFT", "decided_at": "2026-12-10T10:40:00Z",
+           "plan": {"action": action, "invalidation": " a close above 100 "}, **fields}
+    assert ag.hold_view(row, orders) == dict(zip(("label", "condition", "declined"), view, strict=True))
     assert ag.hold_view({**row, "decision": "BUY"}, orders) is None
 
 
 def test_the_pages_show_a_holds_wording_and_condition():
     import json
 
-    levels = {"entry_zone": [99, 100], "stop": 90, "targets": [110]}
-    cases = {
-        "hold": {"hold": {"label": "不买", "condition": "a close > 100"}, "plan": {"action": "HOLD"}},
-        "none": {"hold": {"label": "不买", "condition": None}, "plan": None},
-        "declined": {"hold": {"label": "不买", "condition": None}, "plan_valid": True, "plan": {"action": "BUY", **levels}},
-        "buy": {"hold": None, "plan_valid": True, "plan": {"action": "BUY", **levels}},
+    def hold(label="不买", condition=None, declined=None):
+        return {"label": label, "condition": condition, "declined": declined}
+
+    plan = {"entry_zone": [99, 100], "stop": 90, "targets": [110]}
+    rows = {
+        "condition": {"hold": hold(condition="a close > 100"), "plan": plan, "plan_valid": True},
+        "invalid": {"hold": hold(condition="a close > 100"), "plan": plan, "plan_valid": False},
+        "none": {"hold": hold(), "plan": None},
+        "buy": {"hold": hold(declined="BUY"), "plan": plan, "plan_valid": True},
+        "sell": {"hold": hold("继续持有", declined="SELL"), "plan": plan, "plan_valid": False},
+        "order": {"hold": None, "plan": plan, "plan_valid": True},
     }
-    stop = {"stage": "decide", "code": "HOLD", "reason": "HOLD (PM: Hold)", "provenance": "recorded"}
+    stop = {"stage": "decide", "code": "HOLD", "reason": "HOLD (PM: <Hold>)", "provenance": "recorded"}
     ticker = {"ticker": "MSFT", "layer": "core", "furthest_stage": "decide", "final": "excluded", "stop": stop}
     out = _run_page_js(
-        f"const cases = {json.dumps(cases)}, t = {json.dumps(ticker)};\n"
-        "const out = {}; for (const k in cases) out[k] = planCell(cases[k]);\n"
-        "let funnelHolds = {MSFT: cases.hold.hold}; out.known = funnelRow(t); funnelHolds = {}; out.unknown = funnelRow(t);\n"
+        f"const rows = {json.dumps(rows)}, t = {json.dumps(ticker)}; let funnelHolds;\n"
+        "const out = {plan: {}, funnel: {}};\n"
+        "for (const k in rows) { out.plan[k] = planCell(rows[k]); funnelHolds = {MSFT: rows[k].hold}; out.funnel[k] = funnelRow(t); }\n"
         "console.log(JSON.stringify(out));")
-    assert "改变看法的条件：a close &gt; 100" in out["hold"] and "未写明改变看法的条件" in out["none"]
-    assert "99–100 / stop 90 / tgt 110<br>买入计划，未采纳" in out["declined"]
-    assert "99–100 / stop 90 / tgt 110</td>" in out["buy"]
-    assert 'title="HOLD">不买<' in out["known"] and "改变看法的条件：a close &gt; 100" in out["known"]
-    assert "不下单（HOLD）" in out["unknown"] and "HOLD (PM: Hold)" in out["unknown"]  # no such decision row
+    page, funnel = out["plan"], out["funnel"]
+    assert ">改变看法的条件：a close &gt; 100</td>" in page["condition"]
+    assert ">改变看法的条件：a close &gt; 100 ⚠invalid</td>" in page["invalid"]
+    assert ">未写明改变看法的条件</td>" in page["none"]
+    assert ">99–100 / stop 90 / tgt 110<br>买入计划，未采纳</td>" in page["buy"]
+    assert ">99–100 / stop 90 / tgt 110 ⚠invalid<br>卖出计划，未采纳</td>" in page["sell"]
+    assert ">99–100 / stop 90 / tgt 110</td>" in page["order"]
+    assert 'title="HOLD">不买<' in funnel["condition"] and ">改变看法的条件：a close &gt; 100</td>" in funnel["condition"]
+    assert ">买入计划，未采纳：HOLD (PM: &lt;Hold&gt;)</td>" in funnel["buy"]
+    assert 'title="HOLD">继续持有<' in funnel["sell"] and ">卖出计划，未采纳：HOLD" in funnel["sell"]
+    assert "不下单（HOLD）" in funnel["order"] and ">HOLD (PM: &lt;Hold&gt;)</td>" in funnel["order"]  # no such decision row
 
 
 def test_ab_table_renders_the_three_sources_as_separate_sections():

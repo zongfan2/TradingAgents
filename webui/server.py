@@ -146,22 +146,13 @@ def parse_allowed_hosts(raw: str | None) -> list[str]:
     return extra
 
 
-def _settings_env() -> dict[str, str]:
-    """The process env, then the repo ``.env`` (a key's first value), as the
-    scheduled slots resolve their settings: the webui task runs uvicorn
-    directly, so nothing else loads the file. Tests set
-    TRADINGAGENTS_SKIP_DOTENV (the orchestrator's convention)."""
-    env = dict(os.environ)
-    if not env.get("TRADINGAGENTS_SKIP_DOTENV") and ENV_PATH.exists():
-        for raw in ENV_PATH.read_text(encoding="utf-8").splitlines():
-            parsed = _parse_env_line(raw)
-            if parsed and parsed[1]:
-                env.setdefault(*parsed)
-    return env
-
-
 def _allowed_hosts_setting() -> str | None:
-    return _settings_env().get(ALLOWED_HOSTS_ENV)
+    # The webui task runs uvicorn directly (no orchestrator dotenv load), so
+    # the repo .env is read here; the process env wins. Tests set
+    # TRADINGAGENTS_SKIP_DOTENV (the orchestrator's convention).
+    if os.environ.get(ALLOWED_HOSTS_ENV) or os.environ.get("TRADINGAGENTS_SKIP_DOTENV"):
+        return os.environ.get(ALLOWED_HOSTS_ENV)
+    return _read_env_file_at(ENV_PATH).get(ALLOWED_HOSTS_ENV)
 
 
 def _request_host(headers: dict[str, str]) -> str:
@@ -602,6 +593,23 @@ _MACRO_BRIEF_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:\.(cn|us))?\.md$")
 
 _trigger_runs: dict[str, dict] = {}
 _trigger_lock = threading.Lock()
+
+
+#: The env the server was started with. ``os.environ`` does not stay it: the
+#: briefs page imports ``tradingagents``, which loads the repo ``.env`` there.
+PROCESS_ENV = dict(os.environ)
+
+
+def _settings_env() -> dict[str, str]:
+    """The settings as a scheduled job started now would read them, line by line
+    like ``orchestrator._load_repo_dotenv``: the process env, then the repo ``.env``."""
+    env = dict(PROCESS_ENV)
+    if not env.get("TRADINGAGENTS_SKIP_DOTENV") and ENV_PATH.exists():
+        for raw in ENV_PATH.read_text(encoding="utf-8").splitlines():
+            key, _, value = raw.strip().partition("=")
+            if value.strip() and not key.startswith("#"):
+                env.setdefault(key.strip(), value.strip())
+    return env
 
 
 def _pipeline_config() -> PipelineConfig:

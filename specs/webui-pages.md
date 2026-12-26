@@ -15,11 +15,12 @@ last slot date/time per session, and a staleness rule — a session with no slot
 by `slot_time` + 1h on its local trading day (no weekend, no holiday without a
 slot: orchestrator.md) renders red. Shows the latest end-of-slot summary line.
 
-Slot times and paths resolve as they do for the scheduled slots: the process
-env, then the repo `.env`. The webui task starts uvicorn directly, so nothing
-else loads that file: until 2026-12-27 the page showed the 08:30 default for the
-05:30 us slot, and would have turned red three hours late. A value the slots
-stop on fails the pipeline pages with its reason.
+Slot times and paths are, at each request, those a scheduled job started then
+would read: the env the server was started with, then the repo `.env`, parsed as
+`orchestrator._load_repo_dotenv` does. The webui task starts uvicorn without that
+loader: until 2026-12-27 the page showed the 08:30 default for the 05:30 us slot,
+and would have turned red three hours late. A value the slots stop on fails the
+pipeline pages with its reason.
 
 ### 2. Pool view
 
@@ -67,9 +68,10 @@ in the tooltip.
   `position_unknown`. Mainland and Hong Kong names are never ordered. Trades made
   by hand on the paper account are not in the ledger.
 - Beside it stands what would change the view: the plan's `invalidation`, in the
-  Trader's words. Where the Trader proposed a BUY that was declined, that text
-  says when buying would be wrong, so the plan's levels are shown instead, marked
-  未采纳.
+  Trader's words. A BUY, or a SELL of shares that are or may be held, was
+  declined, and its text says when that order would be wrong; the page then says
+  买入计划，未采纳 / 卖出计划，未采纳, with the plan's levels here and the recorded
+  reason in the funnel.
 
 ## Write actions (the only two)
 
@@ -113,5 +115,6 @@ talks to the broker.
    faked in tests).
 4. A `HOLD` row carries its wording for each state of the ledger (never bought,
    entry open, entry canceled, stopped out, closed, bought before the legs'
-   fills were recorded, position unknown) and its condition; a slot time set only
-   in the repo `.env` moves the page's deadline.
+   fills were recorded, position unknown) and its condition or declined order; a
+   slot time set only in the repo `.env` moves the page's deadline, also after
+   the briefs page has loaded that file into the process.

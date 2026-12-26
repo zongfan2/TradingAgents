@@ -236,17 +236,20 @@ def held_at(order_rows: Iterable[Mapping], ticker: str, moment: str) -> bool | N
 
 
 def hold_view(decision: Mapping, order_rows: Iterable[Mapping]) -> dict | None:
-    """How a HOLD reads on the pages (specs/webui-pages.md page 5): its wording
-    and what would change the view; None for any other decision."""
+    """How a HOLD reads on the pages (specs/webui-pages.md page 5): its wording,
+    and what would change the view or which order was declined; None for any
+    other decision."""
     if decision.get("decision") != "HOLD":
         return None
     held = None if decision.get("position_unknown") else held_at(
         order_rows, str(decision.get("ticker")), _instant_key(decision.get("decided_at"))
     )
     plan = decision.get("plan") or {}
-    # A declined BUY's text says when buying would be wrong.
-    condition = "" if plan.get("action") == "BUY" else str(plan.get("invalidation") or "").strip()
-    return {"label": HOLD_LABELS[held], "condition": condition or None}
+    action, text = plan.get("action"), str(plan.get("invalidation") or "").strip() or None
+    # A SELL of a name that is not held says "stay out" too. Any other order was
+    # declined, and its text says when that order would be wrong.
+    declined = action if action == "BUY" or (action == "SELL" and held is not False) else None
+    return {"label": HOLD_LABELS[held], "condition": None if declined else text, "declined": declined}
 
 
 # ---------------------------------------------------------------------------

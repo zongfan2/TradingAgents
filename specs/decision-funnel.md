@@ -226,8 +226,8 @@ Implemented in `webui/server.py` + `webui/funnel_view.py` (pure functions)
   counts of the page, the aggregate and the CSV therefore end at `stop`; the
   snapshot file, the CSV's stage columns and the expanded trail keep every entry.
 - A `HOLD` stop is shown as 不买 / 继续持有 / 不操作 with what would change the view
-  (webui-pages.md page 5): the snapshot response carries both per ticker in
-  `holds`, joined on the decide entry's `run_id`.
+  or the order that was declined (webui-pages.md page 5): the snapshot response
+  carries them per ticker in `holds`, joined on the decide entry's `run_id`.
 - Page: session + date picker; context strip (macro verdict, pool date +
   carried-forward / core-yaml fallback badges, thresholds with their
   source, execute ran / not run / uncertain, event count); stage counts as

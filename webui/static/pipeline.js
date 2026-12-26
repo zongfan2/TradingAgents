@@ -385,18 +385,20 @@ function outcomeCell(out) {
   return `<span class="mono small">${lines.join("<br>")}</span>`;
 }
 /* A HOLD is "no order": the server says what that means for the row (不买 /
-   继续持有 / 不操作) and what would change the view (webui-pages.md page 5). */
+   继续持有 / 不操作), and what would change the view or which order was declined
+   (webui-pages.md page 5). */
+const DECLINED = { BUY: "买入计划，未采纳", SELL: "卖出计划，未采纳" };
 function holdBadge(hold) { return `<span class="badge st-skipped" title="HOLD">${esc(hold.label)}</span>`; }
 function holdCondition(hold) {
   return hold.condition ? `改变看法的条件：${esc(hold.condition)}` : "未写明改变看法的条件";
 }
 function planCell(row) {
-  const p = row.plan;
-  if (row.hold && !(p && p.action === "BUY")) return `<td class="reason small">${holdCondition(row.hold)}</td>`;
+  const p = row.plan, hold = row.hold, flag = p && !row.plan_valid ? " ⚠invalid" : "";
+  if (hold && !hold.declined) return `<td class="reason small">${holdCondition(hold)}${flag}</td>`;
   const levels = p
-    ? `${esc(String((p.entry_zone || []).join("–")))} / stop ${esc(String(p.stop ?? "—"))} / tgt ${esc(String((p.targets || []).join(",")))}${row.plan_valid ? "" : " ⚠invalid"}`
+    ? `${esc(String((p.entry_zone || []).join("–")))} / stop ${esc(String(p.stop ?? "—"))} / tgt ${esc(String((p.targets || []).join(",")))}${flag}`
     : "—";
-  return `<td class="mono small">${levels}${row.hold ? "<br>买入计划，未采纳" : ""}</td>`;
+  return `<td class="mono small">${levels}${hold ? `<br>${DECLINED[hold.declined]}` : ""}</td>`;
 }
 async function loadDecisions() {
   const el = $("#decisionsBody");
@@ -568,6 +570,7 @@ function fillFunnelFilters() {
 
 function funnelRow(t) {
   const stop = t.stop, hold = stop && stop.code === "HOLD" ? funnelHolds[t.ticker] : null;
+  const reason = stop ? esc(stop.reason || "") : "";
   return `<tr class="funnel-row" data-ticker="${esc(t.ticker)}">
     <td class="mono">${esc(t.ticker)}</td>
     <td>${esc(t.layer || "—")}</td>
@@ -575,7 +578,7 @@ function funnelRow(t) {
     <td>${finalBadge(t.final)}</td>
     <td>${stop ? esc(STAGE_LABEL[stop.stage] || stop.stage) : "—"}</td>
     <td class="mono">${hold ? holdBadge(hold) : stop ? esc(codeLabel(stop.code)) : "—"}</td>
-    <td class="reason">${hold ? holdCondition(hold) : stop ? esc(stop.reason || "") : ""}</td>
+    <td class="reason">${!hold ? reason : hold.declined ? `${DECLINED[hold.declined]}：${reason}` : holdCondition(hold)}</td>
     <td>${stop ? provBadge(stop.provenance) : t.provenance.map(provBadge).join(" ")}</td>
   </tr>`;
 }
