@@ -85,9 +85,9 @@ in the tooltip.
 - **Execution halt toggle**: creates/removes `~/.tradingagents/EXECUTION_HALT`
   and shows its current state prominently on every page while halted. It needs
   only the state dir, so it works while another setting is broken: a slot that is
-  already running still looks for the file. When the state dir itself cannot be told
-  from the `.env`, the switch fails with the reason and the page says so; it never
-  reports a halt no job would see.
+  already running still looks for the file. When the `.env` cannot be read, or its
+  state dir cannot be used, the switch fails with the reason: it never reports a halt
+  no job would see. After any failure the page reads the state again and says so.
 
 The webui never writes briefs, pools, ledger rows, or status files, and never
 talks to the broker.

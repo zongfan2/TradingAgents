@@ -600,15 +600,16 @@ _trigger_lock = threading.Lock()
 PROCESS_ENV = dict(os.environ)
 
 
-def _settings_env(errors: str = "strict") -> dict[str, str]:
+def _settings_env() -> dict[str, str]:
     """The settings as a scheduled job started now would read them, line by line
-    like ``orchestrator._load_repo_dotenv``: the process env, then the repo ``.env``
-    (``errors``: what to do with bytes that are no text; the jobs stop on them)."""
+    like ``orchestrator._load_repo_dotenv``: the process env, then the repo ``.env``."""
     env = dict(PROCESS_ENV)
     if not env.get("TRADINGAGENTS_SKIP_DOTENV") and ENV_PATH.exists():
-        for raw in ENV_PATH.read_text(encoding="utf-8", errors=errors).splitlines():
+        for raw in ENV_PATH.read_text(encoding="utf-8").splitlines():
             key, _, value = raw.strip().partition("=")
             if value.strip() and not key.startswith("#"):
+                if not key.strip() or "\0" in raw:  # os.environ takes neither, so the jobs stop
+                    raise ValueError(f"unusable line in {ENV_PATH.name}: {key.strip()!r}")
                 env.setdefault(key.strip(), value.strip())
     return env
 
@@ -624,14 +625,11 @@ def _pipeline_config() -> PipelineConfig:
 
 def _halt_config() -> PipelineConfig:
     """The state dir only: the halt switch works while another setting is broken (a
-    slot already running still looks for the file). It fails when the state dir
-    itself cannot be told, rather than report a halt no job would see."""
+    slot already running still looks for the file). When the ``.env`` cannot tell
+    the state dir, it fails rather than report a halt no job would see."""
     key = "TRADINGAGENTS_STATE_DIR"
     try:
-        state_dir = _settings_env(errors="replace").get(key, "")
-        if "\N{REPLACEMENT CHARACTER}" in state_dir:
-            raise ValueError(f"{key} is no UTF-8 text")
-        return load_pipeline_config({key: state_dir})
+        return load_pipeline_config({key: _settings_env().get(key, "")})
     except Exception as exc:
         raise HTTPException(500, f"{HALT_FILENAME} neither read nor changed, do that by hand: {exc}") from exc
 

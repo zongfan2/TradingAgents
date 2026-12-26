@@ -187,14 +187,13 @@ def test_slot_time_comes_from_the_repo_env_file(psrv, monkeypatch, tmp_path):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("damage", [
-    b"TRADINGAGENTS_SLOT_TIME_US=5:30", b"TRADINGAGENTS_LEDGER_DIR=~nosuchuser/ledger", b"# \xb2\xe2"])
-def test_halt_switch_works_while_another_setting_is_broken(psrv, monkeypatch, tmp_path, damage):
+@pytest.mark.parametrize("broken", ["TRADINGAGENTS_SLOT_TIME_US=5:30", "TRADINGAGENTS_LEDGER_DIR=~nosuchuser/ledger"])
+def test_halt_switch_works_while_another_setting_is_broken(psrv, monkeypatch, tmp_path, broken):
     """And it is set where the adapter looks for it, also when only the .env names the state dir."""
     from fastapi import HTTPException
 
     state = tmp_path / "elsewhere"
-    (tmp_path / ".env").write_bytes(damage + f"\nTRADINGAGENTS_STATE_DIR={state}\n".encode())
+    (tmp_path / ".env").write_text(f"{broken}\nTRADINGAGENTS_STATE_DIR={state}\n", encoding="utf-8")
     for key in ("TRADINGAGENTS_SKIP_DOTENV", "TRADINGAGENTS_STATE_DIR"):
         monkeypatch.delitem(psrv.PROCESS_ENV, key)
     with pytest.raises(HTTPException, match="pipeline settings: "):
@@ -205,19 +204,21 @@ def test_halt_switch_works_while_another_setting_is_broken(psrv, monkeypatch, tm
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("line, reason", [
-    (b"TRADINGAGENTS_STATE_DIR=%s/\xb2\xe2", "TRADINGAGENTS_STATE_DIR is no UTF-8 text"),
+@pytest.mark.parametrize("content, reason", [
     (b"TRADINGAGENTS_STATE_DIR=~nosuchuser/x", "home directory"),
+    (b"TRADINGAGENTS_STATE_DIR\xb2=/data/x", "decode"),
+    ("TRADINGAGENTS_STATE_DIR=/data/x".encode("utf-16"), "decode"),
+    ("TRADINGAGENTS_STATE_DIR=/data/x".encode("utf-16-le"), "unusable line"),
     (None, "directory"),  # a file that cannot be read
 ])
-def test_halt_switch_never_reports_a_halt_no_job_would_see(psrv, monkeypatch, tmp_path, line, reason):
+def test_halt_switch_never_reports_a_halt_no_job_would_see(psrv, monkeypatch, tmp_path, content, reason):
     from fastapi import HTTPException
 
-    env = tmp_path / ".env"
-    if line is None:
-        env.mkdir()
+    if content is None:
+        (tmp_path / ".env").mkdir()
     else:
-        env.write_bytes(line.replace(b"%s", str(tmp_path).encode()))
+        (tmp_path / ".env").write_bytes(content)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))  # of the default state dir
     for key in ("TRADINGAGENTS_SKIP_DOTENV", "TRADINGAGENTS_STATE_DIR"):
         monkeypatch.delitem(psrv.PROCESS_ENV, key)
     before = sorted(tmp_path.rglob("*"))
@@ -239,6 +240,12 @@ def test_settings_resolve_line_by_line_as_for_the_slots(psrv, monkeypatch, tmp_p
         orchestrator._load_repo_dotenv()
         slots = dict(os.environ)
     assert psrv._settings_env() == slots == {"A": "1", "B": "3", "C": '"4"', "export D": "5", "F": "6=7", "G": "0"}
+    for line in ("=5", "A\0B=5", "I=5\0"):  # what stops a slot stops the pages
+        (tmp_path / ".env").write_text(line, encoding="utf-8")
+        with mock.patch.dict(os.environ, {}, clear=True), pytest.raises((OSError, ValueError)):
+            orchestrator._load_repo_dotenv()
+        with pytest.raises(ValueError, match="unusable line in .env"):
+            psrv._settings_env()
     psrv.PROCESS_ENV["TRADINGAGENTS_SKIP_DOTENV"] = "1"
     assert psrv._settings_env() == psrv.PROCESS_ENV
 

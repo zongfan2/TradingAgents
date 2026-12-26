@@ -620,7 +620,7 @@ def _run_page_js(script):
         parts.append(js[start:js.index("};\n", start) + 2])
     for name in ("esc", "pct", "num", "rrText", "planReplayText", "execReplayText", "outcomeCell", "metricsTable",
                  "holdBadge", "holdCondition", "planCell", "finalBadge", "provBadge", "codeText", "codeLabel", "funnelRow",
-                 "toggleHalt"):
+                 "refreshHalt", "toggleHalt"):
         start = js.index(f"function {name}(")
         start -= len("async ") * js[:start].endswith("async ")
         line = js[start:js.index("\n", start)]
@@ -752,14 +752,22 @@ def test_hold_view_words_and_condition(action, fields, orders, view):
     assert ag.hold_view({**row, "decision": "BUY"}, orders) is None
 
 
-@pytest.mark.parametrize("halted, verb", [("false", "启用"), ("true", "解除")])
-def test_the_page_says_so_when_the_halt_switch_fails(halted, verb):
+@pytest.mark.parametrize("before, verb", [(False, "启用"), (True, "解除")])
+@pytest.mark.parametrize("server, after", [
+    ("post && fail()", lambda before: before),  # refused: the state is read again
+    ("if (post) { file = !file; fail(); }", lambda before: not before),  # done, but the answer was lost
+    ("fail()", lambda before: before),  # no answer at all: the last known state
+])
+def test_a_failed_halt_switch_is_reported_with_the_state_read_again(before, verb, server, after):
+    import json
+
     out = _run_page_js(
-        f"let halted = {halted}; const shown = [], renderHalt = () => {{}};\n"
+        f"let halted = {json.dumps(before)}, file = halted; const shown = [], renderHalt = () => {{}};\n"
         "const window = {confirm: () => true, alert: (text) => shown.push(text)};\n"
-        "const api = async () => { throw new Error('no state dir'); };\n"
-        "toggleHalt().then(() => console.log(JSON.stringify([shown, String(halted)])));")
-    assert out == [[f"{verb} HALT 失败，状态未改变：no state dir"], halted]
+        "const fail = () => { throw new Error('no answer'); };\n"
+        f"const api = async (path, post) => {{ {server}; return {{halted: file}}; }};\n"
+        "toggleHalt().then(() => console.log(JSON.stringify([shown, halted])));")
+    assert out == [[f"{verb} HALT 出错，请核对当前状态：no answer"], after(before)]
 
 
 def test_the_pages_show_a_holds_wording_and_condition():

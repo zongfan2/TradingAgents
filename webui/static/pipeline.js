@@ -118,8 +118,11 @@ async function toggleHalt() {
       body: JSON.stringify({ halted: next }),
     });
     halted = !!h.halted;
-  } catch (e) { window.alert(`${next ? "启用" : "解除"} HALT 失败，状态未改变：${e.message}`); }
-  renderHalt();
+    renderHalt();
+  } catch (e) {
+    await refreshHalt();  // only the answer may have been lost
+    window.alert(`${next ? "启用" : "解除"} HALT 出错，请核对当前状态：${e.message}`);
+  }
 }
 
 /* ---------------- page 1: status ---------------- */
