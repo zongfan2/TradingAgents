@@ -238,7 +238,10 @@ Web UI (localhost-only, no auth — see [`specs/webui-pages.md`](specs/webui-pag
 On the Windows server, set `TRADINGAGENTS_WEBUI_PORT=8321` in `.env` and
 re-run the installer: it adds `\TradingAgents\pipeline.webui`, which keeps
 the server up on `127.0.0.1` (re-fired every 10 min; a running instance is
-left alone; logs in `scheduler.webui.{out,err}.log`). It is never bound to
+left alone; logs in `scheduler.webui.{out,err}.log`). It runs the code it was
+started with: after a merge that changes its pages or the trading calendar, stop
+the `uvicorn webui.server:app` process, and the task starts it again within 10
+minutes. It is never bound to
 a network interface — view it from another machine through an SSH tunnel:
 
 ```bash

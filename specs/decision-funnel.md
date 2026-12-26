@@ -219,6 +219,15 @@ Implemented in `webui/server.py` + `webui/funnel_view.py` (pure functions)
   (stop stage/code/reason/provenance and one `outcome:code` column per
   stage); cells starting with `= + - @` are prefixed with `'` (CSV
   injection: reasons are model-written text).
+- A ticker counts at the stages up to the one that stopped it (2026-12-27).
+  What later stages recorded only repeats the exclusion (execute `hold` after a
+  HOLD, collect `not-collected-watch` for a watch name), yet it made a HOLD read
+  "furthest stage: execute" and count there. The furthest stage and the stage
+  counts of the page, the aggregate and the CSV therefore end at `stop`; the
+  snapshot file, the CSV's stage columns and the expanded trail keep every entry.
+- A `HOLD` stop is shown as 不买 / 继续持有 / 不操作 with what would change the view
+  (webui-pages.md page 5): the snapshot response carries both per ticker in
+  `holds`, joined on the decide entry's `run_id`.
 - Page: session + date picker; context strip (macro verdict, pool date +
   carried-forward / core-yaml fallback badges, thresholds with their
   source, execute ran / not run / uncertain, event count); stage counts as
@@ -325,6 +334,8 @@ orchestrator, adapter, webui write-endpoint security).
 4. A funnel build failure is a `warn` and never fails a slot or execute.
 5. Webui: pages render from fixtures; a tailnet Host can GET but every POST
    from a non-loopback Host is rejected; a foreign Host is still 400.
+6. A ticker stopped at a stage is counted at none after it, and a HOLD's
+   furthest stage is `decide`.
 
 ## Later (not in this spec)
 

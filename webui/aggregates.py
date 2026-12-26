@@ -44,6 +44,13 @@ FILL_STATUSES = frozenset({"filled", "partially_filled"})
 #: contract module's pattern, kept local so this module stays stdlib-only.
 BRACKET_LEG_CID_RE = re.compile(r"-entry-(?:stop|target)$")
 
+#: The ledger has the legs' fills since this instant (settle's first refresh of
+#: them); the names bought before it were sold at times it does not show.
+LEG_FILLS_SINCE = "2026-11-30T00:30"
+
+#: What a HOLD means to the reader, by whether shares were held (None: unknown).
+HOLD_LABELS = {True: "继续持有", False: "不买", None: "不操作"}
+
 #: Contract "Statistical caveats" — rendered WITH the numbers, never buried.
 CAVEATS = (
     "Conditional comparison: catalyst-triggered pairs enter the sample because "
@@ -204,6 +211,42 @@ def derive_execution_states(order_rows: Iterable[Mapping]) -> dict[str, dict]:
             "dry_run": state == "dry_run",
         }
     return states
+
+
+def held_at(order_rows: Iterable[Mapping], ticker: str, moment: str) -> bool | None:
+    """Whether the ledger's live orders had left shares of ``ticker`` at
+    ``moment`` (a UTC instant); None when the ledger cannot say. As the adapter
+    counts tranches: an entry's own filled stop or target ends it, a filled
+    close ends every entry ordered before it."""
+    filled: set[str] = set()  # client order ids: <date>-us-<ticker>-entry[-stop|-target] | -close-<n>
+    for row in order_rows:
+        cid = str(row.get("client_order_id"))
+        if row.get("dry_run") is not False or row.get("ticker") != ticker:
+            continue
+        # A part of an entry is a position; a part of an exit leaves one.
+        done = row.get("broker_status") == "filled" or (cid.endswith("-entry") and row.get("filled_qty"))
+        if done and _instant_key(row.get("written_at")) <= moment:
+            filled.add(cid)
+    closed = max((cid[:10] for cid in filled if "-close-" in cid), default="")
+    held = any(
+        cid.endswith("-entry") and cid[:10] > closed and not filled & {f"{cid}-stop", f"{cid}-target"}
+        for cid in filled
+    )
+    return None if held and moment < LEG_FILLS_SINCE else held
+
+
+def hold_view(decision: Mapping, order_rows: Iterable[Mapping]) -> dict | None:
+    """How a HOLD reads on the pages (specs/webui-pages.md page 5): its wording
+    and what would change the view; None for any other decision."""
+    if decision.get("decision") != "HOLD":
+        return None
+    held = None if decision.get("position_unknown") else held_at(
+        order_rows, str(decision.get("ticker")), _instant_key(decision.get("decided_at"))
+    )
+    plan = decision.get("plan") or {}
+    # A declined BUY's text says when buying would be wrong.
+    condition = "" if plan.get("action") == "BUY" else str(plan.get("invalidation") or "").strip()
+    return {"label": HOLD_LABELS[held], "condition": condition or None}
 
 
 # ---------------------------------------------------------------------------

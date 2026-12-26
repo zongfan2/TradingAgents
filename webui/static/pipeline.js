@@ -384,6 +384,20 @@ function outcomeCell(out) {
   if (out.paper) lines.push(`paper ${num(out.paper.realized_pnl, 2)} ${out.paper.closed ? "已平仓" : "持仓中"}`);
   return `<span class="mono small">${lines.join("<br>")}</span>`;
 }
+/* A HOLD is "no order": the server says what that means for the row (不买 /
+   继续持有 / 不操作) and what would change the view (webui-pages.md page 5). */
+function holdBadge(hold) { return `<span class="badge st-skipped" title="HOLD">${esc(hold.label)}</span>`; }
+function holdCondition(hold) {
+  return hold.condition ? `改变看法的条件：${esc(hold.condition)}` : "未写明改变看法的条件";
+}
+function planCell(row) {
+  const p = row.plan;
+  if (row.hold && !(p && p.action === "BUY")) return `<td class="reason small">${holdCondition(row.hold)}</td>`;
+  const levels = p
+    ? `${esc(String((p.entry_zone || []).join("–")))} / stop ${esc(String(p.stop ?? "—"))} / tgt ${esc(String((p.targets || []).join(",")))}${row.plan_valid ? "" : " ⚠invalid"}`
+    : "—";
+  return `<td class="mono small">${levels}${row.hold ? "<br>买入计划，未采纳" : ""}</td>`;
+}
 async function loadDecisions() {
   const el = $("#decisionsBody");
   const qs = new URLSearchParams();
@@ -402,14 +416,11 @@ async function loadDecisions() {
   el.innerHTML = `<table class="ptable"><tbody>
     <tr><th>run_id</th><th>decision</th><th>plan</th><th>trigger</th><th>eval</th><th>execution</th><th>outcome</th></tr>
     ${data.rows.map((row) => {
-      const plan = row.plan
-        ? `${esc(String((row.plan.entry_zone || []).join("–")))} / stop ${esc(String(row.plan.stop ?? "—"))} / tgt ${esc(String((row.plan.targets || []).join(",")))}${row.plan_valid ? "" : " ⚠invalid"}`
-        : "—";
-      const decisionCls = { BUY: "st-ok", SELL: "st-failed", HOLD: "st-skipped", ERROR: "st-warn" }[row.decision] || "st-unknown";
+      const decisionCls = { BUY: "st-ok", SELL: "st-failed", ERROR: "st-warn" }[row.decision] || "st-unknown";
       return `<tr>
         <td class="mono small">${esc(row.run_id || "")}</td>
-        <td><span class="badge ${decisionCls}">${esc(row.decision || "?")}</span></td>
-        <td class="mono small">${plan}</td>
+        <td>${row.hold ? holdBadge(row.hold) : `<span class="badge ${decisionCls}">${esc(row.decision || "?")}</span>`}</td>
+        ${planCell(row)}
         <td>${esc(row.trigger || "")}</td>
         <td>M:${verdictBadge(row.macro_eval_verdict)} T:${verdictBadge(row.ticker_eval_verdict)}</td>
         <td>${execCell(row.execution)}</td>
@@ -464,8 +475,10 @@ const PROV = {
   recorded: ["st-ok", "记录"], reconstructed: ["st-warn", "重建"], unknown: ["st-skipped", "未知"],
 };
 const OUTCOME_LABEL = { passed: "通过", excluded: "排除", info: "信息" };
+const CODE_LABEL = { HOLD: "不下单（HOLD）", hold: "不下单（hold）" };
 let funnelSession = "us";
 let funnelSnap = null;
+let funnelHolds = {};
 
 function finalBadge(f) { return `<span class="badge fin-${esc(f)}">${esc(FINAL_LABEL[f] || f)}</span>`; }
 function provBadge(p) {
@@ -473,6 +486,7 @@ function provBadge(p) {
   return `<span class="badge ${cls}">${esc(label)}</span>`;
 }
 function codeText(code) { return code == null ? "（未记录）" : code; }
+function codeLabel(code) { return CODE_LABEL[code] || codeText(code); }
 
 async function loadFunnel() {
   let dates;
@@ -496,6 +510,7 @@ async function loadFunnelSnapshot() {
   catch (e) { $("#funnelTable").innerHTML = emptyCard(`读取失败：${e.message}`); return; }
   if (!res.present) { $("#funnelTable").innerHTML = emptyCard(res.message || "not yet run"); return; }
   funnelSnap = res.snapshot;
+  funnelHolds = res.holds;
   const csv = $("#funnelCsv");
   csv.href = `/api/pipeline/funnel/${funnelSession}/csv?date=${encodeURIComponent(day)}`;
   csv.hidden = false;
@@ -547,8 +562,22 @@ function fillFunnelFilters() {
       .map((v) => `<option value="${esc(v)}" ${v === cur ? "selected" : ""}>${esc(fmt(v))}</option>`).join("");
   };
   fill("#ffStage", "停止阶段（全部）", stages, (v) => STAGE_LABEL[v] || v);
-  fill("#ffCode", "原因代码（全部）", codes, (v) => v);
+  fill("#ffCode", "原因代码（全部）", codes, codeLabel);
   fill("#ffFinal", "最终结果（全部）", finals, (v) => FINAL_LABEL[v] || v);
+}
+
+function funnelRow(t) {
+  const stop = t.stop, hold = stop && stop.code === "HOLD" ? funnelHolds[t.ticker] : null;
+  return `<tr class="funnel-row" data-ticker="${esc(t.ticker)}">
+    <td class="mono">${esc(t.ticker)}</td>
+    <td>${esc(t.layer || "—")}</td>
+    <td>${esc(STAGE_LABEL[t.furthest_stage] || "—")}</td>
+    <td>${finalBadge(t.final)}</td>
+    <td>${stop ? esc(STAGE_LABEL[stop.stage] || stop.stage) : "—"}</td>
+    <td class="mono">${hold ? holdBadge(hold) : stop ? esc(codeLabel(stop.code)) : "—"}</td>
+    <td class="reason">${hold ? holdCondition(hold) : stop ? esc(stop.reason || "") : ""}</td>
+    <td>${stop ? provBadge(stop.provenance) : t.provenance.map(provBadge).join(" ")}</td>
+  </tr>`;
 }
 
 function renderFunnelTable() {
@@ -561,19 +590,7 @@ function renderFunnelTable() {
     (!ff || t.final === ff) &&
     (!ft || t.ticker.toUpperCase().includes(ft)));
   if (!rows.length) { $("#funnelTable").innerHTML = emptyCard("没有符合条件的股票"); return; }
-  const body = rows.map((t) => {
-    const stop = t.stop;
-    return `<tr class="funnel-row" data-ticker="${esc(t.ticker)}">
-      <td class="mono">${esc(t.ticker)}</td>
-      <td>${esc(t.layer || "—")}</td>
-      <td>${esc(STAGE_LABEL[t.furthest_stage] || "—")}</td>
-      <td>${finalBadge(t.final)}</td>
-      <td>${stop ? esc(STAGE_LABEL[stop.stage] || stop.stage) : "—"}</td>
-      <td class="mono">${stop ? esc(codeText(stop.code)) : "—"}</td>
-      <td class="reason">${stop ? esc(stop.reason || "") : ""}</td>
-      <td>${stop ? provBadge(stop.provenance) : t.provenance.map(provBadge).join(" ")}</td>
-    </tr>`;
-  }).join("");
+  const body = rows.map(funnelRow).join("");
   $("#funnelTable").innerHTML = `<table class="ptable"><thead><tr>
     <th>Ticker</th><th>层</th><th>最远阶段</th><th>结果</th><th>停止阶段</th><th>代码</th><th>原因</th><th>来源</th>
     </tr></thead><tbody>${body}</tbody></table>`;
@@ -584,10 +601,10 @@ function trailHtml(t) {
     const e = t.stages[s];
     const arms = (e.events || []).length > 1
       ? `<div class="run-meta">${e.events.map((ev) =>
-          `${esc((ev.details && ev.details.arm) || "")} ${esc(OUTCOME_LABEL[ev.outcome] || ev.outcome)} ${esc(codeText(ev.code))}`).join(" · ")}</div>`
+          `${esc((ev.details && ev.details.arm) || "")} ${esc(OUTCOME_LABEL[ev.outcome] || ev.outcome)} ${esc(codeLabel(ev.code))}`).join(" · ")}</div>`
       : "";
     return `<tr><td>${esc(STAGE_LABEL[s])}</td><td>${esc(OUTCOME_LABEL[e.outcome] || e.outcome)}</td>
-      <td class="mono">${esc(codeText(e.code))}</td><td class="reason">${esc(e.reason || "")}${arms}</td>
+      <td class="mono">${esc(codeLabel(e.code))}</td><td class="reason">${esc(e.reason || "")}${arms}</td>
       <td>${provBadge(e.provenance)}</td></tr>`;
   }).join("");
   const day = funnelSnap.date;
@@ -618,10 +635,11 @@ async function loadFunnelAgg() {
   const finals = Object.entries(a.finals).filter(([, n]) => n > 0)
     .map(([f, n]) => `${finalBadge(f)} <span class="mono">${esc(n)}</span>`).join(" ");
   const stops = a.stops.map((r) => `<tr><td>${esc(STAGE_LABEL[r.stage] || r.stage)}</td>
-    <td class="mono">${esc(codeText(r.code))}</td><td class="mono">${esc(r.count)}</td></tr>`).join("");
+    <td class="mono">${esc(codeLabel(r.code))}</td><td class="mono">${esc(r.count)}</td></tr>`).join("");
+  const stopText = (key) => { const [stage, code] = key.split(":"); return `${STAGE_LABEL[stage] || stage}：${codeLabel(code)}`; };
   const tickers = a.tickers.slice(0, 40).map((r) => `<tr><td class="mono">${esc(r.ticker)}</td>
     <td class="mono">${esc(r.slots)}</td><td class="mono">${esc(r.excluded)}</td><td class="mono">${esc(r.orders)}</td>
-    <td class="reason">${r.stops.slice(0, 3).map((x) => `${esc(x.stop)} ×${esc(x.count)}`).join(" · ")}</td></tr>`).join("");
+    <td class="reason">${r.stops.slice(0, 3).map((x) => `${esc(stopText(x.stop))} ×${esc(x.count)}`).join(" · ")}</td></tr>`).join("");
   const skipped = a.skipped.length
     ? `<p class="run-meta">跳过 ${a.skipped.length} 个无法读取的快照：${a.skipped.map((x) => esc(x.date)).join(", ")}</p>` : "";
   $("#funnelAgg").innerHTML = `<p class="run-meta">${esc(a.slots)} 个时段</p>

@@ -15,6 +15,12 @@ last slot date/time per session, and a staleness rule — a session with no slot
 by `slot_time` + 1h on its local trading day (no weekend, no holiday without a
 slot: orchestrator.md) renders red. Shows the latest end-of-slot summary line.
 
+Slot times and paths resolve as they do for the scheduled slots: the process
+env, then the repo `.env`. The webui task starts uvicorn directly, so nothing
+else loads that file: until 2026-12-27 the page showed the 08:30 default for the
+05:30 us slot, and would have turned red three hours late. A value the slots
+stop on fails the pipeline pages with its reason.
+
 ### 2. Pool view
 
 Renders the latest pool file per session: all four lists (core, opportunity,
@@ -47,6 +53,23 @@ The outcome cell labels each part (2026-11-29): the plan replay's result,
 the execution replay's (filled at its price with its exit and R; skipped by
 S8a; unfilled; market closed; session unread) and the paper block (realized
 P&L, closed or open).
+
+**A `HOLD`** is "no order", and the page says what that means for the row
+(2026-12-27: the user asked why names that were never bought are held; the
+pushes were changed for the same question, research-digest.md): 不买 when nothing
+was held, 继续持有 when shares were, 不操作 when that is not known. The code stays
+in the tooltip.
+
+- Whether shares were held is read from the order ledger as of `decided_at`: a
+  live entry is filled, and neither its stop or target leg nor a later close is.
+  The ledger has the legs' fills since 2026-11-30 only, so for an earlier row a
+  bought name whose sale it does not show is not known; nor is a row with
+  `position_unknown`. Mainland and Hong Kong names are never ordered. Trades made
+  by hand on the paper account are not in the ledger.
+- Beside it stands what would change the view: the plan's `invalidation`, in the
+  Trader's words. Where the Trader proposed a BUY that was declined, that text
+  says when buying would be wrong, so the plan's levels are shown instead, marked
+  未采纳.
 
 ## Write actions (the only two)
 
@@ -88,3 +111,7 @@ talks to the broker.
 3. Halt toggle round-trips the file and is visible from every page while on;
    manual trigger invokes the runner with the right arguments (subprocess
    faked in tests).
+4. A `HOLD` row carries its wording for each state of the ledger (never bought,
+   entry open, entry canceled, stopped out, closed, bought before the legs'
+   fills were recorded, position unknown) and its condition; a slot time set only
+   in the repo `.env` moves the page's deadline.

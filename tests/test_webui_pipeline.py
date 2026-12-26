@@ -164,6 +164,27 @@ def test_slot_time_env_override_moves_the_deadline(psrv, monkeypatch):
 
 
 @pytest.mark.unit
+def test_slot_time_comes_from_the_repo_env_file(psrv, monkeypatch, tmp_path):
+    """The webui task loads no .env: the page showed 08:30 for the 05:30 us slot."""
+    from fastapi import HTTPException
+
+    (tmp_path / ".env").write_text(
+        "".join(f"TRADINGAGENTS_SLOT_TIME_US={value}\n" for value in ("", "05:30", "06:00")),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("TRADINGAGENTS_SKIP_DOTENV")
+    _clock(psrv, monkeypatch, "2026-08-05T10:31:00")  # Wednesday, New York 06:31
+    sessions = psrv.get_pipeline_status()["sessions"]
+    assert (sessions["us"]["slot_time"], sessions["us"]["stale"]) == ("05:30", True)  # the first value that is set
+    assert sessions["cn"]["slot_time"] == "08:30"
+    monkeypatch.setenv("TRADINGAGENTS_SLOT_TIME_US", "13:00")  # the process env wins
+    assert psrv.get_pipeline_status()["sessions"]["us"]["slot_time"] == "13:00"
+    monkeypatch.setenv("TRADINGAGENTS_SLOT_TIME_US", "5.30")
+    with pytest.raises(HTTPException, match="invalid slot_time '5.30'"):
+        psrv.get_pipeline_status()
+
+
+@pytest.mark.unit
 def test_summary_line_mirrors_end_of_slot_format(psrv, monkeypatch):
     _clock(psrv, monkeypatch, "2026-08-08T14:00:00")
     _write_status(psrv, "us", {
@@ -361,6 +382,9 @@ def test_decisions_join_and_filters(psrv):
         "EXECUTION_HALT active"
     ]
     assert by_id["2026-08-03-us-MSFT-brief-1"]["execution"]["state"] == "none"
+    # What a HOLD means, on HOLD rows only.
+    assert {run: row["hold"] for run, row in by_id.items() if row["hold"]} == {
+        "2026-08-03-us-MSFT-brief-1": {"label": "不买", "condition": None}}
     # Outcomes join uses the latest settled row.
     assert by_id["2026-08-03-us-NVDA-brief-2"]["outcome"]["returns"]["d1"] == 0.02
     # Filters: date/session/ticker/arm (ticker case-insensitive).

@@ -57,7 +57,22 @@ def read_snapshot(state_dir: str | Path, session: str, day: str) -> tuple[dict |
         model = FunnelSnapshot.parse_lenient(data)
     except Exception as exc:
         return None, f"snapshot invalid: {' '.join(str(exc).split())[:200]}"
-    return model.model_dump(mode="json", by_alias=True), None
+    return _up_to_the_stop(model.model_dump(mode="json", by_alias=True)), None
+
+
+def _up_to_the_stop(snapshot: dict) -> dict:
+    """Counts a ticker at the stages up to the one that stopped it: what later
+    stages recorded only repeats the exclusion (R4)."""
+    counts = dict.fromkeys(STAGES, 0)
+    for entry in snapshot["tickers"]:
+        if entry["stop"]:
+            entry["furthest_stage"] = entry["stop"]["stage"]
+        for stage in STAGES:
+            counts[stage] += stage in entry["stages"]
+            if stage == entry["furthest_stage"]:
+                break
+    snapshot["counts"].update(counts)
+    return snapshot
 
 
 def aggregate(snapshots: Iterable[dict]) -> dict[str, Any]:

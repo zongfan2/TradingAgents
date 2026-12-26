@@ -14,6 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from pipeline.config import PipelineConfig
+from tests.test_execution_adapter import write_decision
 from tests.test_funnel import DAY, D, seed_slot
 
 TAILNET = "desktop-p5u8dva.tailc36a4b.ts.net"
@@ -173,6 +174,32 @@ def test_missing_invalid_and_unknown_inputs(fsrv):
     )
     agg = local.get("/api/pipeline/funnel/aggregate?session=us").json()
     assert agg["slots"] == 1 and agg["skipped"][0]["date"] == "2026-10-22"
+
+
+@pytest.mark.unit
+def test_a_ticker_counts_up_to_the_stage_that_stopped_it(fsrv):
+    from pipeline import funnel
+
+    config = fsrv._config_for_tests
+    write_decision(config, ticker="BBB", date_iso=D, plan={"action": "HOLD", "conviction": 0.6,
+                                                           "invalidation": "a close above 100"})
+    path = funnel.write_snapshot(config, "us", DAY)
+    local = client(fsrv)
+    body = local.get("/api/pipeline/funnel/us").json()
+    tickers = {t["ticker"]: t for t in body["snapshot"]["tickers"]}
+    # BBB's HOLD left an entry at execute, EEE (watch) one at collect: neither got there.
+    assert tickers["BBB"]["stages"]["execute"]["code"] == "hold" and tickers["EEE"]["stages"]["collect"]
+    assert [tickers[t]["furthest_stage"] for t in ("AAA", "BBB", "CCC", "EEE")] == ["execute", "decide", "execute", "pool"]
+    stored = json.loads(path.read_text(encoding="utf-8"))["counts"]
+    counts = body["snapshot"]["counts"]
+    assert (stored["execute"], counts["execute"]) == (3, 2)  # AAA's order and CCC's stale quote
+    assert (stored["collect"], counts["collect"]) == (5, 4)  # not EEE
+    assert counts["decide"] == stored["decide"] == 3 and counts["final"] == stored["final"]
+    assert local.get("/api/pipeline/funnel/aggregate?session=us").json()["by_date"][0]["counts"]["execute"] == 2
+    rows = csv.DictReader(io.StringIO(local.get("/api/pipeline/funnel/us/csv").text))
+    assert next((r["furthest_stage"], r["execute"]) for r in rows if r["ticker"] == "BBB") == ("decide", "excluded:hold")
+    # Only a name a HOLD stopped has a wording (AAA's feeds arm said HOLD too).
+    assert body["holds"] == {"BBB": {"label": "不买", "condition": "a close above 100"}}
 
 
 @pytest.mark.unit

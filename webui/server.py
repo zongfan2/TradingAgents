@@ -146,13 +146,22 @@ def parse_allowed_hosts(raw: str | None) -> list[str]:
     return extra
 
 
+def _settings_env() -> dict[str, str]:
+    """The process env, then the repo ``.env`` (a key's first value), as the
+    scheduled slots resolve their settings: the webui task runs uvicorn
+    directly, so nothing else loads the file. Tests set
+    TRADINGAGENTS_SKIP_DOTENV (the orchestrator's convention)."""
+    env = dict(os.environ)
+    if not env.get("TRADINGAGENTS_SKIP_DOTENV") and ENV_PATH.exists():
+        for raw in ENV_PATH.read_text(encoding="utf-8").splitlines():
+            parsed = _parse_env_line(raw)
+            if parsed and parsed[1]:
+                env.setdefault(*parsed)
+    return env
+
+
 def _allowed_hosts_setting() -> str | None:
-    # The webui task runs uvicorn directly (no orchestrator dotenv load), so
-    # the repo .env is read here; the process env wins. Tests set
-    # TRADINGAGENTS_SKIP_DOTENV (the orchestrator's convention).
-    if os.environ.get(ALLOWED_HOSTS_ENV) or os.environ.get("TRADINGAGENTS_SKIP_DOTENV"):
-        return os.environ.get(ALLOWED_HOSTS_ENV)
-    return _read_env_file_at(ENV_PATH).get(ALLOWED_HOSTS_ENV)
+    return _settings_env().get(ALLOWED_HOSTS_ENV)
 
 
 def _request_host(headers: dict[str, str]) -> str:
@@ -597,8 +606,12 @@ _trigger_lock = threading.Lock()
 
 def _pipeline_config() -> PipelineConfig:
     """Fresh env-resolved pipeline config per request — the same resolution the
-    orchestrator/components use, so the webui reads exactly their files."""
-    return load_pipeline_config()
+    orchestrator/components use, so the webui reads exactly their files and
+    shows their slot times."""
+    try:
+        return load_pipeline_config(_settings_env())
+    except ValueError as exc:  # the scheduled slots stop on it too: say why
+        raise HTTPException(500, f"pipeline settings: {exc}") from exc
 
 
 def _now_utc() -> datetime:
@@ -854,9 +867,8 @@ def get_pipeline_decisions(
     outcomes = ledger_aggregates.latest_outcomes(
         ledger_aggregates.read_jsonl(config.ledger_dir / "outcomes.jsonl")
     )
-    exec_states = ledger_aggregates.derive_execution_states(
-        ledger_aggregates.read_jsonl(config.ledger_dir / "orders.jsonl")
-    )
+    orders = ledger_aggregates.read_jsonl(config.ledger_dir / "orders.jsonl")
+    exec_states = ledger_aggregates.derive_execution_states(orders)
     rows = []
     for record in decisions:
         if date and str(record.get("date")) != date:
@@ -878,9 +890,12 @@ def get_pipeline_decisions(
             }
         )
     rows.sort(key=lambda row: str(row.get("decided_at") or ""), reverse=True)
+    rows = rows[:500]
+    for row in rows:
+        row["hold"] = ledger_aggregates.hold_view(row, orders)
     return {
         "present": bool(decisions),
-        "rows": rows[:500],
+        "rows": rows,
         "manual_note": MANUAL_TRIGGER_NOTE,
         "halted": _halted(config),
     }
@@ -942,6 +957,22 @@ def _funnel_snapshot(session: str, date: str | None) -> tuple[str | None, dict |
     return day, snap, error
 
 
+def _holds(config: PipelineConfig, snap: dict) -> dict[str, dict]:
+    """How each ticker stopped by a HOLD reads (``hold_view`` of the decision
+    its decide entry names)."""
+    tickers = {
+        entry["stages"]["decide"]["details"].get("run_id"): entry["ticker"]
+        for entry in snap["tickers"]
+        if entry["stop"] and entry["stop"]["code"] == "HOLD"
+    }
+    orders = ledger_aggregates.read_jsonl(config.ledger_dir / "orders.jsonl")
+    return {
+        tickers[row["run_id"]]: view
+        for row in ledger_aggregates.read_jsonl(config.ledger_dir / "decisions.jsonl")
+        if row.get("run_id") in tickers and (view := ledger_aggregates.hold_view(row, orders))
+    }
+
+
 @app.get("/api/pipeline/funnel/{session}")
 def get_funnel_snapshot(session: str, date: str | None = None):
     """One slot's snapshot (default: the session's latest)."""
@@ -949,7 +980,8 @@ def get_funnel_snapshot(session: str, date: str | None = None):
     config = _pipeline_config()
     if snap is None:
         return {"present": False, "date": day, "message": error, "halted": _halted(config)}
-    return {"present": True, "date": day, "snapshot": snap, "halted": _halted(config)}
+    return {"present": True, "date": day, "snapshot": snap, "holds": _holds(config, snap),
+            "halted": _halted(config)}
 
 
 @app.get("/api/pipeline/funnel/{session}/csv")

@@ -615,7 +615,11 @@ def _run_page_js(script):
         pytest.skip("node not installed")
     js = (Path(__file__).resolve().parent.parent / "webui" / "static" / "pipeline.js").read_text(encoding="utf-8")
     parts = []
-    for name in ("esc", "pct", "num", "rrText", "planReplayText", "execReplayText", "outcomeCell", "metricsTable"):
+    for name in ("STAGE_LABEL", "FINAL_LABEL", "PROV", "CODE_LABEL"):
+        start = js.index(f"const {name} = {{")
+        parts.append(js[start:js.index("};\n", start) + 2])
+    for name in ("esc", "pct", "num", "rrText", "planReplayText", "execReplayText", "outcomeCell", "metricsTable",
+                 "holdBadge", "holdCondition", "planCell", "finalBadge", "provBadge", "codeText", "codeLabel", "funnelRow"):
         start = js.index(f"function {name}(")
         line = js[start:js.index("\n", start)]
         one_line = line.rstrip().endswith("}") and line.count("{") == line.count("}")
@@ -648,6 +652,107 @@ def test_decisions_outcome_cell_labels_plan_execution_and_paper_apart():
     assert "实盘 成交 @99.80 → ambiguous</span>" in cells["e7"]  # no R for an ambiguous replay
     assert "实盘 成交 @99.50 → 持仓中" in cells["e8"]
     assert "paper -12.50 持仓中" in cells["open_paper"]
+
+
+# ---------------------------------------------------------------------------
+# What a HOLD means (specs/webui-pages.md page 5)
+# ---------------------------------------------------------------------------
+
+MSFT_ENTRY = "2026-12-01-us-MSFT-entry"
+
+
+def _ledger(cid, day, status, qty=None, **fields):
+    return {"kind": "refresh", "client_order_id": cid, "written_at": f"{day}T00:30:00Z", "broker_status": status,
+            "filled_qty": qty, "dry_run": False, "ticker": "MSFT",
+            "order_kind": "close" if "-close-" in cid else "bracket", **fields}
+
+
+SENT = _ledger(MSFT_ENTRY, "2026-12-01", "pending_new", kind="submitted")
+BOUGHT = [SENT, _ledger(MSFT_ENTRY, "2026-12-02", "filled", 16.0)]
+STOPPED = _ledger(f"{MSFT_ENTRY}-stop", "2026-12-04", "filled", 16.0)
+CLOSED = _ledger("2026-12-04-us-MSFT-close-1", "2026-12-05", "filled", 16.0)
+AGAIN = _ledger("2026-12-07-us-MSFT-entry", "2026-12-08", "filled", 9.0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("rows", "held"), [
+    ([], False),  # never bought
+    ([SENT], False),  # not filled as far as the ledger knows
+    (BOUGHT, True),
+    ([SENT, _ledger(MSFT_ENTRY, "2026-12-02", "canceled", 0.0)], False),
+    ([SENT, _ledger(MSFT_ENTRY, "2026-12-02", "canceled", 4.0)], True),  # filled in part, the rest canceled
+    ([{**row, "dry_run": True} for row in BOUGHT], False),
+    ([{**row, "ticker": "AMD"} for row in BOUGHT], False),
+    ([*BOUGHT, STOPPED], False),
+    ([*BOUGHT, _ledger(f"{MSFT_ENTRY}-target", "2026-12-04", "filled", 16.0)], False),
+    ([*BOUGHT, _ledger(f"{MSFT_ENTRY}-stop", "2026-12-04", "partially_filled", 3.0)], True),
+    ([*BOUGHT, _ledger(f"{MSFT_ENTRY}-target", "2026-12-04", "canceled", 0.0)], True),
+    ([*BOUGHT, _ledger(f"{MSFT_ENTRY}-stop", "2026-12-11", "filled", 16.0)], True),  # sold after the decision
+    ([*BOUGHT, CLOSED], False),
+    ([SENT, CLOSED, {**BOUGHT[1], "written_at": "2026-12-06T00:30:00Z"}], False),  # the entry's fill read late
+    ([*BOUGHT, {**CLOSED, "broker_status": "canceled", "filled_qty": 0.0}], True),
+    ([*BOUGHT, CLOSED, AGAIN], True),
+])
+def test_held_at_reads_the_ledger_as_of_the_decision(rows, held):
+    assert ag.held_at(rows, "MSFT", "2026-12-10T10:40:00Z") is held
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("rows", [[SENT], BOUGHT, [*BOUGHT, STOPPED], [*BOUGHT, CLOSED], [*BOUGHT, CLOSED, AGAIN]])
+def test_held_at_agrees_with_the_adapters_tranche_count(rows):
+    """The web UI may not import the broker module, so the rule stands twice."""
+    from pipeline.execution_adapter import count_tranches
+
+    sent = [{**r, "kind": "submitted", "broker_status": "new", "filled_qty": None} for r in rows if r is not STOPPED]
+    assert ag.held_at(rows, "MSFT", "2026-12-10T10:40:00Z") is (count_tranches(sent + rows, "MSFT") > 0)
+
+
+@pytest.mark.unit
+def test_a_sale_before_the_ledger_had_leg_fills_is_not_known():
+    rows = [_ledger("2026-11-06-us-MSFT-entry", "2026-11-09", "filled", 16.0),
+            _ledger("2026-11-06-us-MSFT-entry-stop", "2026-11-30", "filled", 16.0)]
+    assert ag.held_at(rows, "MSFT", "2026-11-24T10:40:00Z") is None  # it had been sold on 11-17
+    assert ag.held_at(rows, "MSFT", "2026-12-01T10:40:00Z") is False
+    assert ag.held_at(rows, "AMD", "2026-11-24T10:40:00Z") is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("fields", "orders", "view"), [
+    ({"plan": {"action": "HOLD", "invalidation": " a close above 100 "}}, [], ("不买", "a close above 100")),
+    ({"plan": {"action": "HOLD", "invalidation": None}}, BOUGHT, ("继续持有", None)),
+    ({"plan": {"action": "SELL", "invalidation": "a close above 90"}}, BOUGHT, ("继续持有", "a close above 90")),
+    ({"plan": {"action": "BUY", "invalidation": "a close below 90"}}, [], ("不买", None)),  # when buying is wrong
+    ({"plan": None}, [], ("不买", None)),
+    ({"position_unknown": True}, BOUGHT, ("不操作", None)),
+])
+def test_hold_view_words_and_condition(fields, orders, view):
+    row = {"decision": "HOLD", "ticker": "MSFT", "decided_at": "2026-12-10T10:40:00Z", **fields}
+    assert ag.hold_view(row, orders) == {"label": view[0], "condition": view[1]}
+    assert ag.hold_view({**row, "decision": "BUY"}, orders) is None
+
+
+def test_the_pages_show_a_holds_wording_and_condition():
+    import json
+
+    levels = {"entry_zone": [99, 100], "stop": 90, "targets": [110]}
+    cases = {
+        "hold": {"hold": {"label": "不买", "condition": "a close > 100"}, "plan": {"action": "HOLD"}},
+        "none": {"hold": {"label": "不买", "condition": None}, "plan": None},
+        "declined": {"hold": {"label": "不买", "condition": None}, "plan_valid": True, "plan": {"action": "BUY", **levels}},
+        "buy": {"hold": None, "plan_valid": True, "plan": {"action": "BUY", **levels}},
+    }
+    stop = {"stage": "decide", "code": "HOLD", "reason": "HOLD (PM: Hold)", "provenance": "recorded"}
+    ticker = {"ticker": "MSFT", "layer": "core", "furthest_stage": "decide", "final": "excluded", "stop": stop}
+    out = _run_page_js(
+        f"const cases = {json.dumps(cases)}, t = {json.dumps(ticker)};\n"
+        "const out = {}; for (const k in cases) out[k] = planCell(cases[k]);\n"
+        "let funnelHolds = {MSFT: cases.hold.hold}; out.known = funnelRow(t); funnelHolds = {}; out.unknown = funnelRow(t);\n"
+        "console.log(JSON.stringify(out));")
+    assert "改变看法的条件：a close &gt; 100" in out["hold"] and "未写明改变看法的条件" in out["none"]
+    assert "99–100 / stop 90 / tgt 110<br>买入计划，未采纳" in out["declined"]
+    assert "99–100 / stop 90 / tgt 110</td>" in out["buy"]
+    assert 'title="HOLD">不买<' in out["known"] and "改变看法的条件：a close &gt; 100" in out["known"]
+    assert "不下单（HOLD）" in out["unknown"] and "HOLD (PM: Hold)" in out["unknown"]  # no such decision row
 
 
 def test_ab_table_renders_the_three_sources_as_separate_sections():
