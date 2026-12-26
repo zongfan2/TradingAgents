@@ -974,12 +974,12 @@ def _funnel_snapshot(session: str, date: str | None) -> tuple[str | None, dict |
 
 
 def _holds(config: PipelineConfig, snap: dict) -> dict[str, dict]:
-    """How each ticker stopped by a HOLD reads (``hold_view`` of the decision
-    its decide entry names)."""
+    """How each ticker stopped by a HOLD reads: ``hold_view`` of the decision
+    named where it stopped (at execute, ``hold``, when a pair's feeds arm ordered)."""
     tickers = {
-        entry["stages"]["decide"]["details"].get("run_id"): entry["ticker"]
+        entry["stages"][entry["stop"]["stage"]]["details"].get("run_id"): entry["ticker"]
         for entry in snap["tickers"]
-        if entry["stop"] and entry["stop"]["code"] == "HOLD"
+        if entry["stop"] and entry["stop"]["code"] in ("HOLD", "hold")
     }
     orders = ledger_aggregates.read_jsonl(config.ledger_dir / "orders.jsonl")
     return {

@@ -203,6 +203,21 @@ def test_a_ticker_counts_up_to_the_stage_that_stopped_it(fsrv):
 
 
 @pytest.mark.unit
+def test_a_pairs_hold_reads_the_same_when_its_feeds_arm_ordered(fsrv):
+    from pipeline import funnel
+
+    config = fsrv._config_for_tests
+    write_decision(config, ticker="BBB", date_iso=D, plan={"action": "HOLD", "conviction": 0.6,
+                                                           "invalidation": "a close above 100"})
+    write_decision(config, ticker="BBB", date_iso=D, arm="feeds")
+    funnel.write_snapshot(config, "us", DAY)
+    body = client(fsrv).get("/api/pipeline/funnel/us").json()
+    bbb = next(t for t in body["snapshot"]["tickers"] if t["ticker"] == "BBB")
+    assert (bbb["stages"]["decide"]["code"], bbb["stop"]["code"], bbb["furthest_stage"]) == ("BUY", "hold", "execute")
+    assert body["holds"] == {"BBB": {"label": "不买", "condition": "a close above 100", "declined": None}}
+
+
+@pytest.mark.unit
 def test_aggregate_counts_over_dates(fsrv):
     from webui import funnel_view
 

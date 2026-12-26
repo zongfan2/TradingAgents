@@ -512,7 +512,7 @@ async function loadFunnelSnapshot() {
   catch (e) { $("#funnelTable").innerHTML = emptyCard(`读取失败：${e.message}`); return; }
   if (!res.present) { $("#funnelTable").innerHTML = emptyCard(res.message || "not yet run"); return; }
   funnelSnap = res.snapshot;
-  funnelHolds = res.holds;
+  funnelHolds = res.holds || {};  // a server not yet restarted after an update sends none
   const csv = $("#funnelCsv");
   csv.href = `/api/pipeline/funnel/${funnelSession}/csv?date=${encodeURIComponent(day)}`;
   csv.hidden = false;
@@ -569,7 +569,7 @@ function fillFunnelFilters() {
 }
 
 function funnelRow(t) {
-  const stop = t.stop, hold = stop && stop.code === "HOLD" ? funnelHolds[t.ticker] : null;
+  const stop = t.stop, hold = funnelHolds[t.ticker];
   const reason = stop ? esc(stop.reason || "") : "";
   return `<tr class="funnel-row" data-ticker="${esc(t.ticker)}">
     <td class="mono">${esc(t.ticker)}</td>

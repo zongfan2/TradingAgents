@@ -227,7 +227,10 @@ Implemented in `webui/server.py` + `webui/funnel_view.py` (pure functions)
   snapshot file, the CSV's stage columns and the expanded trail keep every entry.
 - A `HOLD` stop is shown as 不买 / 继续持有 / 不操作 with what would change the view
   or the order that was declined (webui-pages.md page 5): the snapshot response
-  carries them per ticker in `holds`, joined on the decide entry's `run_id`.
+  carries them per ticker in `holds`, joined on the `run_id` of the entry at the
+  stop. A pair whose feeds arm ordered passes `decide`; its brief arm, the only
+  one that is executed, then stops it at execute (`hold`). It reads the same, and
+  its furthest stage is execute.
 - Page: session + date picker; context strip (macro verdict, pool date +
   carried-forward / core-yaml fallback badges, thresholds with their
   source, execute ran / not run / uncertain, event count); stage counts as
@@ -335,7 +338,7 @@ orchestrator, adapter, webui write-endpoint security).
 5. Webui: pages render from fixtures; a tailnet Host can GET but every POST
    from a non-loopback Host is rejected; a foreign Host is still 400.
 6. A ticker stopped at a stage is counted at none after it, and a HOLD's
-   furthest stage is `decide`.
+   furthest stage is `decide`, or execute for a pair whose feeds arm ordered.
 
 ## Later (not in this spec)
 
