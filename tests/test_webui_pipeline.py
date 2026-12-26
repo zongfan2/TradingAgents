@@ -187,13 +187,14 @@ def test_slot_time_comes_from_the_repo_env_file(psrv, monkeypatch, tmp_path):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("damage", [b"TRADINGAGENTS_SLOT_TIME_US=5:30\n", b"# \xb2\xe2\n"])
-def test_halt_switch_works_while_the_env_file_is_damaged(psrv, monkeypatch, tmp_path, damage):
+@pytest.mark.parametrize("damage", [
+    b"TRADINGAGENTS_SLOT_TIME_US=5:30", b"TRADINGAGENTS_LEDGER_DIR=~nosuchuser/ledger", b"# \xb2\xe2"])
+def test_halt_switch_works_while_another_setting_is_broken(psrv, monkeypatch, tmp_path, damage):
     """And it is set where the adapter looks for it, also when only the .env names the state dir."""
     from fastapi import HTTPException
 
     state = tmp_path / "elsewhere"
-    (tmp_path / ".env").write_bytes(damage + f"TRADINGAGENTS_STATE_DIR={state}\n".encode())
+    (tmp_path / ".env").write_bytes(damage + f"\nTRADINGAGENTS_STATE_DIR={state}\n".encode())
     for key in ("TRADINGAGENTS_SKIP_DOTENV", "TRADINGAGENTS_STATE_DIR"):
         monkeypatch.delitem(psrv.PROCESS_ENV, key)
     with pytest.raises(HTTPException, match="pipeline settings: "):
@@ -204,16 +205,26 @@ def test_halt_switch_works_while_the_env_file_is_damaged(psrv, monkeypatch, tmp_
 
 
 @pytest.mark.unit
-def test_halt_switch_works_when_the_env_file_cannot_be_read(psrv, monkeypatch, tmp_path):
+@pytest.mark.parametrize("line, reason", [
+    (b"TRADINGAGENTS_STATE_DIR=%s/\xb2\xe2", "TRADINGAGENTS_STATE_DIR is no UTF-8 text"),
+    (b"TRADINGAGENTS_STATE_DIR=~nosuchuser/x", "home directory"),
+    (None, "directory"),  # a file that cannot be read
+])
+def test_halt_switch_never_reports_a_halt_no_job_would_see(psrv, monkeypatch, tmp_path, line, reason):
     from fastapi import HTTPException
 
-    (tmp_path / ".env").mkdir()  # read_text raises an OSError
-    monkeypatch.delitem(psrv.PROCESS_ENV, "TRADINGAGENTS_SKIP_DOTENV")
-    with pytest.raises(HTTPException, match="pipeline settings: .*directory"):
-        psrv.get_pipeline_status()
-    halt = tmp_path / "state" / "EXECUTION_HALT"
-    assert psrv.post_pipeline_halt(psrv.HaltPayload(halted=True)) == {"halted": True, "path": str(halt)}
-    assert halt.exists() and psrv.get_pipeline_halt()["halted"] is True
+    env = tmp_path / ".env"
+    if line is None:
+        env.mkdir()
+    else:
+        env.write_bytes(line.replace(b"%s", str(tmp_path).encode()))
+    for key in ("TRADINGAGENTS_SKIP_DOTENV", "TRADINGAGENTS_STATE_DIR"):
+        monkeypatch.delitem(psrv.PROCESS_ENV, key)
+    before = sorted(tmp_path.rglob("*"))
+    for answer in (psrv.get_pipeline_halt, lambda: psrv.post_pipeline_halt(psrv.HaltPayload(halted=True))):
+        with pytest.raises(HTTPException, match=f"EXECUTION_HALT not read or set, create it by hand: .*{reason}"):
+            answer()
+    assert sorted(tmp_path.rglob("*")) == before
 
 
 @pytest.mark.unit

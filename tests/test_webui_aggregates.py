@@ -619,8 +619,10 @@ def _run_page_js(script):
         start = js.index(f"const {name} = {{")
         parts.append(js[start:js.index("};\n", start) + 2])
     for name in ("esc", "pct", "num", "rrText", "planReplayText", "execReplayText", "outcomeCell", "metricsTable",
-                 "holdBadge", "holdCondition", "planCell", "finalBadge", "provBadge", "codeText", "codeLabel", "funnelRow"):
+                 "holdBadge", "holdCondition", "planCell", "finalBadge", "provBadge", "codeText", "codeLabel", "funnelRow",
+                 "toggleHalt"):
         start = js.index(f"function {name}(")
+        start -= len("async ") * js[:start].endswith("async ")
         line = js[start:js.index("\n", start)]
         one_line = line.rstrip().endswith("}") and line.count("{") == line.count("}")
         parts.append(line if one_line else js[start:js.index("\n}\n", start) + 2])
@@ -748,6 +750,16 @@ def test_hold_view_words_and_condition(action, fields, orders, view):
            "plan": {"action": action, "invalidation": " a close above 100 "}, **fields}
     assert ag.hold_view(row, orders) == dict(zip(("label", "condition", "declined"), view, strict=True))
     assert ag.hold_view({**row, "decision": "BUY"}, orders) is None
+
+
+@pytest.mark.parametrize("halted, verb", [("false", "启用"), ("true", "解除")])
+def test_the_page_says_so_when_the_halt_switch_fails(halted, verb):
+    out = _run_page_js(
+        f"let halted = {halted}; const shown = [], renderHalt = () => {{}};\n"
+        "const window = {confirm: () => true, alert: (text) => shown.push(text)};\n"
+        "const api = async () => { throw new Error('no state dir'); };\n"
+        "toggleHalt().then(() => console.log(JSON.stringify([shown, String(halted)])));")
+    assert out == [[f"{verb} HALT 失败，状态未改变：no state dir"], halted]
 
 
 def test_the_pages_show_a_holds_wording_and_condition():

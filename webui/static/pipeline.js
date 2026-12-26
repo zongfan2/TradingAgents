@@ -111,12 +111,14 @@ async function toggleHalt() {
     ? "启用 EXECUTION_HALT？所有后续提交将转为 dry-run。"
     : "解除 EXECUTION_HALT？执行适配器将恢复实际提交。";
   if (!window.confirm(prompt)) return;
-  const h = await api("/api/pipeline/halt", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ halted: next }),
-  });
-  halted = !!h.halted;
+  try {
+    const h = await api("/api/pipeline/halt", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ halted: next }),
+    });
+    halted = !!h.halted;
+  } catch (e) { window.alert(`${next ? "启用" : "解除"} HALT 失败，状态未改变：${e.message}`); }
   renderHalt();
 }
 

@@ -618,19 +618,22 @@ def _pipeline_config() -> PipelineConfig:
     orchestrator/components use, so the webui reads exactly their files."""
     try:
         return load_pipeline_config(_settings_env())
-    except (OSError, ValueError) as exc:  # the scheduled slots stop on it too: say why
+    except Exception as exc:  # the scheduled slots stop on it too: say why
         raise HTTPException(500, f"pipeline settings: {exc}") from exc
 
 
 def _halt_config() -> PipelineConfig:
-    """The state dir only: the halt switch works while another setting is broken,
-    or the ``.env`` itself (a slot already running still looks for the switch)."""
+    """The state dir only: the halt switch works while another setting is broken (a
+    slot already running still looks for the file). It fails when the state dir
+    itself cannot be told, rather than report a halt no job would see."""
     key = "TRADINGAGENTS_STATE_DIR"
     try:
-        env = _settings_env(errors="replace")
-    except OSError:
-        env = PROCESS_ENV
-    return load_pipeline_config({key: env[key]} if key in env else {})
+        state_dir = _settings_env(errors="replace").get(key, "")
+        if "\N{REPLACEMENT CHARACTER}" in state_dir:
+            raise ValueError(f"{key} is no UTF-8 text")
+        return load_pipeline_config({key: state_dir})
+    except Exception as exc:
+        raise HTTPException(500, f"{HALT_FILENAME} not read or set, create it by hand: {exc}") from exc
 
 
 def _now_utc() -> datetime:
