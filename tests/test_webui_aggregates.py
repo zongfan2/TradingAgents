@@ -658,7 +658,8 @@ def test_decisions_outcome_cell_labels_plan_execution_and_paper_apart():
 # What a HOLD means (specs/webui-pages.md page 5)
 # ---------------------------------------------------------------------------
 
-MSFT_ENTRY = "2026-12-01-us-MSFT-entry"
+FIRST, CLOSE = "2026-12-01-us-MSFT-entry", "2026-12-04-us-MSFT-close-1"
+SAME_DAY, LATER = "2026-12-04-us-MSFT-entry", "2026-12-07-us-MSFT-entry"
 
 
 def _ledger(cid, day, status, qty=None, **fields):
@@ -667,50 +668,59 @@ def _ledger(cid, day, status, qty=None, **fields):
             "order_kind": "close" if "-close-" in cid else "bracket", **fields}
 
 
-SENT = _ledger(MSFT_ENTRY, "2026-12-01", "pending_new", kind="submitted")
-BOUGHT = [SENT, _ledger(MSFT_ENTRY, "2026-12-02", "filled", 16.0)]
-STOPPED = _ledger(f"{MSFT_ENTRY}-stop", "2026-12-04", "filled", 16.0)
-CLOSED = _ledger("2026-12-04-us-MSFT-close-1", "2026-12-05", "filled", 16.0)
-AGAIN = _ledger("2026-12-07-us-MSFT-entry", "2026-12-08", "filled", 9.0)
+def _sent(cid):
+    return _ledger(cid, cid[:10], "pending_new", kind="submitted")
+
+
+def _done(cid, day):
+    return _ledger(cid, day, "filled", 16.0)
+
+
+BOUGHT = [_sent(FIRST), _done(FIRST, "2026-12-02")]
+STOPPED = _done(f"{FIRST}-stop", "2026-12-04")
+CLOSED = [_sent(CLOSE), _done(CLOSE, "2026-12-05")]
+AGAIN = [_sent(LATER), _done(LATER, "2026-12-08")]
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(("rows", "held"), [
     ([], False),  # never bought
-    ([SENT], False),  # not filled as far as the ledger knows
+    ([_sent(FIRST)], False),  # not filled as far as the ledger knows
     (BOUGHT, True),
-    ([SENT, _ledger(MSFT_ENTRY, "2026-12-02", "canceled", 0.0)], False),
-    ([SENT, _ledger(MSFT_ENTRY, "2026-12-02", "canceled", 4.0)], True),  # filled in part, the rest canceled
+    ([_sent(FIRST), _ledger(FIRST, "2026-12-02", "canceled", 0.0)], False),
+    ([_sent(FIRST), _ledger(FIRST, "2026-12-02", "canceled", 4.0)], True),  # filled in part, the rest canceled
     ([{**row, "dry_run": True} for row in BOUGHT], False),
     ([{**row, "ticker": "AMD"} for row in BOUGHT], False),
     ([*BOUGHT, STOPPED], False),
-    ([*BOUGHT, _ledger(f"{MSFT_ENTRY}-target", "2026-12-04", "filled", 16.0)], False),
-    ([*BOUGHT, _ledger(f"{MSFT_ENTRY}-stop", "2026-12-04", "partially_filled", 3.0)], True),
-    ([*BOUGHT, _ledger(f"{MSFT_ENTRY}-target", "2026-12-04", "canceled", 0.0)], True),
-    ([*BOUGHT, _ledger(f"{MSFT_ENTRY}-stop", "2026-12-11", "filled", 16.0)], True),  # sold after the decision
-    ([*BOUGHT, CLOSED], False),
-    ([SENT, CLOSED, {**BOUGHT[1], "written_at": "2026-12-06T00:30:00Z"}], False),  # the entry's fill read late
-    ([*BOUGHT, {**CLOSED, "broker_status": "canceled", "filled_qty": 0.0}], True),
-    ([*BOUGHT, CLOSED, AGAIN], True),
+    ([*BOUGHT, _done(f"{FIRST}-target", "2026-12-04")], False),
+    ([*BOUGHT, _ledger(f"{FIRST}-stop", "2026-12-04", "partially_filled", 3.0)], True),
+    ([*BOUGHT, _ledger(f"{FIRST}-target", "2026-12-04", "canceled", 0.0)], True),
+    ([*BOUGHT, _done(f"{FIRST}-stop", "2026-12-11")], True),  # sold after the decision
+    ([*BOUGHT, *CLOSED], False),
+    ([*BOUGHT, _sent(CLOSE), _ledger(CLOSE, "2026-12-05", "canceled", 0.0)], True),
+    ([*BOUGHT, *CLOSED, *AGAIN], True),
+    ([*BOUGHT, *AGAIN, _done(f"{LATER}-stop", "2026-12-09")], True),  # the first tranche is left
+    # Sold and bought again on one day, both fills read the next morning; and the reverse.
+    ([*BOUGHT, _sent(CLOSE), _sent(SAME_DAY), _done(CLOSE, "2026-12-05"), _done(SAME_DAY, "2026-12-05")], True),
+    ([_sent(SAME_DAY), _sent(CLOSE), _done(CLOSE, "2026-12-05"), _done(SAME_DAY, "2026-12-05")], False),
 ])
 def test_held_at_reads_the_ledger_as_of_the_decision(rows, held):
     assert ag.held_at(rows, "MSFT", "2026-12-10T10:40:00Z") is held
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("rows", [[SENT], BOUGHT, [*BOUGHT, STOPPED], [*BOUGHT, CLOSED], [*BOUGHT, CLOSED, AGAIN]])
+@pytest.mark.parametrize("rows", [[_sent(FIRST)], BOUGHT, [*BOUGHT, STOPPED], [*BOUGHT, *CLOSED], [*BOUGHT, *CLOSED, *AGAIN]])
 def test_held_at_agrees_with_the_adapters_tranche_count(rows):
     """The web UI may not import the broker module, so the rule stands twice."""
     from pipeline.execution_adapter import count_tranches
 
-    sent = [{**r, "kind": "submitted", "broker_status": "new", "filled_qty": None} for r in rows if r is not STOPPED]
-    assert ag.held_at(rows, "MSFT", "2026-12-10T10:40:00Z") is (count_tranches(sent + rows, "MSFT") > 0)
+    assert ag.held_at(rows, "MSFT", "2026-12-10T10:40:00Z") is (count_tranches(rows, "MSFT") > 0)
 
 
 @pytest.mark.unit
 def test_a_sale_before_the_ledger_had_leg_fills_is_not_known():
-    rows = [_ledger("2026-11-06-us-MSFT-entry", "2026-11-09", "filled", 16.0),
-            _ledger("2026-11-06-us-MSFT-entry-stop", "2026-11-30", "filled", 16.0)]
+    entry = "2026-11-06-us-MSFT-entry"
+    rows = [_sent(entry), _done(entry, "2026-11-09"), _done(f"{entry}-stop", "2026-11-30")]
     assert ag.held_at(rows, "MSFT", "2026-11-24T10:40:00Z") is None  # it had been sold on 11-17
     assert ag.held_at(rows, "MSFT", "2026-12-01T10:40:00Z") is False
     assert ag.held_at(rows, "AMD", "2026-11-24T10:40:00Z") is False

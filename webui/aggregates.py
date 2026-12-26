@@ -215,23 +215,29 @@ def derive_execution_states(order_rows: Iterable[Mapping]) -> dict[str, dict]:
 
 def held_at(order_rows: Iterable[Mapping], ticker: str, moment: str) -> bool | None:
     """Whether the ledger's live orders had left shares of ``ticker`` at
-    ``moment`` (a UTC instant); None when the ledger cannot say. As the adapter
-    counts tranches: an entry's own filled stop or target ends it, a filled
-    close ends every entry ordered before it."""
-    filled: set[str] = set()  # client order ids: <date>-us-<ticker>-entry[-stop|-target] | -close-<n>
+    ``moment`` (a UTC instant); None when the ledger cannot say. An entry's own
+    filled stop or target ends it; a filled close ends every entry submitted
+    before it."""
+    # Client order id (<date>-us-<ticker>-entry[-stop|-target] | -close-<n>)
+    # -> filled, in the order of submission: the ledger is append-only.
+    filled: dict[str, bool] = {}
     for row in order_rows:
         cid = str(row.get("client_order_id"))
         if row.get("dry_run") is not False or row.get("ticker") != ticker:
             continue
+        if _instant_key(row.get("written_at")) > moment:
+            continue
+        if row.get("kind") == "submitted":
+            filled.setdefault(cid, False)
         # A part of an entry is a position; a part of an exit leaves one.
-        done = row.get("broker_status") == "filled" or (cid.endswith("-entry") and row.get("filled_qty"))
-        if done and _instant_key(row.get("written_at")) <= moment:
-            filled.add(cid)
-    closed = max((cid[:10] for cid in filled if "-close-" in cid), default="")
-    held = any(
-        cid.endswith("-entry") and cid[:10] > closed and not filled & {f"{cid}-stop", f"{cid}-target"}
-        for cid in filled
-    )
+        if row.get("broker_status") == "filled" or (cid.endswith("-entry") and row.get("filled_qty")):
+            filled[cid] = True
+    held = False
+    for cid, done in filled.items():
+        if done and "-close-" in cid:
+            held = False
+        elif done and cid.endswith("-entry"):
+            held = held or not (filled.get(f"{cid}-stop") or filled.get(f"{cid}-target"))
     return None if held and moment < LEG_FILLS_SINCE else held
 
 
